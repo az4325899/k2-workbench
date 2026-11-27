@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """第三轮（个人定制化）回归：作品详情 / 批量评分 / 配置导入导出。"""
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -138,3 +139,44 @@ def test_capabilities_prefers_live(env, monkeypatch, tmp_path):
     monkeypatch.setattr(core, "comfy", lambda *a, **k: live)
     c = core.capabilities()
     assert c["stale"] is False and "dpmpp_2m" in c["samplers"]
+
+
+def test_regen_with_custom_loras_workflow(env):
+    """调整 LoRA 权重后生成：提交的工作流节点必须用新权重。"""
+    db, out = env
+    bid, tid, iid = _seed_image(db, out)
+    t = app_mod.regen({"id": iid, "batch": bid, "seedMode": "new",
+                       "loras": [{"name": "A.safetensors", "weight": 1.25, "clipWeight": 0.3}], "seed": 777})
+    snap = json.loads(db.q("SELECT snapshot FROM tasks WHERE id=?", (t["task"],), one=True)["snapshot"])
+    nodes = [v for v in snap["workflow"].values() if v.get("class_type") in ("LoraLoader", "LoraLoaderModelOnly")]
+    assert nodes and abs(nodes[0]["inputs"]["strength_model"] - 1.25) < 1e-6
+    ks = [v for v in snap["workflow"].values() if v.get("class_type") in ("KSampler", "KSamplerAdvanced")]
+    assert any((n["inputs"].get("seed") or n["inputs"].get("noise_seed")) == 777 for n in ks)
+
+
+def test_config_reset_keeps_outdir(env):
+    db, out = env
+    db.set_settings({"steps": 3, "cfg": 2.2, "outDir": str(out)})
+    bid, tid, iid = _seed_image(db, out)
+    db.x("UPDATE batches SET overrides=? WHERE id=?", (json.dumps({"steps": 9}), bid))
+    app_mod.config_reset({"keepOutDir": True})
+    st = db.get_settings()
+    assert st["outDir"] == str(out)
+    assert st["steps"] == core.DEFAULTS["steps"]
+    assert db.q("SELECT overrides FROM batches WHERE id=?", (bid,), one=True)["overrides"] in (None, "", "{}")
+
+
+def test_safe_rejects_symlink_escape(env, tmp_path, monkeypatch):
+    """符号链接指向白名单外也必须被拒绝。"""
+    db, out = env
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "s.txt"
+    secret.write_text("x", encoding="utf-8")
+    link = out / "link.txt"
+    try:
+        os.symlink(secret, link)
+    except (OSError, NotImplementedError):
+        pytest.skip("当前环境不允许创建符号链接")
+    with pytest.raises(app_mod.HTTPException):
+        app_mod._safe(str(link))

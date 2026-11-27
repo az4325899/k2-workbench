@@ -12,6 +12,7 @@ const rt = ref('')
 const multi = ref(1)
 const busy = ref(false)
 const last = ref<{ added: number; duplicate: number; total: number; mismatch: boolean } | null>(null)
+const duplicates = ref<any[]>([])
 
 async function postImport(text: string, extra: Record<string, any>) {
   const r = await fetch('/api/import', {
@@ -46,6 +47,7 @@ async function doImport() {
     const r = res.body
     last.value = r
     const dup = r.duplicate || 0
+    duplicates.value = r.duplicates || []
     say(`导入 ${r.added} 条，重复跳过 ${dup}，识别 ${r.total} 条` +
         (dup ? `（重复的前几条：${(r.duplicates || []).slice(0, 3).map((d: any) => d.name).join('、')}）` : ''))
     const b2 = await api.boot(); S.batches = b2.batches
@@ -96,6 +98,9 @@ async function pickFile(e: Event) {
 </template>
 
 <style scoped>
+.dups{margin-top:8px;padding:8px;background:var(--bg-input);border-radius:var(--r-sm);max-height:140px;overflow:auto}
+.dups .k{font-size:10.5px;color:var(--text-group);margin-bottom:4px}
+.dup{font-size:10.5px;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .mask{position:fixed;inset:0;background:rgba(6,6,7,.72);z-index:50;display:flex;align-items:center;justify-content:center}
 .drawer{width:min(960px,92vw);max-height:86vh;background:var(--bg-surface);border:1px solid var(--border-default);
   border-radius:var(--r-lg);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 24px 64px #000b,var(--highlight-top)}

@@ -78,6 +78,7 @@ export const api = {
   resave: (id: number) => j<{ saved: number }>('/api/task/resave', { id }),
   retryBatch: (ids: number[]) => j('/api/retry', { ids }),
   deleteTasks: (ids: number[]) => j('/api/tasks/delete', { ids }),
+  updateTask: (id: number, patch: Record<string, any>) => j('/api/tasks/update', { id, ...patch }),
   openPath: (path: string) => j('/api/open', { path }),
   caps: (force = 0) => j<{ samplers: string[]; schedulers: string[]; samplers_advanced: string[]; schedulers_advanced: string[]; stale: boolean; fetched_at: number }>('/api/capabilities?force=' + force),
   copyBatch: (id: number) => j<{ id: number; tasks: number }>('/api/batch/copy', { id }),
@@ -87,6 +88,9 @@ export const api = {
   deleteBatches: (ids: number[], mode: 'keep' | 'files' = 'keep') => j<{ deleted: number[]; blocked: any[] }>('/api/batch/delete_bulk', { ids, mode }),
   pngApply: (meta: any, batch: number, apply: boolean, scope = 'batch') =>
     j<{ patch: Settings; warn: string[]; applied: boolean }>('/api/png/apply', { meta, batch, apply, scope }),
+  regenWith: (id: number, batch: number, loras: any[], seed?: number) =>
+    j<{ task: number; seed: number }>('/api/image/regen', { id, batch, seedMode: 'new', loras, seed }),
+  resetConfig: (keepOutDir = true) => j<{ restored: number }>('/api/config/reset', { keepOutDir }),
   regen: (id: number, seedMode: 'same' | 'new', batch: number) =>
     j<{ task: number; seed: number }>('/api/image/regen', { id, seedMode, batch }),
   sheet: (batch: number) => j<{ ok: boolean; path: string; count: number }>('/api/sheet', { batch }),

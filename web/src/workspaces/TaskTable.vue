@@ -36,6 +36,16 @@ async function runSelected() {
     await pullState()
   } catch (e: any) { say('开始失败：' + e.message) }
 }
+async function editPrompt(t: Task) {
+  const v = prompt('编辑提示词（会重建该任务的参数快照）', t.prompt || '')
+  if (v === null || v === t.prompt) return
+  try {
+    await api.updateTask(t.id, { prompt: v, refreeze: true })
+    say('已更新提示词并重建快照')
+    await refresh()
+  } catch (e: any) { say('更新失败：' + e.message) }
+}
+
 async function pauseAll() {
   try { await api.pause(); say('已暂停派发（当前那张会跑完）'); await pullState() } catch (e: any) { say('暂停失败：' + e.message) }
 }
@@ -90,7 +100,7 @@ const ST: Record<string, string> = {
           <input type="checkbox" :checked="S.selTasks.has(t.id)" @change="toggle(t.id)" @click.stop />
           <span class="mono idx">{{ t.idx + 1 }}</span>
           <span class="nm">{{ t.name }}</span>
-          <span class="p mono" :title="t.prompt">{{ t.prompt }}</span>
+          <span class="p mono" :title="t.prompt" @dblclick="editPrompt(t)">{{ t.prompt }}</span>
           <span class="mono">{{ t.ratio }}</span>
           <span class="mono">{{ t.seed || '自动' }}</span>
           <span><b class="st" :class="t.status">{{ ST[t.status] || t.status }}</b>
@@ -101,6 +111,8 @@ const ST: Record<string, string> = {
                     @click="emit('resave', t.id)">补存</button>
             <button v-else-if="['failed', 'interrupted', 'recovery_required'].includes(t.status)"
                     class="ghost mini" @click="emit('retry', t.id)">重试</button>
+            <button v-if="!['running', 'submitting', 'saving'].includes(t.status)" class="ghost mini"
+                    title="编辑提示词（双击提示词也可）" @click="editPrompt(t)">改</button>
             <button v-if="DELETABLE.includes(t.status)" class="ghost mini danger" title="删除任务记录"
                     @click="delOne(t.id)">删</button>
           </span>

@@ -3,6 +3,7 @@
 import { computed } from 'vue'
 import Seg from '../components/Seg.vue'
 import ParamField from '../components/ParamField.vue'
+import RangeField from '../components/RangeField.vue'
 import SearchSelect from '../components/SearchSelect.vue'
 import LoraStack from './LoraStack.vue'
 import { S, writeSetting, say, refresh, loadScope } from '../stores/useApp'
@@ -117,8 +118,6 @@ const KNOWN: Record<string, string> = {
   'qwen3vl_4b_fp8_scaled.safetensors': 'Qwen3-VL 4B · FP8',
   'qwen_image_vae.safetensors': 'Qwen-Image VAE',
 }
-const pretty = (f: string) => KNOWN[f] || f.replace(/\.(safetensors|gguf|ckpt|pt)$/i, '')
-const modelOpts = (list: string[]) => list.map(f => ({ v: f, label: pretty(f) }))
 
 const est = computed(() => S.tasks.filter(t => ['pending', 'draft'].includes(t.status)).length)
 
@@ -154,22 +153,19 @@ async function applyPreset(n: string) {
       <div class="pad">
         <div class="field">
           <label class="lbl">UNET <i v-if="isLocked('unet')" class="lock" @click="followUp('unet')">锁</i></label>
-          <select :value="eff('unet')" @change="put('unet', ($event.target as HTMLSelectElement).value)">
-            <option v-for="m in modelOpts(S.models.unet)" :key="m.v" :value="m.v">{{ m.label }}</option>
-          </select>
+          <SearchSelect :model-value="String(eff('unet') || '')" :options="S.models.unet" ckey="unet"
+                        :labels="KNOWN" @update:model-value="(v: string) => put('unet', v)" />
           <span class="hint mono">{{ eff('unet') }}</span>
         </div>
         <div class="field" style="margin-top:10px">
           <label class="lbl">CLIP</label>
-          <select :value="eff('clip')" @change="put('clip', ($event.target as HTMLSelectElement).value)">
-            <option v-for="m in modelOpts(S.models.clip)" :key="m.v" :value="m.v">{{ m.label }}</option>
-          </select>
+          <SearchSelect :model-value="String(eff('clip') || '')" :options="S.models.clip" ckey="clip"
+                        :labels="KNOWN" @update:model-value="(v: string) => put('clip', v)" />
         </div>
         <div class="field" style="margin-top:10px">
           <label class="lbl">VAE</label>
-          <select :value="eff('vae')" @change="put('vae', ($event.target as HTMLSelectElement).value)">
-            <option v-for="m in modelOpts(S.models.vae)" :key="m.v" :value="m.v">{{ m.label }}</option>
-          </select>
+          <SearchSelect :model-value="String(eff('vae') || '')" :options="S.models.vae" ckey="vae"
+                        :labels="KNOWN" @update:model-value="(v: string) => put('vae', v)" />
         </div>
       </div>
     </section>
@@ -207,11 +203,12 @@ async function applyPreset(n: string) {
             <ParamField :model-value="eff('loraMax')" :cfg="{ min: 0, max: 6, step: 1, precision: 0, def: 2 }"
                         label="最多" @update:model-value="(v: number) => put('loraMax', v)" />
           </div>
-          <div class="two" style="margin-top:6px">
-            <ParamField :model-value="eff('loraWMin')" :cfg="{ min: 0.05, max: 1.5, step: 0.01, common: [0.3, 0.9], def: 0.4 }"
-                        label="权重下限" @update:model-value="(v: number) => put('loraWMin', v)" />
-            <ParamField :model-value="eff('loraWMax')" :cfg="{ min: 0.05, max: 1.5, step: 0.01, common: [0.5, 1.2], def: 0.9 }"
-                        label="权重上限" @update:model-value="(v: number) => put('loraWMax', v)" />
+          <div style="margin-top:8px">
+            <RangeField :min="0.05" :max="1.5" :step="0.01" label="随机权重区间"
+                        :lo="Number(eff('loraWMin') ?? 0.4)" :hi="Number(eff('loraWMax') ?? 0.9)"
+                        lo-label="下限" hi-label="上限"
+                        @update:lo="(v: number) => put('loraWMin', v)"
+                        @update:hi="(v: number) => put('loraWMax', v)" />
           </div>
           <button style="margin-top:8px;width:100%" @click="S.picker = true">从资产库挑选</button>
         </div>
@@ -236,7 +233,12 @@ async function applyPreset(n: string) {
           <span>最终 <b class="mono">{{ sizePlan.fw }}×{{ sizePlan.fh }}</b></span>
           <span class="mono">{{ sizePlan.mp.toFixed(2) }} MP · {{ sizePlan.ratio }}</span>
         </div>
-        <div class="hint" v-if="sizePlan.capped" style="margin-top:4px">已受长边上限 {{ eff('upMax') }} 限制</div>
+        <div style="margin-top:8px">
+          <ParamField :model-value="Number(eff('upMax') ?? 2816)"
+                      :cfg="{ min: 1024, max: 4096, step: 64, precision: 0, common: [1536, 3072], def: 2816 }"
+                      label="长边上限" unit="px" @update:model-value="(v: number) => put('upMax', v)" />
+        </div>
+        <div class="hint" v-if="sizePlan.capped" style="margin-top:4px">当前最终尺寸已被长边上限截断</div>
       </div>
     </section>
 

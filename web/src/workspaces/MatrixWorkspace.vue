@@ -122,6 +122,23 @@ function openCell(taskId?: number) {
   else say('这一格还没出图，先点「开始生成」')
 }
 
+/** 单元格键盘：方向键移动焦点，Enter 打开大图，R 重试 */
+function onCellKey(x: number, y: number, e: KeyboardEvent) {
+  const move = (dx: number, dy: number) => {
+    e.preventDefault()
+    const nx = Math.max(0, Math.min(cols.value - 1, x + dx))
+    const ny = Math.max(0, Math.min(rows.value - 1, y + dy))
+    const el = document.querySelector(`.cell[data-x="${nx}"][data-y="${ny}"]`) as HTMLElement | null
+    el?.focus()
+  }
+  if (e.key === 'ArrowRight') move(1, 0)
+  else if (e.key === 'ArrowLeft') move(-1, 0)
+  else if (e.key === 'ArrowDown') move(0, 1)
+  else if (e.key === 'ArrowUp') move(0, -1)
+  else if (e.key === 'Enter') { e.preventDefault(); openCell(cellOf(x, y)?.task) }
+  else if (e.key.toLowerCase() === 'r') { e.preventDefault(); retryCell(cellOf(x, y)?.task) }
+}
+
 const cellOf = (x: number, y: number) => cells.value.find(c => c.x === x && c.y === y)
 const st = (id?: number) => (id && taskMap.value[id]?.status) || 'pending'
 </script>
@@ -190,9 +207,11 @@ const st = (id?: number) => (id && taskMap.value[id]?.status) || 'pending'
           <tr v-for="(vy, yi) in yVals" :key="'y' + yi">
             <th class="axis mono">{{ vy }}</th>
             <td v-for="(_, xi) in xVals" :key="'c' + xi + yi">
-              <div class="cell" :class="st(cellOf(xi, yi)?.task)"
+              <div class="cell" :class="st(cellOf(xi, yi)?.task)" tabindex="0"
+                   :data-x="xi" :data-y="yi"
                    :style="{ width: cellSize + 'px', height: cellSize + 'px' }"
                    @dblclick="openCell(cellOf(xi, yi)?.task)"
+                   @keydown="onCellKey(xi, yi, $event)"
                    :title="'双击查看大图 · #' + (cellOf(xi, yi)?.task || '')">
                 <img v-if="imgMap[cellOf(xi, yi)?.task || 0]" :src="`/api/thumb?id=${imgMap[cellOf(xi, yi)?.task || 0]}`" alt="" />
                 <div v-else class="ph mono">{{ st(cellOf(xi, yi)?.task) === 'completed' ? '—' : st(cellOf(xi, yi)?.task) }}</div>
@@ -228,8 +247,9 @@ const st = (id?: number) => (id && taskMap.value[id]?.status) || 'pending'
 .corner{color:var(--text-group);font-size:10.5px;font-weight:400;letter-spacing:.04em}
 .zoom{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-group)}
 .zoom input{width:92px}
-.cell{position:relative;background:var(--bg-surface);border-radius:4px;cursor:zoom-in;
+.cell{position:relative;background:var(--bg-surface);border-radius:4px;cursor:zoom-in;outline:none;
   box-shadow:inset 0 0 0 1px var(--border-subtle);overflow:hidden}
+.cell:focus-visible{box-shadow:inset 0 0 0 2px var(--accent)}
 .cell img{width:100%;height:100%;object-fit:cover;display:block}
 .cell .ph{display:grid;place-items:center;height:100%;color:var(--text-group);font-size:11px}
 .cell.running,.cell.saving{box-shadow:inset 0 0 0 1px rgba(210,245,120,.35)}

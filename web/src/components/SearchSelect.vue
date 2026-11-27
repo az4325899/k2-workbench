@@ -5,6 +5,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 const props = withDefaults(defineProps<{
   modelValue: string; options: string[]; label?: string
   ckey?: string; stale?: boolean; disabled?: boolean; allowCustom?: boolean
+  labels?: Record<string, string>
 }>(), { label: '', ckey: 'sel', stale: false, disabled: false, allowCustom: true })
 
 const emit = defineEmits<{ 'update:modelValue': [v: string] }>()
@@ -71,14 +72,14 @@ onUnmounted(() => document.removeEventListener('mousedown', outside))
       <i v-if="invalid" class="bad mono" title="当前值不在可用列表中">无效</i>
     </span>
     <button class="field" :disabled="disabled" @click="toggle">
-      <span class="mono ell">{{ modelValue || '（未选择）' }}</span>
+      <span class="mono ell" :title="modelValue">{{ labels?.[modelValue] || modelValue || '（未选择）' }}</span>
       <span class="caret">▾</span>
     </button>
     <div v-if="open" class="pop scroll">
       <input ref="input" v-model="kw" class="search" placeholder="搜索…（↑↓ 选择，Enter 确认）" @keydown="key" />
       <div v-for="(o, i) in list" :key="o.v" class="opt" :class="{ on: i === cur, active: o.v === modelValue }"
            @mouseenter="cur = i" @click="pick(o.v)">
-        <span class="mono">{{ o.v }}</span>
+        <span class="mono" :title="o.v">{{ labels?.[o.v] || o.v }}</span>
         <span v-if="o.recent" class="tag">最近</span>
       </div>
       <div v-if="!list.length" class="none mono">无匹配；可直接回车使用输入值</div>

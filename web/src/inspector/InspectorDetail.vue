@@ -4,10 +4,29 @@ import { computed, onMounted, ref, watch } from 'vue'
 import Icon from '../components/Icon.vue'
 import { S, say, refresh } from '../stores/useApp'
 import { api } from '../api'
+import PromptModal from '../components/PromptModal.vue'
 
 const d = ref<any>(null)
 const showRaw = ref(false)
 const msg = ref('')
+const showPrompt = ref(false)
+const editLoras = ref(false)
+const draftLoras = ref<any[]>([])
+const newSeed = ref<number | null>(null)
+
+function openPrompt() { showPrompt.value = true }
+function startEditLoras() {
+  draftLoras.value = loras.value.map((l: any) => ({ ...l }))
+  editLoras.value = true
+}
+async function regenWithLoras() {
+  try {
+    const r = await api.regenWith(S.detailId, S.batch, draftLoras.value, newSeed.value ?? undefined)
+    say(`已按调整后的 LoRA 创建任务 #${r.task}`)
+    editLoras.value = false
+    await refresh()
+  } catch (e: any) { say('创建失败：' + e.message) }
+}
 
 async function load() {
   if (!S.detailId) { d.value = null; return }
@@ -65,6 +84,20 @@ async function savePreset() {
     say('已保存为预设组合')
   } catch (e: any) { say('保存失败：' + e.message) }
 }
+function editPromptWith(t0: string) {
+  const t = prompt('编辑提示词后生成新任务', t0)
+  if (!t) return
+  createFromPrompt(t)
+}
+async function createFromPrompt(t: string) {
+  const r = await api.importText(S.batch, `001 · 二次创作_${S.detailId}\n建议比例：${pr.value.ratio || '2:3'}
+POSITIVE PROMPT
+${t}
+NEGATIVE PROMPT
+${p.value.negative || ''}`)
+  say(`已创建 ${r.added} 个任务，可在当前批次调整参数后生成`)
+  await refresh()
+}
 async function editPrompt() {
   const t = prompt('编辑提示词后生成新任务', p.value.final || '')
   if (!t) return
@@ -105,6 +138,7 @@ ${p.value.negative || ''}`)
         <div class="grp">
           最终生效提示词
           <div class="grow"></div>
+          <button class="ghost tiny" @click="openPrompt">大窗口</button>
           <button class="ghost tiny" @click="copy(p.final, '最终提示词')">复制</button>
         </div>
         <div class="prompt mono">{{ p.final || '未记录' }}</div>
@@ -133,6 +167,23 @@ ${p.value.negative || ''}`)
           </div>
         </div>
         <div v-else class="dim mono">未使用 LoRA</div>
+
+        <button v-if="loras.length" class="ghost tiny more" @click="startEditLoras">调整 LoRA 权重后生成</button>
+        <div v-if="editLoras" class="ledit">
+          <div v-for="(l, i) in draftLoras" :key="l.name + i" class="lerow">
+            <span class="nm">{{ l.name.replace('.safetensors', '') }}</span>
+            <input class="mono w" type="number" min="0" max="3" step="0.01" v-model.number="l.weight" />
+            <input class="mono w" type="number" min="0" max="3" step="0.01" v-model.number="l.clipWeight" title="CLIP 权重" />
+          </div>
+          <div class="lerow">
+            <span class="nm">Seed（留空=新随机）</span>
+            <input class="mono w" type="number" v-model.number="newSeed" />
+          </div>
+          <div class="acts">
+            <button class="primary" @click="regenWithLoras">按此生成</button>
+            <button class="ghost" @click="editLoras = false">取消</button>
+          </div>
+        </div>
       </section>
 
       <!-- 核心参数 -->
@@ -172,6 +223,10 @@ ${p.value.negative || ''}`)
     </template>
 
     <div v-else class="empty">点击任意作品查看完整生成信息</div>
+
+    <PromptModal v-if="showPrompt" :text="p.final || ''" :negative="p.negative || ''"
+                 title="完整提示词" @close="showPrompt = false"
+                 @send="(t: string) => { showPrompt = false; editPromptWith(t) }" />
   </div>
 </template>
 
@@ -207,6 +262,10 @@ section{border-bottom:1px solid var(--border-subtle);padding:10px 12px}
 .acts button{font-size:11.5px;padding:4px 8px}
 .warn{color:var(--warning);padding:6px 12px}
 .small{font-size:10.5px}
+.ledit{display:flex;flex-direction:column;gap:5px;margin-top:8px;padding:8px;background:var(--bg-input);border-radius:var(--r-sm)}
+.lerow{display:grid;grid-template-columns:1fr 58px 58px;gap:6px;align-items:center;font-size:11px}
+.lerow .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-secondary)}
+.lerow .w{height:22px;font-size:11px;padding:0 4px}
 .empty{padding:30px 12px;text-align:center;color:var(--text-group);font-size:12px}
 .ell{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 </style>

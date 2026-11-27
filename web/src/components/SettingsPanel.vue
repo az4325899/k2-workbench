@@ -12,6 +12,16 @@ async function freeVram() {
   const r = await api.freeVram(true)
   say(r.ok ? '已释放显存' : '未释放：' + r.error)
 }
+async function resetAll() {
+  if (!confirm('将清空全局设置与所有批次覆盖（历史任务快照不受影响），继续？')) return
+  await api.resetConfig(true)
+  const b = await api.boot()
+  S.settings = b.settings
+  await loadScope()
+  await refresh()
+  say('已恢复默认配置')
+}
+
 async function exportCfg() {
   const data = await api.configExport()
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
@@ -98,6 +108,7 @@ async function caps(force: number) {
           <div class="row">
             <button @click="exportCfg">导出配置</button>
             <button @click="importCfg">导入配置</button>
+            <button @click="resetAll">恢复全部默认</button>
             <button @click="refresh(); loadScope(); say('已刷新')">刷新全部数据</button>
           </div>
           <div class="hint">导出包含输出目录、显存策略、默认参数与 LoRA 组合；导入会覆盖当前全局设置。</div>

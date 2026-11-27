@@ -67,6 +67,8 @@ class RegenReq(BaseModel):
     id: int
     seedMode: str = "same"           # same | new
     batch: Optional[int] = None
+    loras: Optional[list[dict]] = None
+    seed: Optional[int] = None
 
 
 class BatchRegenReq(BaseModel):
@@ -562,6 +564,22 @@ def set_param(p: dict):
             layer = "global"
     eff = core.effective_settings(bid, None)
     return {"ok": True, "layer": layer, "effective": eff.get(k)}
+
+
+@app.post("/api/config/reset")
+def config_reset(p: dict | None = None):
+    """恢复全部默认：清空全局设置与各批次覆盖（历史任务快照不受影响）。"""
+    p = p or {}
+    keep = ["outDir"] if p.get("keepOutDir", True) else []
+    cur = DB.get_settings()
+    fresh = dict(core.DEFAULTS)
+    for k in keep:
+        if cur.get(k):
+            fresh[k] = cur[k]
+    DB.x("DELETE FROM settings")
+    DB.set_settings(fresh)
+    DB.x("UPDATE batches SET overrides=NULL")
+    return ok(restored=len(fresh))
 
 
 @app.get("/api/config/export")
@@ -1148,13 +1166,15 @@ def _add_regen_task(img: dict, batch: int, seed: int, loras: Optional[list[dict]
 
 
 @app.post("/api/image/regen")
-def regen(r: RegenReq):
+def regen(r):
+    if isinstance(r, dict):
+        r = RegenReq(**r)
     img = DB.q("SELECT i.*, t.name FROM images i LEFT JOIN tasks t ON t.id=i.task_id WHERE i.id=?", (r.id,), one=True)
     if not img:
         raise HTTPException(404, "missing")
     batch = int(r.batch or img["batch_id"])
-    seed = int(img["seed"] or 0) if r.seedMode == "same" else 0
-    tid = _add_regen_task(img, batch, seed)
+    seed = int(r.seed) if r.seed is not None else (int(img["seed"] or 0) if r.seedMode == "same" else 0)
+    tid = _add_regen_task(img, batch, seed, r.loras)
     seed = (DB.q("SELECT seed FROM tasks WHERE id=?", (tid,), one=True) or {}).get("seed") or seed
     return ok(task=tid, seed=seed)
 
