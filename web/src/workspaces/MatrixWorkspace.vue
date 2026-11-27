@@ -1,8 +1,9 @@
 <script setup lang="ts">
 // X/Y 矩阵实验室：任意两轴变量对照出图（方案 Phase 3 §1）
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import Icon from '../components/Icon.vue'
 import { S, say, refresh, pullState } from '../stores/useApp'
+import Viewer from './Viewer.vue'
 import { api, type Task } from '../api'
 
 type Axis = { key: string; values: string; lora: string }
@@ -26,6 +27,9 @@ const cols = ref(0)
 const rows = ref(0)
 const taskMap = ref<Record<number, Task>>({})
 const imgMap = ref<Record<number, number>>({})   // task_id -> image_id
+const cellSize = ref(160)
+const imgRows = ref<any[]>([])
+const viewing = ref(-1)
 let timer: number | undefined
 
 const xVals = computed(() => split(axisX.value.values))
@@ -37,7 +41,23 @@ function split(s: string) {
 }
 const needsLora = computed(() => axisX.value.key === 'loraWeight' || axisY.value.key === 'loraWeight')
 
+async function restore() {
+  try {
+    const r = await fetch('/api/matrix/latest?batch=' + S.batch).then(x => x.json())
+    if (!r.items) { cells.value = []; cols.value = 0; rows.value = 0; return }
+    axisX.value = { key: r.items.axisX.key, values: r.items.axisX.values.join(','), lora: r.items.axisX.lora || '' }
+    axisY.value = { key: r.items.axisY.key, values: r.items.axisY.values.join(','), lora: r.items.axisY.lora || '' }
+    cells.value = r.items.cells
+    cols.value = r.items.axisX.values.length
+    rows.value = r.items.axisY.values.length
+    await loadState()
+  } catch { /* no history */ }
+}
+
+watch(() => S.batch, restore)
+
 onMounted(async () => {
+  await restore()
   if (S.tasks.length) promptId.value = S.tasks[0].id
   // 默认把当前批次第一个 LoRA 填进权重轴
   const first = S.lib.find(n => n.includes('krea2')) || S.lib[0] || ''
@@ -72,6 +92,7 @@ async function loadState() {
   const t = await api.tasks(S.batch)
   const im = await api.images(S.batch)
   taskMap.value = Object.fromEntries(t.items.filter(x => ids.has(x.id)).map(x => [x.id, x]))
+  imgRows.value = im.items.filter(x => ids.has(x.task_id))
   imgMap.value = Object.fromEntries(im.items.filter(x => ids.has(x.task_id)).map(x => [x.task_id, x.id]))
   if (Object.values(taskMap.value).every(x => ['completed', 'failed'].includes(x.status))) {
     if (timer) { clearInterval(timer); timer = undefined }
@@ -94,6 +115,13 @@ async function retryCell(id?: number) {
   } catch (e: any) { say('重试失败：' + e.message) }
 }
 
+function openCell(taskId?: number) {
+  if (!taskId) return
+  const idx = imgRows.value.findIndex(x => x.task_id === taskId)
+  if (idx >= 0) viewing.value = idx
+  else say('这一格还没出图，先点「开始生成」')
+}
+
 const cellOf = (x: number, y: number) => cells.value.find(c => c.x === x && c.y === y)
 const st = (id?: number) => (id && taskMap.value[id]?.status) || 'pending'
 </script>
@@ -104,6 +132,9 @@ const st = (id?: number) => (id && taskMap.value[id]?.status) || 'pending'
       <b>X / Y 矩阵实验室</b>
       <span class="mono">{{ S.batches.find(b => b.id === S.batch)?.name || '—' }}</span>
       <div class="grow"></div>
+      <label class="zoom">缩放
+        <input v-model.number="cellSize" type="range" min="110" max="320" step="10" />
+      </label>
       <span class="mono">共 {{ count }} 格</span>
       <button :disabled="running || !cells.length" @click="gen"><Icon n="play" :s="14" /> 开始生成</button>
       <button class="primary" :disabled="running" @click="run">创建矩阵</button>
@@ -151,7 +182,7 @@ const st = (id?: number) => (id && taskMap.value[id]?.status) || 'pending'
       <table v-else class="mx-table">
         <thead>
           <tr>
-            <th class="corner">Y \ X</th>
+            <th class="corner">{{ axisY.key }} ↓ / {{ axisX.key }} →</th>
             <th v-for="(vx, xi) in xVals" :key="'x' + xi" class="axis mono">{{ vx }}</th>
           </tr>
         </thead>
@@ -159,7 +190,10 @@ const st = (id?: number) => (id && taskMap.value[id]?.status) || 'pending'
           <tr v-for="(vy, yi) in yVals" :key="'y' + yi">
             <th class="axis mono">{{ vy }}</th>
             <td v-for="(_, xi) in xVals" :key="'c' + xi + yi">
-              <div class="cell" :class="st(cellOf(xi, yi)?.task)">
+              <div class="cell" :class="st(cellOf(xi, yi)?.task)"
+                   :style="{ width: cellSize + 'px', height: cellSize + 'px' }"
+                   @dblclick="openCell(cellOf(xi, yi)?.task)"
+                   :title="'双击查看大图 · #' + (cellOf(xi, yi)?.task || '')">
                 <img v-if="imgMap[cellOf(xi, yi)?.task || 0]" :src="`/api/thumb?id=${imgMap[cellOf(xi, yi)?.task || 0]}`" alt="" />
                 <div v-else class="ph mono">{{ st(cellOf(xi, yi)?.task) === 'completed' ? '—' : st(cellOf(xi, yi)?.task) }}</div>
                 <span class="lb mono">#{{ cellOf(xi, yi)?.task }}</span>
@@ -171,6 +205,9 @@ const st = (id?: number) => (id && taskMap.value[id]?.status) || 'pending'
         </tbody>
       </table>
     </div>
+
+    <Viewer v-if="viewing >= 0 && imgRows.length" :images="imgRows" :start="viewing"
+            @close="viewing = -1" />
   </main>
 </template>
 
@@ -186,9 +223,12 @@ const st = (id?: number) => (id && taskMap.value[id]?.status) || 'pending'
 .empty{display:flex;flex-direction:column;align-items:center;gap:6px;padding:60px 0;color:var(--text-group)}
 .empty b{color:var(--text-secondary);font-size:14px}
 .mx-table{border-collapse:separate;border-spacing:6px}
-.axis{font-size:11px;color:var(--text-mono);font-weight:400;text-align:center;padding:2px 6px}
-.corner{color:var(--text-group);font-size:10.5px}
-.cell{position:relative;width:150px;height:150px;background:var(--bg-surface);border-radius:4px;
+.axis{font-size:12.5px;color:var(--text-primary);font-weight:500;text-align:center;padding:3px 8px;
+  background:var(--bg-input);border-radius:3px;box-shadow:var(--highlight-top)}
+.corner{color:var(--text-group);font-size:10.5px;font-weight:400;letter-spacing:.04em}
+.zoom{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-group)}
+.zoom input{width:92px}
+.cell{position:relative;background:var(--bg-surface);border-radius:4px;cursor:zoom-in;
   box-shadow:inset 0 0 0 1px var(--border-subtle);overflow:hidden}
 .cell img{width:100%;height:100%;object-fit:cover;display:block}
 .cell .ph{display:grid;place-items:center;height:100%;color:var(--text-group);font-size:11px}

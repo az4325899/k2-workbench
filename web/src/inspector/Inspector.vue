@@ -38,6 +38,39 @@ async function followUp(k: string) {
   say(`「${k}」已恢复跟随上级`)
 }
 
+/** 模型友好名：中文/产品名 + 精度，原始文件名作副标题 */
+const KNOWN: Record<string, string> = {
+  'krea2_turbo_int8_convrot.safetensors': 'Krea2 Turbo · int8',
+  'krea2_turbo_nvfp4.safetensors': 'Krea2 Turbo · NVFP4',
+  'krea2_turbo-Q4_K_M.gguf': 'Krea2 Turbo · GGUF Q4_K_M',
+  'qwen3vl_4b_int8_convrot.safetensors': 'Qwen3-VL 4B · int8',
+  'qwen3vl_4b_fp8_scaled.safetensors': 'Qwen3-VL 4B · FP8',
+  'qwen_image_vae.safetensors': 'Qwen-Image VAE',
+}
+const pretty = (f: string) => KNOWN[f] || f.replace(/\.(safetensors|gguf|ckpt|pt)$/i, '')
+const modelOpts = (list: string[]) => list.map(f => ({ v: f, label: pretty(f), raw: f }))
+
+/** 按当前参数推算：基础 → 放大 → 最终尺寸与像素（与后端同一公式） */
+const sizePlan = computed(() => {
+  const ratio = (() => {
+    const first = [...S.selTasks][0]
+    const t = first ? S.tasks.find(x => x.id === first) : null
+    return t?.ratio || '2:3'
+  })()
+  const [a, b] = ratio.split(':').map(Number)
+  const area = 1024 * 1024 * Number(eff('pxScale') || 1)
+  const w = Math.max(256, Math.round(Math.sqrt((area * a) / b) / 16) * 16)
+  const h = Math.max(256, Math.round(((w * b) / a) / 16) * 16)
+  const up = Number(eff('up') || 1)
+  const cap = Number(eff('upMax') || 2816)
+  let fw = Math.round(w * up), fh = Math.round(h * up)
+  const long = Math.max(fw, fh)
+  const capped = long > cap
+  if (capped) { const k = cap / long; fw = Math.round(fw * k); fh = Math.round(fh * k) }
+  fw = Math.round(fw / 8) * 8; fh = Math.round(fh / 8) * 8
+  return { ratio, w, h, up, fw, fh, mp: (fw * fh) / 1e6, capped }
+})
+
 const est = computed(() => S.tasks.filter(t => ['pending', 'draft'].includes(t.status)).length)
 
 async function gen() {
@@ -77,18 +110,26 @@ async function applyPreset(n: string) {
     <section>
       <div class="grp">模型与工作流</div>
       <div class="pad">
-        <label class="lbl">UNET <i v-if="isLocked('unet')" class="lock" @click="followUp('unet')">锁</i></label>
-        <select :value="eff('unet')" @change="put('unet', ($event.target as HTMLSelectElement).value)">
-          <option v-for="m in S.models.unet" :key="m" :value="m">{{ m }}</option>
-        </select>
-        <label class="lbl" style="margin-top:8px">CLIP</label>
-        <select :value="eff('clip')" @change="put('clip', ($event.target as HTMLSelectElement).value)">
-          <option v-for="m in S.models.clip" :key="m" :value="m">{{ m }}</option>
-        </select>
-        <label class="lbl" style="margin-top:8px">VAE</label>
-        <select :value="eff('vae')" @change="put('vae', ($event.target as HTMLSelectElement).value)">
-          <option v-for="m in S.models.vae" :key="m" :value="m">{{ m }}</option>
-        </select>
+        <div class="field">
+          <label class="lbl">UNET <i v-if="isLocked('unet')" class="lock" @click="followUp('unet')">锁</i></label>
+          <select :value="eff('unet')" @change="put('unet', ($event.target as HTMLSelectElement).value)">
+            <option v-for="m in modelOpts(S.models.unet)" :key="m.v" :value="m.v">{{ m.label }}</option>
+          </select>
+          <span class="hint mono">{{ eff('unet') }}</span>
+        </div>
+        <div class="field" style="margin-top:10px">
+          <label class="lbl">CLIP</label>
+          <select :value="eff('clip')" @change="put('clip', ($event.target as HTMLSelectElement).value)">
+            <option v-for="m in modelOpts(S.models.clip)" :key="m.v" :value="m.v">{{ m.label }}</option>
+          </select>
+          <span class="hint mono">{{ eff('clip') }}</span>
+        </div>
+        <div class="field" style="margin-top:10px">
+          <label class="lbl">VAE</label>
+          <select :value="eff('vae')" @change="put('vae', ($event.target as HTMLSelectElement).value)">
+            <option v-for="m in modelOpts(S.models.vae)" :key="m.v" :value="m.v">{{ m.label }}</option>
+          </select>
+        </div>
       </div>
     </section>
 
@@ -140,6 +181,17 @@ async function applyPreset(n: string) {
                :options="[{ v: '1', t: '×1' }, { v: '1.5', t: '×1.5' }, { v: '2', t: '×2' }, { v: '3', t: '×3' }]"
                @update:model-value="(v: string) => put('up', +v)" />
         </div>
+        <div class="readout" style="margin-top:8px">
+          <span>基础 <b class="mono">{{ sizePlan.w }}×{{ sizePlan.h }}</b></span>
+          <span>×{{ sizePlan.up }}</span>
+        </div>
+        <div class="readout" style="margin-top:6px">
+          <span>最终 <b class="mono">{{ sizePlan.fw }}×{{ sizePlan.fh }}</b></span>
+          <span class="mono">{{ sizePlan.mp.toFixed(2) }} MP · {{ sizePlan.ratio }}</span>
+        </div>
+        <div class="hint" v-if="sizePlan.capped" style="margin-top:4px">
+          已受长边上限 {{ eff('upMax') }} 限制
+        </div>
         <div class="two" style="margin-top:8px">
           <Scrub :model-value="eff('upDen')" :min="0.1" :max="0.8" :step="0.02" label="二段 denoise"
                  @update:model-value="(v: number) => put('upDen', v)" />
@@ -166,6 +218,7 @@ async function applyPreset(n: string) {
           <div><label class="lbl">调度器</label>
             <input :value="eff('scheduler')" @change="put('scheduler', ($event.target as HTMLInputElement).value)" /></div>
         </div>
+        <div class="hint" style="margin-top:6px">CFG=1 时走 ConditioningZeroOut（Turbo 推荐）</div>
         <div class="row" style="margin-top:8px;gap:4px">
           <button style="flex:1" @click="applyPreset('speed')">速度</button>
           <button style="flex:1" @click="applyPreset('balanced')">均衡</button>

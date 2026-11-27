@@ -13,6 +13,7 @@ const kw = ref('')
 const sel = ref<Item | null>(null)
 const picked = ref<Set<string>>(new Set())
 const onlyFav = ref(false)
+const onlyPicked = ref(false)
 
 async function load() {
   const r = await fetch('/api/lora/library').then(x => x.json())
@@ -26,6 +27,7 @@ onMounted(load)
 const list = computed(() => items.value.filter(i => {
   if (cat.value !== '全部' && i.cat !== cat.value) return false
   if (onlyFav.value && !i.fav) return false
+  if (onlyPicked.value && !picked.value.has(i.name)) return false
   const hay = (i.name + ' ' + (i.note?.zh || '') + ' ' + (i.note?.effect || '') + ' ' + (i.note?.trigger || '')).toLowerCase()
   return !kw.value || hay.includes(kw.value.toLowerCase())
 }))
@@ -83,6 +85,7 @@ async function useAsPool() {
       <div class="grow"></div>
       <input v-model="kw" placeholder="搜索名称 / 效果 / 触发词" style="width:220px" />
       <button class="ghost" :class="{ on: onlyFav }" @click="onlyFav = !onlyFav">收藏</button>
+      <button class="ghost" :class="{ on: onlyPicked }" @click="onlyPicked = !onlyPicked">已选 {{ picked.size }}</button>
       <button @click="useAsPool">设为随机池</button>
       <button class="primary" @click="mount">挂到当前批次</button>
     </div>
@@ -101,7 +104,8 @@ async function useAsPool() {
           <span class="ck" @click="togglePick(it, $event)">{{ picked.has(it.name) ? '✓' : '' }}</span>
           <figcaption>
             <b>{{ it.note?.zh || it.name.replace('.safetensors', '') }}</b>
-            <i class="mono">{{ it.cat }} · 用 {{ it.uses }} 次</i>
+            <i class="mono">{{ it.cat }} · 用 {{ it.uses }} 次<em v-if="it.note?.weight"> · 推荐 {{ it.note.weight }}</em></i>
+            <i v-if="it.note?.trigger" class="trig">{{ it.note.trigger }}</i>
           </figcaption>
         </figure>
       </div>
@@ -148,12 +152,14 @@ figure{margin:0;position:relative;background:var(--bg-surface);cursor:pointer;
 figure:hover{box-shadow:inset 0 0 0 1px var(--border-selected)}
 figure.on{box-shadow:inset 0 0 0 2px var(--accent)}
 figure.cur{outline:1px solid var(--accent);outline-offset:2px}
-figure img{display:block;width:100%;aspect-ratio:1/1;object-fit:cover;background:#000}
-.noimg{aspect-ratio:1/1;display:grid;place-items:center;color:var(--text-group);font-size:11px}
+figure img{display:block;width:100%;aspect-ratio:4/5;object-fit:cover;background:#000}
+.noimg{aspect-ratio:4/5;display:grid;place-items:center;color:var(--text-group);font-size:11px}
 figcaption{position:absolute;inset:auto 0 0 0;padding:16px 7px 6px;display:flex;flex-direction:column;gap:1px;
   background:linear-gradient(transparent,rgba(0,0,0,.72))}
 figcaption b{font-size:11.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 figcaption i{font-size:10px;color:#B9BCC4;font-style:normal}
+figcaption i.trig{color:#8E929B;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+figcaption em{color:var(--accent);font-style:normal}
 .fav{position:absolute;right:5px;top:5px;padding:2px 4px;background:#000000a0;border:0;color:#9AA0AA}
 .fav.on{color:var(--accent)}
 .ck{position:absolute;left:5px;top:5px;width:16px;height:16px;display:grid;place-items:center;font-size:11px;

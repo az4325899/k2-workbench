@@ -34,8 +34,18 @@ STATIC = os.path.join(HERE, "static")
 DB = os.path.join(DATA, "studio.db")
 COMFY = os.environ.get("COMFY_URL", "http://127.0.0.1:8188")
 OUT_ROOT = os.path.join(WS, "output")
-LORA_NOTES = os.path.join(WS, "lora_notes.json")
-SAMPLES = os.path.join(WS, "lora_samples")
+# 备注/样图允许两处：工程根目录，或打包后的 legacy/data（交付包结构）
+def _pick(paths):
+    for p in paths:
+        if os.path.exists(p):
+            return p
+    return paths[0]
+
+
+LORA_NOTES = _pick([os.path.join(WS, "lora_notes.json"),
+                    os.path.join(WS, "legacy", "data", "lora_notes.json")])
+SAMPLES = _pick([os.path.join(WS, "lora_samples"),
+                 os.path.join(WS, "legacy", "lora_samples")])
 LORA_DIR = r"E:/ai/ComfyUI/models/loras"
 
 OP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -594,16 +604,23 @@ def build_workflow(snap: dict, prompt: str, neg: str, seed: int, w: int, h: int,
 
 
 def free_vram(unload_models: bool = True) -> dict:
-    """释放显存。调用前确认没有其它客户端在跑，避免打断共享任务。"""
+    """释放显存（唯一入口）。
+
+    保守策略：运行队列**或等待队列**非空都拒绝 —— 释放模型会让排队任务重新加载，
+    共享 ComfyUI 下无法彻底消除竞态，因此只在完全空闲时执行。
+    """
     try:
         q = comfy("/queue", timeout=5)
         running = q.get("queue_running") or []
-        if running:
-            return {"ok": False, "error": f"ComfyUI 正在执行 {len(running)} 个任务，已拒绝释放"}
+        pending = q.get("queue_pending") or []
+        if running or pending:
+            return {"ok": False,
+                    "error": f"ComfyUI 仍有任务（运行 {len(running)} / 排队 {len(pending)}），已拒绝释放",
+                    "running": len(running), "pending": len(pending)}
         comfy("/free", {"unload_models": bool(unload_models), "free_memory": True}, timeout=10)
         return {"ok": True, "unload_models": unload_models}
     except Exception as e:
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": f"队列查询失败，保守起见不释放：{e}"}
 
 
 # ------------------------------------------------------------------ 调度器
@@ -613,6 +630,7 @@ def new_client_id() -> str:
 
 
 CLIENT_ID = new_client_id()
+EXEC_TIMEOUT = 900      # 单张执行等待上限（测试可 monkeypatch）
 
 
 DEFAULT_NEG = "low quality, bad anatomy, extra fingers, watermark, text"
@@ -757,6 +775,7 @@ class Scheduler:
         with self.lock:
             if self.thread and self.thread.is_alive():
                 return {"ok": False, "error": "已有任务在跑，先暂停或停止"}
+            scope_ids = [int(x) for x in task_ids] if task_ids else None
             if task_ids:
                 qs = ",".join("?" * len(task_ids))
                 DB.x(f"UPDATE tasks SET status='pending', error=NULL, save_error=NULL WHERE id IN ({qs}) "
@@ -768,7 +787,7 @@ class Scheduler:
             self.t0 = time.time()
             self.paused_total = 0
             self.paused_at = 0
-            self.thread = threading.Thread(target=self._loop, args=(batch_id,), daemon=True)
+            self.thread = threading.Thread(target=self._loop, args=(batch_id, scope_ids), daemon=True)
             self.thread.start()
         self.broadcast({"type": "state"})
         return {"ok": True, "frozen": frozen["frozen"], "kept": frozen["skipped"]}
@@ -801,6 +820,7 @@ class Scheduler:
     def cancel_current(self):
         """取消当前 GPU 任务：只定向中断自己的 prompt，并校验 ComfyUI 实际状态。"""
         pid = self.current_prompt
+        tid = self.current_task          # 固定当前任务，避免中断后误标下一张
         if not pid:
             self.stop_dispatch()
             return {"ok": True, "note": "当前没有运行中的任务，仅停止派发"}
@@ -820,7 +840,6 @@ class Scheduler:
                     break
             except Exception:
                 pass
-        tid = self.current_task
         if ok and tid:
             DB.x("UPDATE tasks SET status='cancelled', error='用户取消' WHERE id=?", (tid,))
             self.broadcast({"type": "task", "id": tid, "status": "cancelled"})
@@ -830,27 +849,41 @@ class Scheduler:
         return {"ok": ok, "note": "已取消当前任务" if ok else "中断已发出，但 ComfyUI 仍在执行（请稍后确认）"}
 
     def cancel_pending(self):
-        """取消本台在 ComfyUI 里排队但未开始的任务（按 prompt_id 精确匹配）。"""
+        """取消本台排队未开始的任务。
+
+        本机 ComfyUI `/queue {"delete": [...]}` 的实现是 `a[1] == id_to_delete`（server.py:1257），
+        即按 **prompt_id** 删除，而不是队列序号；删除后必须重新查询确认仍然存在与否。
+        """
         try:
             mine = {r["prompt_id"] for r in DB.q(
-                "SELECT prompt_id FROM tasks WHERE client_id=? AND status IN ('submitted','pending') AND prompt_id IS NOT NULL",
-                (CLIENT_ID,))}
+                "SELECT prompt_id FROM tasks WHERE client_id=? AND status IN ('submitted','pending') "
+                "AND prompt_id IS NOT NULL", (CLIENT_ID,))}
+            if not mine:
+                return {"ok": True, "deleted": 0, "note": "没有本台排队任务"}
             q = comfy("/queue", timeout=5)
-            deleted = 0
-            for it in q.get("queue_pending") or []:
-                if it[1] in mine:
-                    comfy("/queue", {"delete": [it[0]]}, timeout=5)
-                    DB.x("UPDATE tasks SET status='cancelled', error='用户取消排队' WHERE prompt_id=?", (it[1],))
-                    deleted += 1
+            targets = [it[1] for it in (q.get("queue_pending") or []) if it[1] in mine]
+            if not targets:
+                return {"ok": True, "deleted": 0, "note": "队列里没有本台的等待任务"}
+            comfy("/queue", {"delete": targets}, timeout=5)
+            # 复核：仍在队列里的不能标 cancelled
+            q2 = comfy("/queue", timeout=5)
+            left = {it[1] for it in (q2.get("queue_pending") or [])} | {it[1] for it in (q2.get("queue_running") or [])}
+            gone = [p for p in targets if p not in left]
+            still = [p for p in targets if p in left]
+            for p in gone:
+                DB.x("UPDATE tasks SET status='cancelled', error='用户取消排队' WHERE prompt_id=?", (p,))
             self.broadcast({"type": "state"})
-            return {"ok": True, "deleted": deleted}
+            return {"ok": True, "deleted": len(gone), "stillQueued": len(still),
+                    "note": f"已取消 {len(gone)} 个" + (f"，{len(still)} 个仍在队列" if still else "")}
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
     # ---- 主循环
-    def _loop(self, batch_id: int):
+    def _loop(self, batch_id: int, scope_ids=None):
+        """scope_ids 非空时只执行这些任务（选中生成），不再捞同批次其它任务。"""
         lib = lora_lib()
         nt = notes()
+        scope = set(int(x) for x in scope_ids) if scope_ids else None
         try:
             while True:
                 with self.lock:
@@ -862,10 +895,17 @@ class Scheduler:
                     continue
                 max_retry = int(DB.get_settings().get("maxRetry", 2))
                 # 已耗尽重试的任务不参与自动派发（P0-1：避免死循环）
-                row = DB.q(
-                    "SELECT * FROM tasks WHERE batch_id=? AND status IN ('pending','failed','interrupted') "
-                    "AND COALESCE(attempts, 0) < ? ORDER BY idx LIMIT 1",
-                    (batch_id, max(1, max_retry)), one=True)
+                if scope:
+                    qs = ",".join("?" * len(scope))
+                    row = DB.q(
+                        f"SELECT * FROM tasks WHERE id IN ({qs}) AND status IN ('pending','failed','interrupted') "
+                        f"AND COALESCE(attempts, 0) < ? ORDER BY idx LIMIT 1",
+                        (*scope, max(1, max_retry)), one=True)
+                else:
+                    row = DB.q(
+                        "SELECT * FROM tasks WHERE batch_id=? AND status IN ('pending','failed','interrupted') "
+                        "AND COALESCE(attempts, 0) < ? ORDER BY idx LIMIT 1",
+                        (batch_id, max(1, max_retry)), one=True)
                 if not row:
                     break
                 self._run_task(row, lib, nt)
@@ -908,7 +948,11 @@ class Scheduler:
         try:
             snap = self._plan(row)
         except Exception as e:
-            DB.x("UPDATE tasks SET status='failed', error=? WHERE id=?", (f"冻结失败：{e}", tid))
+            maxr = int(DB.get_settings().get("maxRetry", 2))
+            n = int(row.get("attempts") or 0) + 1
+            DB.x("UPDATE tasks SET attempts=?, status=?, error=? WHERE id=?",
+                 (n, "failed" if n >= maxr else "pending", f"冻结失败：{e}"[:200], tid))
+            self._backoff(n)
             return
 
         seed = int(snap.get("seed") or 0)
@@ -929,7 +973,8 @@ class Scheduler:
         self.broadcast({"type": "task", "id": tid, "status": "submitting"})
 
         try:
-            res = comfy("/prompt", {"prompt": wf, "client_id": CLIENT_ID}, timeout=30)
+            res = comfy("/prompt", {"prompt": wf, "client_id": CLIENT_ID,
+                                    "extra_data": {"client_id": CLIENT_ID, "attempt_id": attempt_id}}, timeout=30)
         except Exception as e:
             msg = str(e)[:200]
             # 提交结果未知 → 对账；无法确认就 recovery_required，绝不盲目重试
@@ -953,7 +998,7 @@ class Scheduler:
 
         t0 = time.time()
         img = None
-        while time.time() - t0 < 900:
+        while time.time() - t0 < EXEC_TIMEOUT:
             # 取消：由 cancel_current 校验后才标记 cancelled，这里只结束等待
             if self.cancel_pid and self.cancel_pid == pid:
                 row2 = DB.q("SELECT status FROM tasks WHERE id=?", (tid,), one=True)
@@ -986,10 +1031,37 @@ class Scheduler:
                 return
 
         if not img:
-            DB.x("UPDATE tasks SET status='failed', error='执行超时' WHERE id=?", (tid,))
-            DB.x("UPDATE attempts SET status='failed', error='执行超时', finished_at=? WHERE attempt_id=?",
-                 (now(), attempt_id))
-            return
+            # 超时 ≠ 失败：先对账，仍在执行就继续等；无法确认则 recovery_required
+            state = self._poll_state(pid)
+            if state in ("running", "pending"):
+                DB.x("UPDATE tasks SET recovery_reason=? WHERE id=?", ("执行超时但仍在 ComfyUI 队列", tid))
+                t1 = time.time()
+                while time.time() - t1 < 900:
+                    time.sleep(3)
+                    try:
+                        h = comfy(f"/history/{pid}", timeout=10)
+                    except Exception:
+                        continue
+                    if pid in h:
+                        imgs = [im for o in (h[pid].get("outputs") or {}).values() for im in (o.get("images") or [])]
+                        if imgs:
+                            img = imgs[0]
+                            break
+                if not img:
+                    DB.x("UPDATE tasks SET status='recovery_required', error='超时且结果未知' WHERE id=?", (tid,))
+                    DB.x("UPDATE attempts SET status='unknown', error='超时结果未知', finished_at=? WHERE attempt_id=?",
+                         (now(), attempt_id))
+                    return
+            elif state == "done":
+                DB.x("UPDATE tasks SET status='failed', error='执行失败（无输出）' WHERE id=?", (tid,))
+                DB.x("UPDATE attempts SET status='failed', error='无输出', finished_at=? WHERE attempt_id=?",
+                     (now(), attempt_id))
+                return
+            else:
+                DB.x("UPDATE tasks SET status='recovery_required', error='超时且不在队列/历史' WHERE id=?", (tid,))
+                DB.x("UPDATE attempts SET status='unknown', error='超时结果未知', finished_at=? WHERE attempt_id=?",
+                     (now(), attempt_id))
+                return
 
         DB.x("UPDATE tasks SET status='saving', out_meta=? WHERE id=?",
              (json.dumps({"filename": img.get("filename"), "subfolder": img.get("subfolder", ""),
@@ -1011,6 +1083,26 @@ class Scheduler:
         if (snap.get("vramPolicy") or "auto") == "lowvram":
             free_vram(unload_models=False)             # 统一走安全入口
 
+    def _poll_state(self, pid: str) -> str:
+        """返回 running / pending / done / unknown。"""
+        try:
+            q = comfy("/queue", timeout=5)
+            ids_run = {it[1] for it in (q.get("queue_running") or [])}
+            ids_pen = {it[1] for it in (q.get("queue_pending") or [])}
+            if pid in ids_run:
+                return "running"
+            if pid in ids_pen:
+                return "pending"
+        except Exception:
+            return "unknown"
+        try:
+            h = comfy(f"/history/{pid}", timeout=8)
+            if pid in h:
+                return "done"
+        except Exception:
+            return "unknown"
+        return "unknown"
+
     def _find_in_queue_by_attempt(self, tid: int) -> str:
         """提交异常后对账：在 ComfyUI 队列里找本任务（同 client_id + 名称前缀）。"""
         try:
@@ -1022,6 +1114,10 @@ class Scheduler:
             if extra.get("client_id") != CLIENT_ID:
                 continue
             pid = it[1]
+            if extra.get("attempt_id"):
+                hit = DB.q("SELECT task_id FROM attempts WHERE attempt_id=?", (extra["attempt_id"],), one=True)
+                if hit and int(hit["task_id"]) == int(tid):
+                    return pid
             h = DB.q("SELECT id FROM tasks WHERE prompt_id=?", (pid,), one=True)
             if h and int(h["id"]) == int(tid):
                 return pid
@@ -1078,6 +1174,9 @@ class Scheduler:
              f"&subfolder={urllib.parse.quote(img.get('subfolder', ''))}&type=output")
         base = f"{int(row['idx'] or 0) + 1:03d}_{safe_name(row['name'])}_{tid}"
         dst = os.path.join(outdir, base + ".png")
+        if os.path.exists(dst):
+            # 已存在同名作品：不覆盖，改用带版本后缀的新文件
+            dst = os.path.join(outdir, f"{base}_v{int(time.time()) % 100000}.png")
         try:
             data = OP.open(COMFY + q, timeout=120).read()
             tmp = dst + ".part"
@@ -1111,7 +1210,10 @@ class Scheduler:
             payload = {
                 "krea_studio": {
                     "version": 3,
-                    "task_id": tid, "attempt_id": row.get("attempt_id"), "seed": seed,
+                    "task_id": tid,
+                    "attempt_id": (DB.q("SELECT attempt_id FROM tasks WHERE id=?", (tid,), one=True) or {}).get("attempt_id")
+                    or row.get("attempt_id"),
+                    "seed": seed,
                     "raw_prompt": snap.get("rawPrompt") or row.get("prompt"),
                     "final_prompt": snap.get("finalPrompt") or pos,
                     "negative": snap.get("negative") or neg,
@@ -1148,6 +1250,15 @@ class Scheduler:
         except Exception as e:
             print("[itxt]", e, flush=True)
 
+        # 幂等：同一任务重复补存只更新记录，不新增重复作品
+        old = DB.q("SELECT id FROM images WHERE task_id=? ORDER BY id DESC LIMIT 1", (tid,), one=True)
+        if old:
+            DB.x("UPDATE images SET path=?, thumb=?, w=?, h=?, seed=?, loras=?, seconds=?, prompt=?, neg=?, "
+                 "snapshot=?, meta_ok=? WHERE id=?",
+                 (dst, tpath, rw, rh, seed, json.dumps(loras, ensure_ascii=False), seconds, pos, neg,
+                  json.dumps(snap, ensure_ascii=False), meta_ok, old["id"]))
+            DB.x("UPDATE tasks SET out_path=? WHERE id=?", (dst, tid))
+            return True
         DB.x("INSERT INTO images(task_id,batch_id,path,thumb,w,h,seed,loras,seconds,prompt,neg,snapshot,meta_ok,created_at)"
              " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
              (tid, row["batch_id"], dst, tpath, rw, rh, seed,

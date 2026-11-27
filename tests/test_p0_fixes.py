@@ -22,6 +22,11 @@ import core  # noqa: E402
 def tmp_db(tmp_path, monkeypatch):
     db = core.DBH(str(tmp_path / "t.db"))
     monkeypatch.setattr(core, "DB", db)
+    try:
+        import app as _app
+        monkeypatch.setattr(_app, "DB", db)          # 让 API 层也用同一个测试库
+    except Exception:
+        pass
     monkeypatch.setattr(core, "lora_lib", lambda: ["krea2_darkbrush.safetensors"])
     monkeypatch.setattr(core, "notes", lambda: {})
     monkeypatch.setattr(core, "comfy_alive", lambda: True)

@@ -10,7 +10,7 @@ import { P, onProgress } from '../stores/useProgress'
 import { onMounted as _onM } from 'vue'
 
 const viewerIdx = ref(-1)
-const layout = ref<'grid' | 'justified' | 'masonry'>('grid')
+const layout = ref<'auto' | 'grid' | 'justified' | 'masonry'>('auto')
 const stageEl = ref<HTMLElement | null>(null)
 const stageW = ref(1200)
 const focus = ref(0)
@@ -148,9 +148,21 @@ function onKey(e: KeyboardEvent) {
   el?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
 }
 
+/** 智能适应：1 张放大居中 / 2 张并排 / 3–6 张按空间算密度 / 更多走等高 */
+const smart = computed(() => {
+  if (layout.value !== 'auto') return null
+  const n = S.images.length
+  if (n === 0) return null
+  if (n === 1) return { kind: 'single' as const }
+  if (n === 2) return { kind: 'pair' as const }
+  if (n <= 6) return { kind: 'grid' as const, cols: n <= 4 ? 2 : 3 }
+  return { kind: 'justified' as const }
+})
+
 /** 自适应等高：按目标行高把图分组，同组内按比例分配宽度 */
 const justifiedRows = computed(() => {
-  if (layout.value !== 'justified') return []
+  const on = layout.value === 'justified' || (layout.value === 'auto' && (smart.value?.kind === 'justified'))
+  if (!on) return []
   const target = S.cardW * 0.82
   const gap = 10
   const rows: { items: typeof S.images; h: number }[] = []
@@ -181,9 +193,12 @@ const masonryCols = computed(() => Math.max(2, Math.round((stageW.value - 40) / 
       <div class="segv">
         <button :class="{ on: S.view === 'grid' }" title="作品" @click="S.view = 'grid'"><Icon n="grid" :s="14" /></button>
         <button :class="{ on: S.view === 'list' }" title="任务" @click="S.view = 'list'"><Icon n="list" :s="14" /></button>
-        <button v-if="S.view === 'grid'" :class="{ on: layout === 'grid' }" title="等宽网格" @click="layout = 'grid'"><Icon n="grid" :s="14" /></button>
-        <button v-if="S.view === 'grid'" :class="{ on: layout === 'justified' }" title="自适应等高" @click="layout = 'justified'">≡</button>
-        <button v-if="S.view === 'grid'" :class="{ on: layout === 'masonry' }" title="瀑布流" @click="layout = 'masonry'">▥</button>
+      </div>
+      <div v-if="S.view === 'grid'" class="segv">
+        <button :class="{ on: layout === 'auto' }" title="自动（按数量适应）" @click="layout = 'auto'">自动</button>
+        <button :class="{ on: layout === 'grid' }" title="等宽网格" @click="layout = 'grid'">网格</button>
+        <button :class="{ on: layout === 'justified' }" title="自适应等高" @click="layout = 'justified'">等高</button>
+        <button :class="{ on: layout === 'masonry' }" title="瀑布流" @click="layout = 'masonry'">瀑布</button>
       </div>
       <span class="mono">{{ S.images.length }} 张 · {{ S.tasks.length }} 任务</span>
       <div class="grow"></div>
@@ -219,8 +234,28 @@ const masonryCols = computed(() => Math.max(2, Math.round((stageW.value - 40) / 
     </div>
 
     <div v-if="S.view === 'grid'" ref="stageEl" class="stage scroll">
-      <!-- 等宽网格 -->
-      <div v-if="layout === 'grid'" class="grid" :style="{ gridTemplateColumns: `repeat(auto-fill, minmax(${S.cardW}px, 1fr))` }">
+      <!-- 智能适应：单张 / 两张 -->
+      <div v-if="smart?.kind === 'single'" class="solo">
+        <figure v-for="im in S.images" :key="im.id" @click="open(im)">
+          <button class="pick" :class="{ on: sel.has(im.id) }" @click.stop="toggleSel(im.id)">{{ sel.has(im.id) ? '✓' : '' }}</button>
+          <img :src="`/api/thumb?id=${im.id}`" alt="" />
+          <figcaption class="mono">{{ im.w }}×{{ im.h }} · #{{ im.task_id }}</figcaption>
+        </figure>
+      </div>
+      <div v-else-if="smart?.kind === 'pair'" class="pair">
+        <figure v-for="im in S.images" :key="im.id" @click="open(im)">
+          <button class="pick" :class="{ on: sel.has(im.id) }" @click.stop="toggleSel(im.id)">{{ sel.has(im.id) ? '✓' : '' }}</button>
+          <img :src="`/api/thumb?id=${im.id}`" alt="" />
+        </figure>
+      </div>
+
+      <!-- 等宽网格（auto 的 3~6 张也走这里） -->
+      <div v-if="layout === 'grid' || smart?.kind === 'grid'" class="grid"
+           :class="{ fitted: smart?.kind === 'grid' }"
+           :style="smart?.kind === 'grid'
+             ? { gridTemplateColumns: `repeat(${smart.cols}, minmax(0, 1fr))`,
+                 gridTemplateRows: `repeat(${Math.ceil(S.images.length / smart.cols)}, minmax(0, 1fr))` }
+             : { gridTemplateColumns: `repeat(auto-fill, minmax(${S.cardW}px, 1fr))` }">
         <Viewfinder v-if="runningTask" :ratio="runningTask.ratio || '2:3'"
                     :step="P.step" :total="P.total" :preview="P.preview"
                     :label="`${runningTask.name}`" />
@@ -234,7 +269,10 @@ const masonryCols = computed(() => Math.max(2, Math.round((stageW.value - 40) / 
               <button class="ghost" @click="rate(im, 'star', $event)"><Icon n="star" :s="14" /></button>
             </span>
           </div>
-          <figcaption class="mono">{{ im.w }}×{{ im.h }}<em v-if="im.rating">{{ '★'.repeat(im.rating) }}</em></figcaption>
+          <figcaption class="mono">{{ im.w }}×{{ im.h }}
+            <em v-if="im.rating">{{ '★'.repeat(im.rating) }}</em>
+            <i v-if="im.fav" class="favmark">♥</i>
+          </figcaption>
         </figure>
       </div>
       <!-- 自适应等高 -->
@@ -282,6 +320,19 @@ const masonryCols = computed(() => Math.max(2, Math.round((stageW.value - 40) / 
 .stage.list{padding:0;display:flex;flex-direction:column}
 .grid{display:grid;gap:10px;align-content:start}
 .grid figure{align-self:start}
+.grid.fitted{height:calc(100vh - 250px);align-content:stretch}
+.grid.fitted figure{align-self:stretch;display:grid;place-items:center;background:transparent;
+  box-shadow:none;padding:2px;min-height:0;min-width:0;overflow:hidden}
+.grid.fitted img{max-width:100%;max-height:100%;width:auto;height:auto;min-height:0;min-width:0;
+  box-shadow:0 8px 24px #0006}
+.solo{display:grid;place-items:center;padding:8px 0}
+.solo figure{max-width:min(100%,1100px);background:transparent;box-shadow:none;cursor:zoom-in}
+.solo img{max-height:calc(100vh - 210px);width:auto;max-width:100%;display:block;
+  box-shadow:0 24px 60px #0008,inset 0 0 0 1px rgba(255,255,255,.08)}
+.solo figcaption{margin-top:8px}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:14px;align-items:start}
+.pair figure{margin:0}
+.pair img{width:100%;height:auto;display:block}
 .just{display:flex;flex-direction:column;gap:10px}
 .jrow{display:flex;gap:10px}
 .jrow figure{flex:0 0 auto;height:100%}
@@ -297,7 +348,9 @@ const masonryCols = computed(() => Math.max(2, Math.round((stageW.value - 40) / 
 .fseg button.on{background:var(--bg-selected);color:var(--text-primary)}
 .filters .ghost.on{color:var(--accent)}
 .pick{position:absolute;left:6px;top:6px;width:16px;height:16px;padding:0;font-size:11px;line-height:1;
-  border-radius:3px;background:#000000a0;border:1px solid rgba(255,255,255,.25);color:var(--accent);z-index:2}
+  border-radius:3px;background:#000000a0;border:1px solid rgba(255,255,255,.25);color:var(--accent);z-index:2;
+  opacity:0;transition:opacity var(--dur) var(--ease)}
+figure:hover .pick,.pick.on{opacity:1}
 .pick.on{border-color:var(--accent);background:rgba(210,245,120,.18)}
 figure{margin:0;position:relative;background:var(--bg-surface);cursor:zoom-in;
   box-shadow:inset 0 0 0 1px rgba(255,255,255,.08);transition:box-shadow var(--dur) var(--ease)}
@@ -316,6 +369,7 @@ figcaption{position:absolute;top:6px;left:8px;color:#fff;font-size:10.5px;opacit
   transition:opacity var(--dur) var(--ease);text-shadow:0 1px 3px #000}
 figure:hover figcaption{opacity:.85}
 figcaption em{color:var(--accent);font-style:normal;margin-left:6px}
+figcaption .favmark{color:#ff7d9c;font-style:normal;margin-left:6px}
 .empty{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;
   color:var(--text-group);padding:60px 0}
 .empty b{color:var(--text-secondary);font-size:14px;font-weight:600}

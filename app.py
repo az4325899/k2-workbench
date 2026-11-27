@@ -175,33 +175,46 @@ class MatrixReq(BaseModel):
 AXIS_KEYS = {"cfg", "steps", "upDen", "seed", "ratio", "sampler", "loraWeight"}
 
 
-def _axis_patch(axis: MatrixAxis, v: Any) -> dict:
-    k = axis.key
-    if k == "ratio":
-        return {"ratio": str(v)}
-    if k == "loraWeight":
-        if not axis.lora:
-            raise HTTPException(400, "LoRA 权重轴需要指定 LoRA")
-        return {"loraMode": "fixed", "loraFixed": [{"name": axis.lora, "weight": float(v), "clipWeight": 0}]}
-    if k in ("cfg", "upDen", "pxScale"):
-        return {k: float(v)}
-    if k in ("steps", "upSteps", "seed"):
-        return {k: int(float(v))}
-    if k in ("sampler", "scheduler"):
-        return {k: str(v)}
-    raise HTTPException(400, f"不支持的轴变量：{k}")
+def _apply_lora_weight(loras: list[dict], name: str, weight: float) -> list[dict]:
+    """在完整组合上改单个 LoRA 的权重，保留顺序、其它 LoRA 与 CLIP 权重。"""
+    out, hit = [], False
+    for l in loras:
+        if l.get("name") == name:
+            out.append({**l, "weight": float(weight)})
+            hit = True
+        else:
+            out.append(dict(l))
+    if not hit:
+        out.append({"name": name, "weight": float(weight), "clipWeight": 0})
+    return out
+
+
+AXIS_NUM = {"cfg", "upDen", "pxScale", "steps", "upSteps", "seed"}
 
 
 @app.post("/api/matrix/run")
 def matrix_run(r: MatrixReq):
-    """X/Y 矩阵：冻结全部非实验变量，只让两个轴变化。"""
+    """X/Y 矩阵：冻结全部非实验变量，只让两个轴变化（LoRA 轴做局部权重修改）。"""
     if r.axisX.key not in AXIS_KEYS or r.axisY.key not in AXIS_KEYS:
         raise HTTPException(400, "轴变量不在支持范围")
     if not r.axisX.values or not r.axisY.values:
         raise HTTPException(400, "X/Y 至少各给一个值")
     if r.axisX.key == r.axisY.key:
-        if not (r.axisX.key == "loraWeight" and r.axisX.lora != r.axisY.lora):
-            raise HTTPException(400, "X/Y 不能使用同一个变量（LoRA 权重轴需分别指定不同 LoRA）")
+        # 允许两个 LoRA 权重轴（不同 LoRA），其余变量不允许重复
+        if r.axisX.key == "loraWeight" and (r.axisX.lora or "") != (r.axisY.lora or ""):
+            pass
+        elif r.axisX.key == "loraWeight":
+            raise HTTPException(400, "两个 LoRA 轴必须指定不同 LoRA")
+        else:
+            raise HTTPException(400, "X/Y 不能是同一变量")
+    for ax, nm in ((r.axisX, "X"), (r.axisY, "Y")):
+        if ax.key == "loraWeight" and not ax.lora:
+            raise HTTPException(400, f"{nm} 轴为 LoRA 权重时必须指定 LoRA")
+        if ax.key in ("cfg", "upDen", "pxScale", "steps", "upSteps", "seed"):
+            try:
+                [float(v) for v in ax.values]
+            except Exception:
+                raise HTTPException(400, f"{nm} 轴取值必须是数字")
     if len(r.axisX.values) * len(r.axisY.values) > 64:
         raise HTTPException(400, "矩阵超过 64 格，请减少取值")
 
@@ -212,56 +225,85 @@ def matrix_run(r: MatrixReq):
     if not prompt.strip():
         raise HTTPException(400, "缺少基础提示词")
 
-    # 基线：当前生效参数（批次层），整份冻结
     base = core.effective_settings(r.batch, src)
     base_seed = int(r.seed or (src["seed"] if src and src.get("seed") else 0) or
                     (int(time.time() * 1000) % 2_000_000_000))
     lib = lora_lib()
     nt = notes()
-    base_loras = core.resolve_loras(base, base_seed, 0, lib, nt)
+    base_loras = core.resolve_loras(base, base_seed, int((src or {}).get("idx") or 0), lib, nt)
+
+    seed_axis = None
+    if r.axisX.key == "seed":
+        seed_axis = r.axisX.values
+    elif r.axisY.key == "seed":
+        seed_axis = r.axisY.values
 
     idx0 = (DB.q("SELECT COALESCE(MAX(idx),-1) m FROM tasks WHERE batch_id=?", (r.batch,), one=True)["m"] or -1) + 1
-    cells, n = [], 0
+    cells, rows_to_insert = [], []
+    n = 0
     for yi, vy in enumerate(r.axisY.values):
         for xi, vx in enumerate(r.axisX.values):
-            patch = {}
-            patch.update(_axis_patch(r.axisX, vx))
-            patch.update(_axis_patch(r.axisY, vy))
-            # 仅 seed 轴改变 seed，否则所有单元格同 seed（控制变量）
-            seed = int(patch.pop("seed", base_seed)) if (r.axisX.key == "seed" or r.axisY.key == "seed") else base_seed
-            loras = patch.pop("loraFixed", base_loras) if patch.get("loraMode") == "fixed" else base_loras
             eff = dict(base)
-            eff.update({k: v for k, v in patch.items() if k not in ("loraFixed", "loraMode")})
+            loras = [dict(l) for l in base_loras]
+            seed = base_seed
+            for ax, v in ((r.axisX, vx), (r.axisY, vy)):
+                k = ax.key
+                if k == "loraWeight":
+                    loras = _apply_lora_weight(loras, ax.lora or "", float(v))
+                elif k == "ratio":
+                    ratio = str(v)
+                elif k == "seed":
+                    seed = int(float(v))
+                elif k in ("steps", "upSteps"):
+                    eff[k] = int(float(v))
+                elif k in ("cfg", "upDen", "pxScale"):
+                    eff[k] = float(v)
+                elif k in ("sampler", "scheduler"):
+                    eff[k] = str(v)
+            eff["loraMode"] = "fixed"
+            eff["loraFixed"] = loras
             eff["seed"] = seed
-            ratio_cell = patch.get("ratio", ratio)
-            bw, bh = core.ratio_size(ratio_cell, float(eff.get("pxScale") or 1))
+            eff["ratio"] = ratio
+            bw, bh = core.ratio_size(ratio, float(eff.get("pxScale") or 1))
             fw, fh = core.final_size(bw, bh, float(eff.get("up") or 1), int(eff.get("upMax") or 2816))
             pos = ", ".join([x for x in [eff.get("pre"), prompt, eff.get("post")] if x])
             negf = neg or core.DEFAULT_NEG
             snap = dict(eff)
             snap.update({"loras": loras, "seed": seed, "bw": bw, "bh": bh, "fw": fw, "fh": fh,
-                         "ratio": ratio_cell, "rawPrompt": prompt, "finalPrompt": pos, "negative": negf,
-                         "frozen_at": now(), "snapshot_version": 2, "matrix": True})
+                         "ratio": ratio, "rawPrompt": prompt, "finalPrompt": pos, "negative": negf,
+                         "frozen_at": core.now(), "snapshot_version": 2, "matrix": True})
             wf = core.build_workflow(snap, pos, negf, seed, bw, bh, fw, fh, loras,
                                      f"studio/MX_{core.safe_name(str(vx))}_{core.safe_name(str(vy))}")
             snap["workflow"] = wf
             name = f"MX_{r.axisX.key}{_vtag(vx)}_x_{r.axisY.key}{_vtag(vy)}"[:60]
-            tid = DB.x(
-                "INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,seed,status,snapshot,cfg_hash,created_at)"
-                " VALUES(?,?,?,?,?,?,?, 'pending', ?, ?, ?)",
-                (r.batch, idx0 + n, name, prompt, negf, ratio_cell, seed,
-                 json.dumps(snap, ensure_ascii=False),
-                 core.sha(json.dumps([pos, negf, seed, loras], sort_keys=True)), now()))
-            cells.append({"x": xi, "y": yi, "vx": vx, "vy": vy, "task": tid})
+            rows_to_insert.append((r.batch, idx0 + n, name, prompt, negf, ratio, seed, "pending",
+                                   json.dumps(snap, ensure_ascii=False),
+                                   core.sha(json.dumps([pos, negf, seed, bw, bh, fw, fh, loras], sort_keys=True)),
+                                   core.now()))
+            cells.append({"x": xi, "y": yi, "vx": vx, "vy": vy, "idx": idx0 + n})
             n += 1
 
-    DB.x("UPDATE batches SET updated_at=? WHERE id=?", (now(), r.batch))
-    DB.x("INSERT INTO matrices(batch_id,axis_x,axis_y,cells,created_at) VALUES(?,?,?,?,?)",
-         (r.batch, json.dumps(r.axisX.model_dump(), ensure_ascii=False),
-          json.dumps(r.axisY.model_dump(), ensure_ascii=False),
-          json.dumps(cells, ensure_ascii=False), now()))
+    # 事务：所有单元格 + 矩阵记录一起写，失败则整体回滚
+    try:
+        with DB.lock, DB.conn() as c:
+            ids = []
+            for row in rows_to_insert:
+                cur = c.execute(
+                    "INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,seed,status,snapshot,cfg_hash,created_at)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?)", row)
+                ids.append(cur.lastrowid)
+            for cell, tid in zip(cells, ids):
+                cell["task"] = tid
+            c.execute("INSERT INTO matrices(batch_id,axis_x,axis_y,cells,created_at) VALUES(?,?,?,?,?)",
+                      (r.batch, json.dumps(r.axisX.model_dump(), ensure_ascii=False),
+                       json.dumps(r.axisY.model_dump(), ensure_ascii=False),
+                       json.dumps(cells, ensure_ascii=False), core.now()))
+            c.execute("UPDATE batches SET updated_at=? WHERE id=?", (core.now(), r.batch))
+    except Exception as e:
+        raise HTTPException(500, f"矩阵创建失败，已回滚：{e}")
+
     return ok(cells=cells, cols=len(r.axisX.values), rows=len(r.axisY.values), count=n,
-              seed=base_seed, frozenLoras=base_loras)
+              seed=base_seed, baseLoras=base_loras)
 
 
 @app.get("/api/matrix/latest")
@@ -605,6 +647,9 @@ def del_batch(p: dict):
 @app.post("/api/tasks/update")
 def update_task(p: dict):
     tid = int(p.get("id") or 0)
+    row = DB.q("SELECT status, snapshot FROM tasks WHERE id=?", (tid,), one=True)
+    if row and row.get("snapshot") and not p.get("refreeze"):
+        raise HTTPException(409, "该任务已冻结参数；如需修改请传 refreeze=true 建立新快照")
     fields, args = [], []
     for k in ("name", "prompt", "neg", "ratio", "seed"):
         if k in p:
@@ -612,6 +657,9 @@ def update_task(p: dict):
             args.append(p[k])
     if fields:
         DB.x(f"UPDATE tasks SET {','.join(fields)} WHERE id=?", tuple(args + [tid]))
+    if p.get("refreeze"):
+        DB.x("UPDATE tasks SET snapshot=NULL WHERE id=?", (tid,))
+        core.freeze_batch(0, [tid], force=True)
     return ok()
 
 
@@ -777,6 +825,13 @@ def retry(r: IdsReq):
 
 @app.post("/api/task/retry")
 def task_retry(r: IdReq):
+    t = DB.q("SELECT status FROM tasks WHERE id=?", (r.id,), one=True)
+    if not t:
+        raise HTTPException(404, "任务不存在")
+    if t["status"] in ("submitting", "submitted", "running", "saving", "recovery_required"):
+        raise HTTPException(409, f"任务当前状态 {t['status']}，不能直接重试（结果未知需先对账）")
+    if t["status"] == "save_failed":
+        raise HTTPException(409, "该任务只是落盘失败，请用补存（resave），不要重新生成")
     DB.x("UPDATE tasks SET status='pending', attempts=0, error=NULL WHERE id=?", (r.id,))
     return SCH.run_batch(int(r.batch or 0), [r.id])
 
@@ -798,25 +853,49 @@ def _gcd(a: int, b: int) -> int:
 
 
 def _add_regen_task(img: dict, batch: int, seed: int, loras: Optional[list[dict]] = None) -> int:
-    w, h = int(img["w"] or 1), int(img["h"] or 1)
-    g = _gcd(w, h)
-    ratio = f"{max(1, w // g)}:{max(1, h // g)}"
-    if int(ratio.split(":")[0]) > 32:
-        ratio = "1:1"
-    idx = (DB.q("SELECT COALESCE(MAX(idx),-1) m FROM tasks WHERE batch_id=?", (batch,), one=True)["m"] or -1) + 1
+    """从历史图快照派生新任务：换 seed 时同步重建快照与工作流（真实提交的内容）。"""
     snap = {}
     try:
         snap = json.loads(img.get("snapshot") or "{}")
     except Exception:
         pass
-    if loras is not None:
-        snap["loras"] = loras
-        snap["loraMode"] = "fixed"
-        snap["loraFixed"] = loras
+    if not snap:
+        raise HTTPException(409, "该作品没有参数快照，无法保证同参复现")
+
+    new_seed = int(seed or 0) or (int(time.time() * 1000) % 2_000_000_000)
+    use_loras = [{"name": l["name"], "weight": float(l.get("weight", 1.0)),
+                  "clipWeight": float(l.get("clipWeight", 0) or 0)} for l in (loras or snap.get("loras") or [])]
+    snap["seed"] = new_seed
+    snap["loras"] = use_loras
+    snap["loraMode"] = "fixed"
+    snap["loraFixed"] = use_loras
+
+    # 画幅：直接读快照，不用输出宽高反推；无快照尺寸时才退回图片尺寸（不做 1:1 静默回退）
+    ratio = snap.get("ratio")
+    bw, bh = int(snap.get("bw") or 0), int(snap.get("bh") or 0)
+    if not (bw and bh):
+        w, h = int(img["w"] or 512), int(img["h"] or 512)
+        ratio = ratio or f"{w}:{h}"
+        bw, bh = w, h
+    fw = int(snap.get("fw") or bw)
+    fh = int(snap.get("fh") or bh)
+    snap["bw"], snap["bh"], snap["fw"], snap["fh"] = bw, bh, fw, fh
+    snap["ratio"] = ratio or "2:3"
+
+    pos = snap.get("finalPrompt") or img["prompt"]
+    neg = snap.get("negative") or img["neg"] or core.DEFAULT_NEG
+    wf = core.build_workflow(snap, pos, neg, new_seed, bw, bh, fw, fh, use_loras,
+                             f"studio/{core.safe_name((img.get('name') or 'regen'))}_v")
+    snap["workflow"] = wf
+    snap["derived_from_image"] = img.get("id")
+    snap["frozen_at"] = core.now()
+
+    idx = (DB.q("SELECT COALESCE(MAX(idx),-1) m FROM tasks WHERE batch_id=?", (batch,), one=True)["m"] or -1) + 1
     nm = ((img.get("name") or "regen") + "_v")[:60]
-    tid = DB.x("INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,seed,status,snapshot,created_at)"
-               " VALUES(?,?,?,?,?,?,?, 'pending', ?, ?)",
-               (batch, idx, nm, img["prompt"], img["neg"], ratio, seed, json.dumps(snap, ensure_ascii=False), now()))
+    tid = DB.x("INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,seed,status,snapshot,cfg_hash,created_at)"
+               " VALUES(?,?,?,?,?,?,?, 'pending', ?, ?, ?)",
+               (batch, idx, nm, pos, neg, snap["ratio"], new_seed, json.dumps(snap, ensure_ascii=False),
+                core.sha(json.dumps([pos, neg, new_seed, use_loras], sort_keys=True)), core.now()))
     return tid
 
 
@@ -828,6 +907,7 @@ def regen(r: RegenReq):
     batch = int(r.batch or img["batch_id"])
     seed = int(img["seed"] or 0) if r.seedMode == "same" else 0
     tid = _add_regen_task(img, batch, seed)
+    seed = (DB.q("SELECT seed FROM tasks WHERE id=?", (tid,), one=True) or {}).get("seed") or seed
     return ok(task=tid, seed=seed)
 
 
@@ -851,7 +931,10 @@ def regen_batch(r: BatchRegenReq):
                 for l in loras:
                     w = max(0.05, round((float(l.get("weight", 1.0)) + (v - (r.variants - 1) / 2) * 0.1) * 20) / 20)
                     l2.append({"name": l["name"], "weight": w, "clipWeight": l.get("clipWeight", 0)})
-            created.append(_add_regen_task(img, r.batch, seed, l2))
+            try:
+                created.append(_add_regen_task(img, r.batch, seed, l2))
+            except HTTPException as e:
+                return JSONResponse(status_code=e.status_code, content={"error": e.detail, "created": created})
     return ok(tasks=created, count=len(created))
 
 
@@ -864,10 +947,13 @@ def _safe(p: str, must_exist=True) -> str:
         raise HTTPException(400, "缺少路径")
     roots = list(SAFE_ROOTS)
     try:
-        roots.append(os.path.realpath(core.DB.get_settings().get("outDir") or ""))
+        out = (core.DB.get_settings().get("outDir") or "").strip()
+        if out:
+            roots.append(os.path.realpath(out))          # 空值绝不等于当前目录
         roots.append(os.path.realpath(core.SAMPLES))
     except Exception:
         pass
+    roots = [r for r in roots if r and os.path.abspath(r) != os.path.abspath(os.getcwd())]
     fp = os.path.realpath(p)
     if not any(fp == r or fp.startswith(r + os.sep) for r in roots if r):
         raise HTTPException(403, "路径不在允许的目录内")

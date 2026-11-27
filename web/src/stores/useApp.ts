@@ -21,6 +21,8 @@ export const S = reactive({
   drawer: '' as '' | 'import' | 'log',
   picker: false,
   ws: 'work' as 'work' | 'lora' | 'gallery' | 'queue' | 'matrix',
+  wide: true,
+  panel: false,
   scope: 'global' as 'global' | 'batch' | 'task',
   selTasks: new Set<number>(),
   scopeData: null as ScopeView | null,

@@ -130,6 +130,8 @@ const rightW = ref(Number(localStorage.getItem('ks_rightW') || 320))
 
 function applyNarrow() {
   wide.value = window.innerWidth >= 1440
+  S.wide = wide.value
+  if (!wide.value) syncWidths()
   syncWidths()
 }
 function syncWidths() {
@@ -161,8 +163,8 @@ function startDrag(which: 'left' | 'right', e: PointerEvent) {
   <div class="shell" :class="S.ws">
     <TopBar @import="S.drawer = 'import'" />
     <NavRail />
-    <ProjectPanel v-show="wide && (S.ws === 'work' || S.ws === 'gallery')" />
-    <div v-show="wide && (S.ws === 'work' || S.ws === 'gallery')" class="rz rz-l" @pointerdown="startDrag('left', $event)"></div>
+    <ProjectPanel v-if="wide && (S.ws === 'work' || S.ws === 'gallery')" />
+    <div v-if="wide && (S.ws === 'work' || S.ws === 'gallery')" class="rz rz-l" @pointerdown="startDrag('left', $event)"></div>
     <Canvas v-if="S.ws === 'work' || S.ws === 'gallery'" />
     <LoraWorkspace v-else-if="S.ws === 'lora'" />
     <QueueWorkspace v-else-if="S.ws === 'queue'" />
@@ -173,12 +175,20 @@ function startDrag(which: 'left' | 'right', e: PointerEvent) {
     </template>
     <StatusBar />
   </div>
+  <!-- 窄屏项目抽屉：折叠后可重新呼出 -->
+  <div v-if="!S.wide && S.panel" class="panel-mask" @click.self="S.panel = false">
+    <div class="panel-drawer"><ProjectPanel /></div>
+  </div>
   <ImportDrawer v-if="S.drawer === 'import'" />
   <LoraPicker v-if="S.picker" @close="S.picker = false" />
   <CommandPalette v-if="pal" @close="pal = false" />
 </template>
 
 <style scoped>
+.panel-mask{position:fixed;inset:0;background:rgba(6,6,7,.55);z-index:70;display:flex}
+.panel-drawer{width:260px;height:100%;background:var(--bg-surface);border-right:1px solid var(--border-default);
+  box-shadow:16px 0 40px #000a}
+.panel-drawer :deep(.proj){width:100%;height:100%;border-right:0}
 .shell{height:100vh;display:grid;
   grid-template-columns:54px var(--left-w,240px) minmax(0,1fr) var(--right-w,320px);
   grid-template-rows:44px minmax(0,1fr) 30px}

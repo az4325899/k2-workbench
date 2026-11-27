@@ -131,7 +131,7 @@ pending ──► submitted ──► running ──► saving ──► complet
 1. **技术栈**：未使用 Vue3+TS+Vite+Pinia（理由见 §1）；未使用 FastAPI。
 2. **前端架构**：仍是单文件，未拆分 views/components/stores。
 3. **虚拟列表**：任务表一次渲染全部行，1000 条会卡；目前实测 100 条正常。
-4. **LoRA 资产库**：无收藏、使用次数统计、分类标签、组合保存；样图与备注来自 `lora_notes.json`，未做在线拉取。
+4. **LoRA 资产库**：无收藏、使用次数统计、分类标签、组合保存；样图与备注来自 `lora_notes.json` + `lora_samples/`（源码读取时优先工程根目录，其次 `legacy/data/lora_notes.json`；LoRA 权重文件固定读 `E:/ai/ComfyUI/models/loras`），未做在线拉取。
 5. **对比实验模式**：未实现「同 seed 不同 LoRA 并排对比」。
 6. **作品管理**：无星级、批量导出、并排对比、重采样、二次生成按钮。
 7. **导入增强**：CSV/JSON 未做结构化映射（当纯文本导入）；无批量替换关键词、无单任务参数覆盖。
