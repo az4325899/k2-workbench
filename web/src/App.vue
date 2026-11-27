@@ -10,6 +10,7 @@ import ImportDrawer from './components/ImportDrawer.vue'
 import LoraPicker from './components/LoraPicker.vue'
 import LoraWorkspace from './workspaces/LoraWorkspace.vue'
 import QueueWorkspace from './workspaces/QueueWorkspace.vue'
+import SettingsPanel from './components/SettingsPanel.vue'
 import MatrixWorkspace from './workspaces/MatrixWorkspace.vue'
 import CommandPalette from './components/CommandPalette.vue'
 import { S, boot, pullState, say, loadScope } from './stores/useApp'
@@ -24,6 +25,7 @@ let timer: number | undefined
 onMounted(async () => {
   try { await boot() } catch (e: any) { console.error(e); S.log.push('启动失败：' + e.message) }
   timer = window.setInterval(pullState, 3000)
+  try { S.caps = await api.caps() as any } catch { /* 离线也继续 */ }
   if (S.stat.client_id) setClientId(S.stat.client_id)
   connectWS()
   // 窄视口自动折叠左侧项目栏（方案 §2.2）
@@ -163,15 +165,15 @@ function startDrag(which: 'left' | 'right', e: PointerEvent) {
   <div class="shell" :class="S.ws">
     <TopBar @import="S.drawer = 'import'" />
     <NavRail />
-    <ProjectPanel v-if="wide && (S.ws === 'work' || S.ws === 'gallery')" />
-    <div v-if="wide && (S.ws === 'work' || S.ws === 'gallery')" class="rz rz-l" @pointerdown="startDrag('left', $event)"></div>
-    <Canvas v-if="S.ws === 'work' || S.ws === 'gallery'" />
+    <ProjectPanel v-if="wide && S.ws === 'work'" />
+    <div v-if="wide && S.ws === 'work'" class="rz rz-l" @pointerdown="startDrag('left', $event)"></div>
+    <Canvas v-if="S.ws === 'work'" />
     <LoraWorkspace v-else-if="S.ws === 'lora'" />
     <QueueWorkspace v-else-if="S.ws === 'queue'" />
     <MatrixWorkspace v-else />
-    <template v-if="S.ws === 'work' || S.ws === 'gallery'">
+    <template v-if="S.ws === 'work'">
       <div class="rz rz-r" @pointerdown="startDrag('right', $event)"></div>
-      <Inspector v-if="S.ws === 'work'" />
+      <Inspector />
     </template>
     <StatusBar />
   </div>
@@ -181,6 +183,7 @@ function startDrag(which: 'left' | 'right', e: PointerEvent) {
   </div>
   <ImportDrawer v-if="S.drawer === 'import'" />
   <LoraPicker v-if="S.picker" @close="S.picker = false" />
+  <SettingsPanel v-if="S.settingsOpen" />
   <CommandPalette v-if="pal" @close="pal = false" />
 </template>
 
@@ -190,15 +193,14 @@ function startDrag(which: 'left' | 'right', e: PointerEvent) {
   box-shadow:16px 0 40px #000a}
 .panel-drawer :deep(.proj){width:100%;height:100%;border-right:0}
 .shell{height:100vh;display:grid;
-  grid-template-columns:54px var(--left-w,240px) minmax(0,1fr) var(--right-w,320px);
+  grid-template-columns:var(--nav-w,176px) var(--left-w,240px) minmax(0,1fr) var(--right-w,320px);
   grid-template-rows:44px minmax(0,1fr) 30px}
-.shell.gallery{grid-template-columns:54px var(--left-w,240px) minmax(0,1fr)}
-.shell.lora,.shell.queue,.shell.matrix{grid-template-columns:54px minmax(0,1fr)}
+.shell.lora,.shell.queue,.shell.matrix{grid-template-columns:var(--nav-w,176px) minmax(0,1fr)}
 @media (max-width:1439px){
-  .shell{grid-template-columns:54px minmax(0,1fr) var(--right-w,320px)}
+  .shell{grid-template-columns:var(--nav-w,176px) minmax(0,1fr) var(--right-w,320px)}
 }
 .rz{position:absolute;top:44px;bottom:30px;width:5px;cursor:col-resize;z-index:20}
 .rz:hover{background:rgba(210,245,120,.25)}
-.rz-l{left:calc(54px + var(--left-w,240px) - 3px)}
+.rz-l{left:calc(var(--nav-w,176px) + var(--left-w,240px) - 3px)}
 .rz-r{right:calc(var(--right-w,320px) - 3px)}
 </style>

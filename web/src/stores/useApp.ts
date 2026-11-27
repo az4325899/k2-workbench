@@ -20,9 +20,13 @@ export const S = reactive({
   log: [] as string[],
   drawer: '' as '' | 'import' | 'log',
   picker: false,
-  ws: 'work' as 'work' | 'lora' | 'gallery' | 'queue' | 'matrix',
+  ws: 'work' as 'work' | 'lora' | 'queue' | 'matrix',
   wide: true,
   panel: false,
+  settingsOpen: false,
+  viewScope: 'batch' as 'batch' | 'all' | 'fav',
+  caps: { samplers: [] as string[], schedulers: [] as string[], samplers_advanced: [] as string[],
+          schedulers_advanced: [] as string[], stale: true, fetched_at: 0 },
   scope: 'global' as 'global' | 'batch' | 'task',
   selTasks: new Set<number>(),
   scopeData: null as ScopeView | null,
@@ -52,7 +56,7 @@ export async function onSelectionChanged() {
 
 export async function refresh() {
   if (!S.batch) return
-  const [t, im] = await Promise.all([api.tasks(S.batch), api.images(S.batch)])
+  const [t, im] = await Promise.all([api.tasks(S.batch), api.images(S.batch, { scope: S.viewScope })])
   S.tasks = t.items; S.images = im.items
   await pullState()
 }
@@ -68,8 +72,16 @@ export async function loadScope() {
 }
 
 /** 按当前作用域写入参数：全局 / 批次 / 选中任务（锁定） */
+/** 写参数：尊重作用域；若当前是全局但该字段已被批次覆盖，则写到批次层（否则用户看不到变化） */
 export async function writeSetting(k: string, v: any) {
   try {
+    const batchOverridden = !!(S.scopeData?.batch && k in (S.scopeData.batch as any))
+    if (S.scope === 'global' && batchOverridden && S.batch) {
+      await api.batchOverrides(S.batch, { [k]: v })
+      say(`「${k}」已按批次覆盖写入（该字段当前被批次覆盖）`)
+      await loadScope()
+      return
+    }
     if (S.scope === 'batch' && S.batch) {
       await api.batchOverrides(S.batch, { [k]: v })
     } else if (S.scope === 'task' && S.selTasks.size) {

@@ -1,30 +1,45 @@
 <script setup lang="ts">
-// 音频机架式 LoRA 挂载栈：36px 行 + 24px 样图切片 + 权重槽 + 启停点 + 拖拽排序（方案 §1.4-3）
+// LoRA 挂载栈：滑块 + 精确输入（双向）、恢复推荐权重、启停、拖拽排序、权重合计
 import { computed, ref } from 'vue'
-import { S, say, setSetting } from '../stores/useApp'
+import { S, say, writeSetting } from '../stores/useApp'
 
 const emit = defineEmits<{ (e: 'add'): void }>()
 const dragIdx = ref(-1)
+const advanced = ref(false)
 
 const list = computed(() => (S.settings.loraFixed || []) as any[])
+const sumOn = computed(() => list.value.filter((l: any) => l.on !== false)
+  .reduce((s: number, l: any) => s + Number(l.weight || 0), 0))
 
-function imgOf(n: string) {
+const imgOf = (n: string) => {
   const note = S.notes[n] || {}
   return note.img ? `/api/lora_sample?f=${encodeURIComponent(note.img)}` : ''
+}
+const recW = (n: string) => {
+  const v = parseFloat(String((S.notes[n] || {}).weight ?? ''))
+  return Number.isFinite(v) && v > 0 ? v : 0.8
 }
 
 async function commit(next: any[]) {
   S.settings.loraFixed = next
-  await setSetting('loraFixed', next)
+  await writeSetting('loraFixed', next)
 }
-
-function setWeight(i: number, v: number) {
+function setW(i: number, v: number) {
   const next = list.value.slice()
-  next[i] = { ...next[i], weight: Math.max(0, Math.min(3, v)) }
+  next[i] = { ...next[i], weight: Math.max(0, Math.min(3, +v.toFixed(3))) }
   S.settings.loraFixed = next
 }
-function commitWeight() { commit(list.value.slice()) }
-
+function commitW() { commit(list.value.slice()) }
+function resetW(i: number) {
+  const next = list.value.slice()
+  next[i] = { ...next[i], weight: recW(next[i].name) }
+  commit(next)
+}
+function setClip(i: number, v: number) {
+  const next = list.value.slice()
+  next[i] = { ...next[i], clipWeight: Math.max(0, Math.min(3, +v.toFixed(3))) }
+  S.settings.loraFixed = next
+}
 function toggleOn(i: number) {
   const next = list.value.slice()
   next[i] = { ...next[i], on: next[i].on === false }
@@ -45,58 +60,82 @@ function onDrop(i: number) {
   commit(next)
   say('已调整 LoRA 顺序')
 }
-const pct = (w: number) => Math.min(100, (Number(w) / 1.5) * 100)
+function key(i: number, e: KeyboardEvent) {
+  const st = e.shiftKey ? 0.1 : 0.01
+  if (e.key === 'ArrowUp' || e.key === 'ArrowRight') { e.preventDefault(); setW(i, list.value[i].weight + st); commitW() }
+  if (e.key === 'ArrowDown' || e.key === 'ArrowLeft') { e.preventDefault(); setW(i, list.value[i].weight - st); commitW() }
+}
 </script>
 
 <template>
   <div class="stack">
     <div v-for="(l, i) in list" :key="l.name" class="lrow"
          :class="{ off: l.on === false, drag: dragIdx === i }"
-         draggable="true"
-         @dragstart="dragIdx = i" @dragover.prevent @drop="onDrop(i)" @dragend="dragIdx = -1">
+         draggable="true" @dragstart="dragIdx = i" @dragover.prevent @drop="onDrop(i)" @dragend="dragIdx = -1">
       <span class="grip" title="拖拽调整执行顺序">⋮⋮</span>
       <img v-if="imgOf(l.name)" class="thumb" :src="imgOf(l.name)" alt="" />
       <span v-else class="thumb empty"></span>
-      <span class="nm" :title="l.name">{{ S.notes[l.name]?.zh || l.name.replace('.safetensors', '') }}</span>
-      <span class="w" :title="`权重 ${l.weight}`">
-        <i :style="{ width: pct(l.weight) + '%' }"></i>
-        <input type="number" step="0.05" min="0" max="3" :value="l.weight"
-               @input="setWeight(i, +($event.target as HTMLInputElement).value)"
-               @change="commitWeight" />
-      </span>
-      <button class="dot" :class="{ on: l.on !== false }" :title="l.on === false ? '已旁路' : '已启用'"
-              @click="toggleOn(i)"></button>
-      <button class="ghost x" title="移除" @click="remove(i)">×</button>
+
+      <div class="main">
+        <div class="top">
+          <span class="nm" :title="l.name">{{ S.notes[l.name]?.zh || l.name.replace('.safetensors', '') }}</span>
+          <button class="ghost tiny" title="恢复推荐权重" @click="resetW(i)">↺</button>
+          <input class="w mono" type="number" min="0" max="3" step="0.01" :value="l.weight"
+                 @input="setW(i, +($event.target as HTMLInputElement).value)" @change="commitW"
+                 @keydown="key(i, $event)" />
+          <button class="dot" :class="{ on: l.on !== false }" :title="l.on === false ? '已旁路' : '已启用'"
+                  @click="toggleOn(i)"></button>
+          <button class="ghost x" title="移除" @click="remove(i)">×</button>
+        </div>
+        <div class="slider">
+          <input type="range" min="0" max="1.5" step="0.01" :value="l.weight" :disabled="l.on === false"
+                 @input="setW(i, +($event.target as HTMLInputElement).value)" @change="commitW" />
+        </div>
+        <div v-if="advanced" class="adv">
+          <span class="mono">CLIP</span>
+          <input class="w mono" type="number" min="0" max="3" step="0.01" :value="l.clipWeight || 0"
+                 @input="setClip(i, +($event.target as HTMLInputElement).value)" @change="commitW" />
+        </div>
+      </div>
     </div>
-    <div v-if="!list.length" class="none">
-      还没有挂载 LoRA —— 点下面「添加 LoRA」从资产库挑选
+
+    <div v-if="!list.length" class="none">还没有挂载 LoRA —— 点下面「添加 LoRA」从资产库挑选</div>
+
+    <div class="foot">
+      <button class="add" @click="emit('add')">+ 添加 LoRA</button>
+      <span class="mono sum" :class="{ hot: sumOn > 1.5 }">合计 {{ sumOn.toFixed(2) }}</span>
+      <button class="ghost tiny" :class="{ on: advanced }" @click="advanced = !advanced">高级</button>
     </div>
-    <button class="add" @click="emit('add')">+ 添加 LoRA</button>
   </div>
 </template>
 
 <style scoped>
-.stack{display:flex;flex-direction:column;gap:4px}
-.lrow{display:grid;grid-template-columns:12px 24px minmax(0,1fr) 82px 12px 16px;align-items:center;gap:6px;
-  height:36px;padding:0 4px;background:var(--bg-elevated);border:1px solid var(--border-subtle);
-  border-radius:var(--r-sm);box-shadow:var(--highlight-top);transition:border-color var(--dur) var(--ease)}
+.stack{display:flex;flex-direction:column;gap:6px}
+.lrow{display:grid;grid-template-columns:12px 24px minmax(0,1fr);gap:6px;align-items:start;
+  padding:6px;background:var(--bg-elevated);border:1px solid var(--border-subtle);border-radius:var(--r-sm);
+  box-shadow:var(--highlight-top)}
 .lrow:hover{border-color:var(--border-selected)}
 .lrow.off{opacity:.5}
 .lrow.drag{outline:1px dashed var(--accent)}
-.grip{cursor:grab;color:var(--text-group);font-size:10px;line-height:1;letter-spacing:-1px;user-select:none}
-.thumb{width:24px;height:24px;object-fit:cover;border-radius:2px;background:#000;display:block}
+.grip{cursor:grab;color:var(--text-group);font-size:10px;line-height:1;letter-spacing:-1px;user-select:none;padding-top:6px}
+.thumb{width:24px;height:24px;object-fit:cover;border-radius:2px;background:#000;display:block;margin-top:2px}
 .thumb.empty{background:var(--bg-input);box-shadow:inset 0 0 0 1px var(--border-default)}
-.nm{font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.w{position:relative;height:20px;background:var(--bg-input);border:1px solid var(--border-default);
-  border-radius:3px;display:flex;align-items:center;overflow:hidden}
-.w i{position:absolute;left:0;top:0;bottom:0;background:rgba(210,245,120,.22)}
-.w input{position:relative;width:100%;border:0;background:transparent;text-align:right;font-family:var(--mono);
-  font-size:10.5px;padding:0 5px;color:var(--text-primary)}
-.w input::-webkit-outer-spin-button,.w input::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}
-.dot{width:9px;height:9px;padding:0;border-radius:50%;border:1px solid var(--border-default);
-  background:transparent;box-shadow:none}
+.main{min-width:0;display:flex;flex-direction:column;gap:4px}
+.top{display:flex;align-items:center;gap:4px}
+.nm{flex:1;min-width:0;font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.w{width:52px;height:20px;padding:0 4px;font-size:10.5px;text-align:right}
+.w::-webkit-outer-spin-button,.w::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}
+.slider{display:flex;align-items:center}
+.slider input{width:100%;height:16px}
+.dot{width:9px;height:9px;padding:0;border-radius:50%;border:1px solid var(--border-default);background:transparent;box-shadow:none;flex:0 0 auto}
 .dot.on{background:var(--accent);border-color:var(--accent)}
 .x{padding:0 2px;font-size:13px;color:var(--text-group);line-height:1}
+.tiny{padding:0 5px;font-size:10px;line-height:16px;background:transparent;border-color:var(--border-subtle);box-shadow:none;color:var(--text-group)}
+.tiny.on{color:var(--accent);border-color:rgba(210,245,120,.4)}
+.adv{display:flex;align-items:center;gap:6px;font-size:10px;color:var(--text-group)}
 .none{font-size:11px;color:var(--text-group);padding:6px 2px}
-.add{margin-top:4px;font-size:11.5px;padding:4px 8px;border-style:dashed;color:var(--text-secondary)}
+.foot{display:flex;align-items:center;gap:8px}
+.add{flex:1;font-size:11.5px;padding:4px 8px;border-style:dashed;color:var(--text-secondary)}
+.sum{font-size:10.5px;color:var(--text-group)}
+.sum.hot{color:var(--warning)}
 </style>

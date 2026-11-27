@@ -189,6 +189,7 @@ class DBH:
                 "ALTER TABLE tasks ADD COLUMN recovery_reason TEXT",
                 "ALTER TABLE tasks ADD COLUMN cfg_hash TEXT",
                 "ALTER TABLE batches ADD COLUMN overrides TEXT",
+                "ALTER TABLE batches ADD COLUMN archived INTEGER DEFAULT 0",
                 "ALTER TABLE tasks ADD COLUMN overrides TEXT",
                 "ALTER TABLE tasks ADD COLUMN locked TEXT",
                 "ALTER TABLE tasks ADD COLUMN out_meta TEXT",
@@ -563,7 +564,8 @@ def build_workflow(snap: dict, prompt: str, neg: str, seed: int, w: int, h: int,
         "7": {"class_type": "KSampler", "inputs": {
             "model": ["1", 0], "positive": ["4", 0], "negative": ["5", 0], "latent_image": ["6", 0],
             "seed": seed, "steps": int(snap.get("steps", 8)), "cfg": float(snap.get("cfg", 1.0)),
-            "sampler_name": snap.get("sampler", "euler"), "scheduler": snap.get("scheduler", "simple"),
+            "sampler_name": snap.get("upSampler") or snap.get("sampler", "euler"),
+            "scheduler": snap.get("upScheduler") or snap.get("scheduler", "simple"),
             "denoise": float(snap.get("denoise", 1.0))}},
         "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["3", 0]}},
         "9": {"class_type": "SaveImage", "inputs": {"images": ["8", 0], "filename_prefix": prefix}},
@@ -594,13 +596,58 @@ def build_workflow(snap: dict, prompt: str, neg: str, seed: int, w: int, h: int,
         g["13"] = {"class_type": "KSampler", "inputs": {
             "model": mo, "positive": ["4", 0], "negative": ["5", 0], "latent_image": ["12", 0],
             "seed": seed + 11, "steps": int(snap.get("upSteps", 8)), "cfg": float(snap.get("cfg", 1.0)),
-            "sampler_name": snap.get("sampler", "euler"), "scheduler": snap.get("scheduler", "simple"),
+            "sampler_name": snap.get("upSampler") or snap.get("sampler", "euler"),
+            "scheduler": snap.get("upScheduler") or snap.get("scheduler", "simple"),
             "denoise": float(snap.get("upDen", 0.42))}}
         g["14"] = {"class_type": "VAEDecodeTiled", "inputs": {"samples": ["13", 0], "vae": ["3", 0],
                                                              "tile_size": 512, "overlap": 64,
                                                              "temporal_size": 64, "temporal_overlap": 8}}
         g["9"]["inputs"]["images"] = ["14", 0]
     return g
+
+
+CAP_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "capabilities.json")
+
+
+def capabilities(force: bool = False) -> dict:
+    """从 ComfyUI object_info 读取真实可用的采样器/调度器；断线时用上次成功缓存并标记。"""
+    if not force:
+        try:
+            with open(CAP_FILE, encoding="utf-8") as f:
+                cached = json.load(f)
+        except Exception:
+            cached = None
+    else:
+        cached = None
+    if cached:
+        cached["stale"] = True          # 缓存值：调用方需标记「离线缓存」
+        cached["source"] = "cache"
+        return cached
+    try:
+        info = comfy("/object_info", timeout=15)
+        ks = info["KSampler"]["input"]["required"]
+        adv = info.get("KSamplerAdvanced", {}).get("input", {}).get("required", {})
+        out = {
+            "samplers": ks["sampler_name"][0],
+            "schedulers": ks["scheduler"][0],
+            "samplers_advanced": (adv.get("sampler_name") or ks["sampler_name"])[0],
+            "schedulers_advanced": (adv.get("scheduler") or ks["scheduler"])[0],
+            "fetched_at": now(),
+            "stale": False,
+            "source": "comfy",
+        }
+        os.makedirs(os.path.dirname(CAP_FILE), exist_ok=True)
+        with open(CAP_FILE, "w", encoding="utf-8") as f:
+            json.dump(out, f, ensure_ascii=False)
+        return out
+    except Exception as e:
+        try:
+            with open(CAP_FILE, encoding="utf-8") as f:
+                old = json.load(f)
+            old.update({"stale": True, "source": "cache", "error": str(e)})
+            return old
+        except Exception:
+            return {"samplers": [], "schedulers": [], "stale": True, "source": "none", "error": str(e)}
 
 
 def free_vram(unload_models: bool = True) -> dict:

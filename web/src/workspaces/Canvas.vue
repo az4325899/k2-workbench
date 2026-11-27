@@ -18,7 +18,7 @@ const sel = ref<Set<number>>(new Set())
 const filters = ref({ rating: 0, fav: 0, lora: "", ratio: "", q: "" })
 
 async function applyFilters() {
-  const r = await api.images(S.batch, filters.value)
+  const r = await api.images(S.batch, { ...filters.value, scope: S.viewScope })
   S.images = r.items
   sel.value.clear()
 }
@@ -200,6 +200,11 @@ const masonryCols = computed(() => Math.max(2, Math.round((stageW.value - 40) / 
         <button :class="{ on: layout === 'justified' }" title="自适应等高" @click="layout = 'justified'">等高</button>
         <button :class="{ on: layout === 'masonry' }" title="瀑布流" @click="layout = 'masonry'">瀑布</button>
       </div>
+      <div class="segv">
+        <button v-for="o in [{ v: 'batch', t: '当前批次' }, { v: 'all', t: '全部作品' }, { v: 'fav', t: '收藏' }]"
+                :key="o.v" :class="{ on: S.viewScope === o.v }"
+                @click="S.viewScope = o.v as any; applyFilters()">{{ o.t }}</button>
+      </div>
       <span class="mono">{{ S.images.length }} 张 · {{ S.tasks.length }} 任务</span>
       <div class="grow"></div>
       <label class="den">密度
@@ -276,7 +281,7 @@ const masonryCols = computed(() => Math.max(2, Math.round((stageW.value - 40) / 
         </figure>
       </div>
       <!-- 自适应等高 -->
-      <div v-if="layout === 'justified'" class="just">
+      <div v-if="layout === 'justified' || (layout === 'auto' && smart?.kind === 'justified')" class="just">
         <div v-for="(row, ri) in justifiedRows" :key="ri" class="jrow" :style="{ height: row.h + 'px' }">
           <figure v-for="im in row.items" :key="im.id" :class="{ sel: sel.has(im.id) }" @click="open(im)">
             <button class="pick" :class="{ on: sel.has(im.id) }" @click.stop="toggleSel(im.id)">{{ sel.has(im.id) ? '✓' : '' }}</button>

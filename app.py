@@ -127,9 +127,17 @@ def tasks(batch: int = 0, offset: int = 0, limit: int = 0):
 
 
 @app.get("/api/images")
-def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", ratio: str = "", q: str = ""):
-    rows = DB.q("SELECT i.*, t.name FROM images i LEFT JOIN tasks t ON t.id=i.task_id"
-                " WHERE i.batch_id=? ORDER BY i.id DESC LIMIT 1000", (batch,))
+def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", ratio: str = "", q: str = "",
+           scope: str = "batch"):
+    if scope == "all":
+        rows = DB.q("SELECT i.*, t.name FROM images i LEFT JOIN tasks t ON t.id=i.task_id"
+                    " ORDER BY i.id DESC LIMIT 1000")
+    elif scope == "fav":
+        rows = DB.q("SELECT i.*, t.name FROM images i LEFT JOIN tasks t ON t.id=i.task_id"
+                    " WHERE COALESCE(i.fav,0)=1 ORDER BY i.id DESC LIMIT 1000")
+    else:
+        rows = DB.q("SELECT i.*, t.name FROM images i LEFT JOIN tasks t ON t.id=i.task_id"
+                    " WHERE i.batch_id=? ORDER BY i.id DESC LIMIT 1000", (batch,))
     if rating > 0:
         rows = [r for r in rows if (r.get("rating") or 0) >= rating]
     if fav == 1:
@@ -425,6 +433,11 @@ def image_reuse(p: dict):
     return ok(applied=patch)
 
 
+@app.get("/api/capabilities")
+def caps(force: int = 0):
+    return core.capabilities(force=bool(force))
+
+
 @app.get("/api/state")
 def state(batch: Optional[int] = None):
     return SCH.stats(batch)
@@ -623,6 +636,20 @@ def new_batch(p: dict):
                       (name, now(), now())))
 
 
+@app.post("/api/batch/delete_bulk")
+def del_batches_bulk(p: dict):
+    ids = [int(x) for x in (p.get("ids") or [])]
+    mode = p.get("mode") or "keep"
+    done, blocked = [], []
+    for bid in ids:
+        try:
+            del_batch({"id": bid, "mode": mode})
+            done.append(bid)
+        except HTTPException as e:
+            blocked.append({"id": bid, "error": e.detail})
+    return ok(deleted=done, blocked=blocked)
+
+
 @app.post("/api/batch/rename")
 def rename_batch(p: dict):
     DB.x("UPDATE batches SET name=?, updated_at=? WHERE id=?", (p.get("name", "批次"), now(), int(p.get("id") or 0)))
@@ -632,16 +659,70 @@ def rename_batch(p: dict):
 ACTIVE = ("submitting", "submitted", "running", "saving")
 
 
+@app.post("/api/batch/copy")
+def copy_batch(p: dict):
+    bid = int(p.get("id") or 0)
+    b = DB.q("SELECT * FROM batches WHERE id=?", (bid,), one=True)
+    if not b:
+        raise HTTPException(404, "批次不存在")
+    nb = DB.x("INSERT INTO batches(project_id,name,overrides,created_at,updated_at) VALUES(?,?,?,?,?)",
+              (b["project_id"], (b["name"] + " 副本")[:60], b.get("overrides"), now(), now()))
+    tasks = DB.q("SELECT * FROM tasks WHERE batch_id=? ORDER BY idx", (bid,))
+    DB.many("INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,seed,status,overrides,created_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?)",
+            [(nb, t["idx"], t["name"], t["prompt"], t["neg"], t["ratio"], t["seed"], "pending",
+              t.get("overrides"), now()) for t in tasks])
+    return ok(id=nb, tasks=len(tasks))
+
+
+@app.post("/api/batch/archive")
+def archive_batch(p: dict):
+    ids = [int(x) for x in (p.get("ids") or ([p["id"]] if p.get("id") else []))]
+    if not ids:
+        raise HTTPException(400, "未指定批次")
+    qs = ",".join("?" * len(ids))
+    DB.x(f"UPDATE batches SET archived=? WHERE id IN ({qs})", (1 if p.get("archived", True) else 0, *ids))
+    return ok(count=len(ids))
+
+
+@app.get("/api/batch/export")
+def export_batch(id: int):
+    b = DB.q("SELECT * FROM batches WHERE id=?", (id,), one=True)
+    if not b:
+        raise HTTPException(404, "批次不存在")
+    return {"batch": {"name": b["name"], "overrides": b.get("overrides")},
+            "tasks": DB.q("SELECT idx,name,prompt,neg,ratio,seed,overrides FROM tasks WHERE batch_id=? ORDER BY idx", (id,))}
+
+
+@app.post("/api/batch/delete")
 @app.post("/api/batch/delete")
 def del_batch(p: dict):
+    """删除批次：mode=keep 保留磁盘图片（默认）；mode=files 连文件一起删。"""
     bid = int(p.get("id") or 0)
+    mode = p.get("mode") or "keep"
     act = DB.q(f"SELECT COUNT(*) n FROM tasks WHERE batch_id=? AND status IN ({','.join('?'*len(ACTIVE))})",
                (bid, *ACTIVE), one=True)["n"]
     if act:
-        raise HTTPException(409, f"该批次有 {act} 个任务正在提交/运行/保存，禁止删除")
-    for t in ("tasks", "images", "batches"):
-        DB.x(f"DELETE FROM {t} WHERE {'id' if t=='batches' else 'batch_id'}=?", (bid,))
-    return ok()
+        raise HTTPException(409, f"该批次有 {act} 个任务正在提交/运行/保存，请先停止或取消")
+    imgs = DB.q("SELECT path, thumb FROM images WHERE batch_id=?", (bid,))
+    if mode == "files":
+        for im in imgs:
+            for f in (im.get("path"), im.get("thumb")):
+                if not f:
+                    continue
+                try:
+                    fp = _safe(f, must_exist=False)
+                    if os.path.isfile(fp):
+                        os.remove(fp)
+                except Exception:
+                    pass
+    with DB.lock, DB.conn() as c:
+        c.execute("DELETE FROM images WHERE batch_id=?", (bid,))
+        c.execute("DELETE FROM tasks WHERE batch_id=?", (bid,))
+        c.execute("DELETE FROM matrices WHERE batch_id=?", (bid,))
+        c.execute("DELETE FROM batches WHERE id=?", (bid,))
+    return ok(deletedFiles=len(imgs) if mode == "files" else 0,
+              keptFiles=0 if mode == "files" else len(imgs))
 
 
 @app.post("/api/tasks/update")
@@ -770,7 +851,25 @@ def set_settings(p: SettingsPatch):
 
 @app.post("/api/run")
 def run(p: dict):
-    return SCH.run_batch(int(p.get("batch") or 0), p.get("ids"))
+    """提交前校验采样器/调度器是否仍在 ComfyUI 可用列表中（禁止静默替换）。"""
+    b = int(p.get("batch") or 0)
+    cap = core.capabilities()
+    if cap.get("samplers"):
+        s0 = DB.get_settings()
+        b0 = DB.q("SELECT overrides FROM batches WHERE id=?", (b,), one=True)
+        ov = json.loads(b0["overrides"]) if b0 and b0.get("overrides") else {}
+        merged = {**s0, **ov}
+        for k, pool in (("sampler", cap["samplers"]),
+                        ("upSampler", cap.get("samplers_advanced") or cap["samplers"])):
+            v = (merged.get(k) or "").strip()
+            if v and v not in pool:
+                raise HTTPException(400, f"{k}={v} 不在当前 ComfyUI 可用列表中，请重新选择")
+        for k, pool in (("scheduler", cap["schedulers"]),
+                        ("upScheduler", cap.get("schedulers_advanced") or cap["schedulers"])):
+            v = (merged.get(k) or "").strip()
+            if v and v not in pool:
+                raise HTTPException(400, f"{k}={v} 不在当前 ComfyUI 可用列表中，请重新选择")
+    return SCH.run_batch(b, p.get("ids"))
 
 
 @app.post("/api/pause")

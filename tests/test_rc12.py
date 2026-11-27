@@ -419,3 +419,51 @@ def test_metadata_has_current_attempt_and_sizes(env, monkeypatch):
         assert meta["planned_size"] == [snap["fw"], snap["fh"]]
         assert meta["actual_size"] == list(im.size)
         assert "krea_workflow" in im.text
+
+
+# ---------------------------------------------------------------- 交互整改：参数 → 真实工作流
+def test_lora_weights_reach_workflow_after_freeze(env):
+    """检查器改 LoRA 权重后，冻结出的工作流节点权重必须一致。"""
+    db = env
+    bid, ids = _batch(db, 1)
+    db.x("UPDATE batches SET overrides=? WHERE id=?",
+         (json.dumps({"loraMode": "fixed", "loraFixed": [
+             {"name": "A.safetensors", "weight": 0.37, "clipWeight": 0.3},
+             {"name": "B.safetensors", "weight": 0.82, "clipWeight": 0}]}), bid))
+    core.freeze_batch(bid)
+    snap = json.loads(db.q("SELECT snapshot FROM tasks WHERE id=?", (ids[0],), one=True)["snapshot"])
+    nodes = [v for v in snap["workflow"].values() if v.get("class_type") in ("LoraLoader", "LoraLoaderModelOnly")]
+    got = {n["inputs"]["lora_name"]: (n["inputs"]["strength_model"], n["inputs"].get("strength_clip")) for n in nodes}
+    assert got["A.safetensors"][0] == 0.37
+    assert got["B.safetensors"][0] == 0.82
+
+
+def test_cfg_and_up_cfg_reach_workflow(env):
+    """CFG / 二段 CFG / 二段步数必须分别进入 KSampler 与 KSamplerAdvanced。"""
+    db = env
+    bid, ids = _batch(db, 1)
+    db.x("UPDATE batches SET overrides=? WHERE id=?",
+         (json.dumps({"cfg": 1.25, "upCfg": 0.9, "upSteps": 6, "up": 2}), bid))
+    core.freeze_batch(bid)
+    snap = json.loads(db.q("SELECT snapshot FROM tasks WHERE id=?", (ids[0],), one=True)["snapshot"])
+    ks = [v for v in snap["workflow"].values() if v.get("class_type") == "KSampler"][0]
+    adv = [v for v in snap["workflow"].values() if v.get("class_type") == "KSamplerAdvanced"]
+    assert abs(ks["inputs"]["cfg"] - 1.25) < 1e-6
+    if adv:
+        assert abs(adv[0]["inputs"]["cfg"] - 0.9) < 1e-6
+        assert adv[0]["inputs"]["steps"] == 6
+
+
+def test_run_rejects_unknown_sampler(env, monkeypatch):
+    """采样器不在可用列表时拒绝提交，禁止静默替换。"""
+    from fastapi.testclient import TestClient
+    db = env
+    bid, ids = _batch(db, 1)
+    monkeypatch.setattr(core, "capabilities", lambda force=False: {
+        "samplers": ["euler"], "schedulers": ["simple"],
+        "samplers_advanced": ["euler"], "schedulers_advanced": ["simple"], "stale": False})
+    db.set_settings({"sampler": "not_a_sampler"})
+    client = TestClient(app_mod.app)
+    r = client.post("/api/run", json={"batch": bid})
+    assert r.status_code == 400
+    assert "not_a_sampler" in r.text

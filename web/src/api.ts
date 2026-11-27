@@ -38,7 +38,7 @@ async function j<T>(p: string, body?: any): Promise<T> {
 export const api = {
   boot: () => j<Boot>('/api/bootstrap'),
   tasks: (batch: number) => j<{ items: Task[]; total: number }>(`/api/tasks?batch=${batch}`),
-  images: (batch: number, f: { rating?: number; fav?: number; lora?: string; ratio?: string; q?: string } = {}) => {
+  images: (batch: number, f: { rating?: number; fav?: number; lora?: string; ratio?: string; q?: string; scope?: string } = {}) => {
     const qs = Object.entries(f).filter(([, v]) => v !== '' && v !== undefined && v !== 0)
       .map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join('&')
     return j<{ items: ImageRow[] }>(`/api/images?batch=${batch}` + (qs ? '&' + qs : ''))
@@ -70,6 +70,12 @@ export const api = {
   resave: (id: number) => j<{ saved: number }>('/api/task/resave', { id }),
   retryBatch: (ids: number[]) => j('/api/retry', { ids }),
   openPath: (path: string) => j('/api/open', { path }),
+  caps: (force = 0) => j<{ samplers: string[]; schedulers: string[]; samplers_advanced: string[]; schedulers_advanced: string[]; stale: boolean; fetched_at: number }>('/api/capabilities?force=' + force),
+  copyBatch: (id: number) => j<{ id: number; tasks: number }>('/api/batch/copy', { id }),
+  archiveBatch: (ids: number[], archived = true) => j('/api/batch/archive', { ids, archived }),
+  exportBatch: (id: number) => j<any>('/api/batch/export?id=' + id),
+  deleteBatch: (id: number, mode: 'keep' | 'files' = 'keep') => j('/api/batch/delete', { id, mode }),
+  deleteBatches: (ids: number[], mode: 'keep' | 'files' = 'keep') => j<{ deleted: number[]; blocked: any[] }>('/api/batch/delete_bulk', { ids, mode }),
   pngApply: (meta: any, batch: number, apply: boolean, scope = 'batch') =>
     j<{ patch: Settings; warn: string[]; applied: boolean }>('/api/png/apply', { meta, batch, apply, scope }),
   regen: (id: number, seedMode: 'same' | 'new', batch: number) =>
