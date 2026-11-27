@@ -1,0 +1,88 @@
+// 统一 API 客户端：所有请求走同源（Python 托管时自带，开发时由 vite proxy 转发）
+export type Batch = { id: number; name: string; n_tasks: number; n_done: number }
+export type Task = {
+  id: number; idx: number; name: string; prompt: string; neg: string; ratio: string
+  seed: number | null; status: string; error?: string | null; w?: number | null; h?: number | null
+  save_error?: string | null; locked?: string; overrides?: string
+}
+export type ImageRow = {
+  id: number; task_id: number; name: string; path: string; thumb: string
+  w: number; h: number; seed: number; loras: string; prompt: string; neg: string
+  rating: number; fav: number; meta_ok: number; created_at: number; snapshot?: string
+}
+export type Settings = Record<string, any>
+export type ScopeTask = { id: number; name: string; overrides: Settings; locked: string[]; effective: Settings }
+export type ScopeView = { global: Settings; batch: Settings; tasks: ScopeTask[]; mixed: string[]; effective: Settings }
+export type Stat = {
+  mode: 'idle' | 'running' | 'paused' | 'stopping'; total: number; done: number; fail: number
+  pending: number; running: number; elapsed: number; eta: number
+  vram: { total?: number; free?: number }; comfy: boolean; current: number
+  prompt_id?: string; client_id?: string
+}
+export type Boot = {
+  batches: Batch[]; settings: Settings; notes: Record<string, any>; lib: string[]
+  models: { unet: string[]; clip: string[]; vae: string[] }; state: Stat; comfy: boolean
+  combos: any[]
+}
+
+async function j<T>(p: string, body?: any): Promise<T> {
+  const opt: RequestInit = body === undefined ? {} : {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  }
+  const r = await fetch(p, opt)
+  const d = await r.json().catch(() => ({}))
+  if (!r.ok) throw new Error((d as any).error || String(r.status))
+  return d as T
+}
+
+export const api = {
+  boot: () => j<Boot>('/api/bootstrap'),
+  tasks: (batch: number) => j<{ items: Task[]; total: number }>(`/api/tasks?batch=${batch}`),
+  images: (batch: number, f: { rating?: number; fav?: number; lora?: string; ratio?: string; q?: string } = {}) => {
+    const qs = Object.entries(f).filter(([, v]) => v !== '' && v !== undefined && v !== 0)
+      .map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join('&')
+    return j<{ items: ImageRow[] }>(`/api/images?batch=${batch}` + (qs ? '&' + qs : ''))
+  },
+  reuse: (id: number, scope: 'batch' | 'global' = 'batch') =>
+    j<{ applied: Settings }>('/api/image/reuse', { id, scope }),
+  summary: (batch: number) =>
+    j<{ counts: Record<string, number>; total: number; issues: Task[] }>(`/api/stats/summary?batch=${batch}`),
+  regenBatch: (ids: number[], batch: number, variants: number, seedMode: 'same' | 'new', loraJitter: boolean) =>
+    j<{ tasks: number[]; count: number }>('/api/regen_batch', { ids, batch, variants, seedMode, loraJitter }),
+  sheetGen: (ids: number[], batch: number, cols = 5) =>
+    j<{ ok: boolean; path: string; count: number }>('/api/sheet', { ids, batch, cols }),
+  exportImgs: (ids: number[], dest = '') => j<{ exported: number; dest: string }>('/api/export', { ids, dest }),
+  state: (batch: number) => j<Stat>(`/api/state?batch=${batch}`),
+  importText: (batch: number, text: string, opt: Record<string, any> = {}) =>
+    j<{ added: number; duplicate: number; total: number; segments: number; mismatch: boolean }>(
+      '/api/import', { batch, text, ...opt }),
+  newBatch: (name: string) => j<{ id: number }>('/api/batches', { name }),
+  renameBatch: (id: number, name: string) => j('/api/batch/rename', { id, name }),
+  delBatch: (id: number) => j('/api/batch/delete', { id }),
+  settings: (patch: Settings) => j('/api/settings', patch),
+  run: (batch: number) => j<{ ok: boolean; error?: string }>('/api/run', { batch }),
+  pause: () => j('/api/pause', {}),
+  resume: () => j('/api/resume', {}),
+  stop: (interrupt = false) => j<{ note?: string }>('/api/stop', { interrupt }),
+  rate: (id: number, patch: { rating?: number; fav?: boolean }) =>
+    j<{ image: { rating: number; fav: number } }>('/api/image/rate', { id, ...patch }),
+  retry: (id: number, batch: number) => j('/api/task/retry', { id, batch }),
+  resave: (id: number) => j<{ saved: number }>('/api/task/resave', { id }),
+  retryBatch: (ids: number[]) => j('/api/retry', { ids }),
+  openPath: (path: string) => j('/api/open', { path }),
+  pngApply: (meta: any, batch: number, apply: boolean, scope = 'batch') =>
+    j<{ patch: Settings; warn: string[]; applied: boolean }>('/api/png/apply', { meta, batch, apply, scope }),
+  regen: (id: number, seedMode: 'same' | 'new', batch: number) =>
+    j<{ task: number; seed: number }>('/api/image/regen', { id, seedMode, batch }),
+  sheet: (batch: number) => j<{ ok: boolean; path: string; count: number }>('/api/sheet', { batch }),
+  preset: (name: string) => j<{ settings: Settings }>('/api/preset', { name }),
+  loraStats: () => j<{ items: { name: string; uses: number }[] }>('/api/lora/stats'),
+  comboApply: (name: string) => j<{ settings: Settings }>('/api/combo/apply', { name }),
+  scope: (batch: number, ids: number[]) =>
+    j<ScopeView>(`/api/scope?batch=${batch}&ids=${ids.join(',')}`),
+  batchOverrides: (id: number, patch: Settings) => j('/api/batch/overrides', { id, patch }),
+  taskOverrides: (ids: number[], patch: Settings) => j('/api/task/overrides', { ids, patch }),
+  unlock: (ids: number[], keys: string[]) => j('/api/task/unlock', { ids, keys }),
+  freeVram: (unloadModels = true) => j<{ ok: boolean; error?: string }>('/api/free', { unloadModels }),
+  vram: () => j<{ total: number; free: number; torch_free: number }>('/api/vram'),
+}

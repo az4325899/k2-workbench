@@ -1,0 +1,337 @@
+<script setup lang="ts">
+import { ref, computed, watch, onUnmounted } from 'vue'
+import Icon from '../components/Icon.vue'
+import { S, say, pullState, refresh, loadScope } from '../stores/useApp'
+import { api, type ImageRow } from '../api'
+import TaskTable from './TaskTable.vue'
+import Viewer from './Viewer.vue'
+import Viewfinder from '../components/Viewfinder.vue'
+import { P, onProgress } from '../stores/useProgress'
+import { onMounted as _onM } from 'vue'
+
+const viewerIdx = ref(-1)
+const layout = ref<'grid' | 'justified' | 'masonry'>('grid')
+const stageEl = ref<HTMLElement | null>(null)
+const stageW = ref(1200)
+const focus = ref(0)
+const sel = ref<Set<number>>(new Set())
+const filters = ref({ rating: 0, fav: 0, lora: "", ratio: "", q: "" })
+
+async function applyFilters() {
+  const r = await api.images(S.batch, filters.value)
+  S.images = r.items
+  sel.value.clear()
+}
+function toggleSel(id: number) {
+  sel.value.has(id) ? sel.value.delete(id) : sel.value.add(id)
+}
+async function reuseParams() {
+  const first = [...sel.value][0] ?? S.images[focus.value]?.id
+  if (!first) return say("先选一张作品")
+  const r = await api.reuse(first, S.scope === "global" ? "global" : "batch")
+  await loadScope()
+  say(`已复用该图参数（${Object.keys(r.applied).length} 项）`)
+}
+async function regenSelected(n: number) {
+  if (!sel.value.size) return say("先选作品")
+  const r = await api.regenBatch([...sel.value], S.batch, n, "new", false)
+  say(`已生成 ${r.count} 个裂变任务，点「开始生成」执行`)
+  await refresh()
+}
+async function exportSelected() {
+  if (!sel.value.size) return say("先选作品")
+  const r = await api.exportImgs([...sel.value])
+  say(`已导出 ${r.exported} 张 → ${r.dest}`)
+}
+async function sheetSelected() {
+  const r = await api.sheetGen([...sel.value], S.batch, 5)
+  if (r.ok) {
+    say(`联系表已生成（${r.count} 张）`)
+    window.open("/api/sheet/view?p=" + encodeURIComponent(r.path), "_blank")
+  }
+}
+const runningTask = computed(() => {
+  const running = ['running', 'paused', 'stopping'].includes(S.stat.mode)
+  if (!running || !S.stat.total) return null
+  const id = S.stat.current
+  const t = (id ? S.tasks.find(x => x.id === id) : null)
+    || S.tasks.find(x => ['running', 'submitted', 'saving'].includes(x.status))
+  return t || { id: 0, name: '正在生成', ratio: '2:3', prompt: '' }
+})
+
+// 运行期间定时刷新任务/作品，保证状态与取景器同步
+let tick: number | undefined
+watch(() => S.stat.mode, m => {
+  if (m === 'running' || m === 'paused') {
+    refresh()
+    if (!tick) tick = window.setInterval(() => { refresh(); pullState() }, 4000)
+  } else if (tick) {
+    clearInterval(tick); tick = undefined; refresh()
+  }
+}, { immediate: true })
+onUnmounted(() => { if (tick) clearInterval(tick) })
+_onM(() => {
+  loadScope()
+  // 任务完成时刷新作品，避免等轮询
+  onProgress(m => {
+    if (m?.type === 'execution_success') setTimeout(() => refresh(), 800)
+  })
+  // 自适应等高需要真实容器宽度
+  const ro = new ResizeObserver(() => { if (stageEl.value) stageW.value = stageEl.value.clientWidth })
+  setTimeout(() => {
+    if (stageEl.value) { stageW.value = stageEl.value.clientWidth; ro.observe(stageEl.value) }
+  }, 400)
+  window.addEventListener('keydown', onKey)
+  const selAll = () => { S.images.forEach(im => sel.value.add(im.id)); say(`已全选 ${sel.value.size} 张`) }
+  window.addEventListener('ks:select-all', selAll)
+  onUnmounted(() => window.removeEventListener('ks:select-all', selAll))
+  onUnmounted(() => { ro.disconnect(); window.removeEventListener('keydown', onKey) })
+})
+const shown = computed(() => (S.view === 'grid' ? S.images : []))
+
+async function rate(im: ImageRow, kind: 'star' | 'fav', e: Event) {
+  e.stopPropagation()
+  const patch = kind === 'fav' ? { fav: !im.fav } : { rating: ((im.rating || 0) + 1) % 6 }
+  const r = await api.rate(im.id, patch)
+  im.rating = r.image.rating
+  im.fav = r.image.fav
+}
+
+async function job(kind: 'run' | 'pause' | 'resume' | 'stop') {
+  try {
+    if (kind === 'run') {
+      const r = await api.run(S.batch)
+      say(r.ok ? '开始生成' : '无法开始：' + r.error)
+    }
+    if (kind === 'pause') { await api.pause(); say('暂停派发（当前那张会跑完）') }
+    if (kind === 'resume') { await api.resume(); say('继续') }
+    if (kind === 'stop') { const r = await api.stop(false); say(r.note || '已停止派发') }
+    await pullState()
+  } catch (e: any) {
+    say('操作失败：' + e.message)
+  }
+}
+
+async function onRetry(id: number) {
+  try {
+    await api.retry(id, S.batch)
+    say('已重试任务 #' + id)
+    await refresh()
+  } catch (e: any) { say('重试失败：' + e.message) }
+}
+
+async function onResave(id: number) {
+  try {
+    const r = await api.resave(id)
+    say(r.saved ? `任务 #${id} 补存成功（未重跑 GPU）` : `任务 #${id} 补存失败，检查输出目录`)
+    await refresh()
+  } catch (e: any) { say('补存失败：' + e.message) }
+}
+
+function open(im: ImageRow) {
+  viewerIdx.value = S.images.findIndex(x => x.id === im.id)
+  if (viewerIdx.value < 0) viewerIdx.value = 0
+}
+function closeViewer() { viewerIdx.value = -1 }
+
+function onKey(e: KeyboardEvent) {
+  if (viewerIdx.value >= 0) return
+  const tag = (e.target as HTMLElement)?.tagName
+  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) return
+  if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Enter'].includes(e.key)) return
+  if (!S.images.length) return
+  e.preventDefault()
+  const step = e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowRight' ? 1 : e.key === 'ArrowUp' ? -4 : e.key === 'ArrowDown' ? 4 : 0
+  if (e.key === 'Enter') { open(S.images[focus.value] || S.images[0]); return }
+  focus.value = Math.min(S.images.length - 1, Math.max(0, focus.value + step))
+  const el = document.querySelectorAll('figure')[focus.value] as HTMLElement | undefined
+  el?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+}
+
+/** 自适应等高：按目标行高把图分组，同组内按比例分配宽度 */
+const justifiedRows = computed(() => {
+  if (layout.value !== 'justified') return []
+  const target = S.cardW * 0.82
+  const gap = 10
+  const rows: { items: typeof S.images; h: number }[] = []
+  let cur: typeof S.images = []
+  let sum = 0
+  for (const im of S.images) {
+    const w = target * ((im.w || 1) / (im.h || 1))
+    cur.push(im)
+    sum += w + gap
+    if (sum >= stageW.value - 40) {
+      const scale = (stageW.value - 40 - gap * (cur.length - 1)) / (sum - gap * cur.length)
+      rows.push({ items: cur, h: Math.max(120, target * scale) })
+      cur = []; sum = 0
+    }
+  }
+  if (cur.length) {
+    const scale = (stageW.value - 40 - gap * (cur.length - 1)) / (sum - gap * cur.length || 1)
+    rows.push({ items: cur, h: Math.min(target * 1.6, Math.max(120, target * scale)) })
+  }
+  return rows
+})
+const masonryCols = computed(() => Math.max(2, Math.round((stageW.value - 40) / (S.cardW + 10))))
+</script>
+
+<template>
+  <main class="canvas">
+    <div class="bar">
+      <div class="segv">
+        <button :class="{ on: S.view === 'grid' }" title="作品" @click="S.view = 'grid'"><Icon n="grid" :s="14" /></button>
+        <button :class="{ on: S.view === 'list' }" title="任务" @click="S.view = 'list'"><Icon n="list" :s="14" /></button>
+        <button v-if="S.view === 'grid'" :class="{ on: layout === 'grid' }" title="等宽网格" @click="layout = 'grid'"><Icon n="grid" :s="14" /></button>
+        <button v-if="S.view === 'grid'" :class="{ on: layout === 'justified' }" title="自适应等高" @click="layout = 'justified'">≡</button>
+        <button v-if="S.view === 'grid'" :class="{ on: layout === 'masonry' }" title="瀑布流" @click="layout = 'masonry'">▥</button>
+      </div>
+      <span class="mono">{{ S.images.length }} 张 · {{ S.tasks.length }} 任务</span>
+      <div class="grow"></div>
+      <label class="den">密度
+        <input v-model.number="S.cardW" type="range" min="150" max="340" />
+      </label>
+      <button @click="job('run')"><Icon n="play" :s="14" /> 生成</button>
+      <button v-if="S.stat.mode !== 'paused'" :disabled="S.stat.mode !== 'running'" @click="job('pause')">
+        <Icon n="pause" :s="14" /> 暂停
+      </button>
+      <button v-else @click="job('resume')"><Icon n="play" :s="14" /> 继续</button>
+      <button :disabled="S.stat.mode === 'idle'" @click="job('stop')"><Icon n="stop" :s="14" /> 停止</button>
+    </div>
+
+    <div v-if="S.view === 'grid'" class="filters">
+      <span class="mono">星级</span>
+      <div class="fseg">
+        <button v-for="n in [0, 3, 4, 5]" :key="n" :class="{ on: filters.rating === n }"
+                @click="filters.rating = n; applyFilters()">{{ n === 0 ? '全部' : n + '★+' }}</button>
+      </div>
+      <button class="ghost" :class="{ on: filters.fav === 1 }"
+              @click="filters.fav = filters.fav ? 0 : 1; applyFilters()"><Icon n="heart" :s="14" /> 收藏</button>
+      <input v-model="filters.q" placeholder="搜索提示词 / 名称" style="width:200px" @keyup.enter="applyFilters" />
+      <div class="grow"></div>
+      <span class="mono" v-if="sel.size">已选 {{ sel.size }}</span>
+      <template v-if="sel.size">
+        <button @click="exportSelected">导出</button>
+        <button @click="sheetSelected">联系表</button>
+        <button @click="regenSelected(3)">同参裂变 ×3</button>
+        <button @click="reuseParams">复用参数</button>
+        <button class="ghost" @click="sel.clear()">取消选择</button>
+      </template>
+    </div>
+
+    <div v-if="S.view === 'grid'" ref="stageEl" class="stage scroll">
+      <!-- 等宽网格 -->
+      <div v-if="layout === 'grid'" class="grid" :style="{ gridTemplateColumns: `repeat(auto-fill, minmax(${S.cardW}px, 1fr))` }">
+        <Viewfinder v-if="runningTask" :ratio="runningTask.ratio || '2:3'"
+                    :step="P.step" :total="P.total" :preview="P.preview"
+                    :label="`${runningTask.name}`" />
+        <figure v-for="im in shown" :key="im.id" :class="{ sel: sel.has(im.id) }" @click="open(im)">
+          <button class="pick" :class="{ on: sel.has(im.id) }" @click.stop="toggleSel(im.id)">{{ sel.has(im.id) ? '✓' : '' }}</button>
+          <img :src="`/api/thumb?id=${im.id}`" loading="lazy" alt="" />
+          <div class="ov">
+            <span class="mono tag">#{{ String(im.task_id).padStart(3, '0') }} · S:{{ im.seed }}</span>
+            <span class="acts">
+              <button class="ghost" :class="{ on: im.fav }" @click="rate(im, 'fav', $event)"><Icon n="heart" :s="14" /></button>
+              <button class="ghost" @click="rate(im, 'star', $event)"><Icon n="star" :s="14" /></button>
+            </span>
+          </div>
+          <figcaption class="mono">{{ im.w }}×{{ im.h }}<em v-if="im.rating">{{ '★'.repeat(im.rating) }}</em></figcaption>
+        </figure>
+      </div>
+      <!-- 自适应等高 -->
+      <div v-if="layout === 'justified'" class="just">
+        <div v-for="(row, ri) in justifiedRows" :key="ri" class="jrow" :style="{ height: row.h + 'px' }">
+          <figure v-for="im in row.items" :key="im.id" :class="{ sel: sel.has(im.id) }" @click="open(im)">
+            <button class="pick" :class="{ on: sel.has(im.id) }" @click.stop="toggleSel(im.id)">{{ sel.has(im.id) ? '✓' : '' }}</button>
+            <img :src="`/api/thumb?id=${im.id}`" loading="lazy" alt="" />
+          </figure>
+        </div>
+      </div>
+      <!-- 瀑布流 -->
+      <div v-if="layout === 'masonry'" class="mason" :style="{ columnCount: masonryCols }">
+        <figure v-for="im in shown" :key="im.id" :class="{ sel: sel.has(im.id) }" @click="open(im)">
+          <button class="pick" :class="{ on: sel.has(im.id) }" @click.stop="toggleSel(im.id)">{{ sel.has(im.id) ? '✓' : '' }}</button>
+          <img :src="`/api/thumb?id=${im.id}`" loading="lazy" alt="" />
+          <figcaption class="mono">{{ im.w }}×{{ im.h }}</figcaption>
+        </figure>
+      </div>
+      <div v-if="!S.images.length && !runningTask" class="empty">
+        <b>还没有作品</b>
+        <span>导入提示词并点「生成」，结果会出现在这里</span>
+      </div>
+    </div>
+
+    <div v-else class="stage list">
+      <TaskTable :tasks="S.tasks" @retry="onRetry" @resave="onResave" />
+    </div>
+
+    <Viewer v-if="viewerIdx >= 0 && S.images.length" :images="S.images" :start="viewerIdx" @close="closeViewer" />
+  </main>
+</template>
+
+<style scoped>
+.canvas{grid-row:2;background:var(--bg-canvas);grid-column:auto;display:flex;flex-direction:column;min-width:0}
+.bar{display:flex;align-items:center;gap:10px;padding:6px 12px;background:var(--bg-surface);
+  border-bottom:1px solid var(--border-subtle)}
+.segv{display:flex;gap:2px;background:var(--bg-input);padding:2px;border-radius:var(--r-sm);
+  border:1px solid var(--border-default)}
+.segv button{border:0;background:transparent;padding:3px 7px;box-shadow:none;color:var(--text-group)}
+.segv button.on{background:var(--bg-selected);color:var(--text-primary)}
+.den{display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text-group)}
+.den input{width:90px}
+.stage{flex:1;padding:16px 20px 24px;min-height:0}
+.stage.list{padding:0;display:flex;flex-direction:column}
+.grid{display:grid;gap:10px;align-content:start}
+.grid figure{align-self:start}
+.just{display:flex;flex-direction:column;gap:10px}
+.jrow{display:flex;gap:10px}
+.jrow figure{flex:0 0 auto;height:100%}
+.jrow img{height:100%;width:auto;display:block;object-fit:cover}
+.mason{column-gap:10px}
+.mason figure{break-inside:avoid;margin:0 0 10px}
+.mason img{width:100%;display:block}
+.filters{display:flex;align-items:center;gap:10px;padding:6px 12px;background:var(--bg-canvas);
+  border-bottom:1px solid var(--border-subtle);font-size:11.5px;color:var(--text-group)}
+.fseg{display:flex;gap:2px;background:var(--bg-input);border:1px solid var(--border-default);
+  border-radius:var(--r-sm);padding:2px}
+.fseg button{border:0;background:transparent;padding:2px 8px;font-size:11px;color:var(--text-secondary);box-shadow:none}
+.fseg button.on{background:var(--bg-selected);color:var(--text-primary)}
+.filters .ghost.on{color:var(--accent)}
+.pick{position:absolute;left:6px;top:6px;width:16px;height:16px;padding:0;font-size:11px;line-height:1;
+  border-radius:3px;background:#000000a0;border:1px solid rgba(255,255,255,.25);color:var(--accent);z-index:2}
+.pick.on{border-color:var(--accent);background:rgba(210,245,120,.18)}
+figure{margin:0;position:relative;background:var(--bg-surface);cursor:zoom-in;
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,.08);transition:box-shadow var(--dur) var(--ease)}
+figure:hover{box-shadow:inset 0 0 0 1px var(--border-selected)}
+figure.sel{box-shadow:inset 0 0 0 2px var(--accent)}
+figure img{display:block;width:100%;height:auto}
+.ov{position:absolute;inset:auto 0 0 0;display:flex;align-items:center;justify-content:space-between;
+  padding:6px 8px;background:linear-gradient(transparent,rgba(0,0,0,.65));opacity:0;
+  transition:opacity var(--dur) var(--ease)}
+figure:hover .ov{opacity:1}
+.tag{color:#fff;font-size:10.5px}
+.acts{display:flex;gap:2px}
+.acts button{color:#fff;padding:2px 4px}
+.acts button.on{color:var(--accent)}
+figcaption{position:absolute;top:6px;left:8px;color:#fff;font-size:10.5px;opacity:0;
+  transition:opacity var(--dur) var(--ease);text-shadow:0 1px 3px #000}
+figure:hover figcaption{opacity:.85}
+figcaption em{color:var(--accent);font-style:normal;margin-left:6px}
+.empty{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;
+  color:var(--text-group);padding:60px 0}
+.empty b{color:var(--text-secondary);font-size:14px;font-weight:600}
+.tbl{width:100%;border-collapse:collapse;font-size:12px}
+.tbl th{text-align:left;color:var(--text-group);font-weight:600;font-size:11px;padding:6px 8px;
+  border-bottom:1px solid var(--border-subtle);position:sticky;top:0;background:var(--bg-canvas)}
+.tbl td{padding:5px 8px;border-bottom:1px solid var(--border-subtle)}
+.tbl tr:hover td{background:var(--bg-hover)}
+.nm{max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.p{max-width:520px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-group)}
+.st{font-size:10.5px;padding:1px 6px;border:1px solid var(--border-default);border-radius:3px;color:var(--text-group)}
+.st.completed{color:var(--success);border-color:rgba(119,185,154,.4)}
+.st.failed,.st.interrupted{color:var(--danger);border-color:rgba(215,124,124,.4)}
+.st.running,.st.submitted,.st.saving{color:var(--accent);border-color:rgba(210,245,120,.35)}
+.lb{position:fixed;inset:0;background:rgba(8,8,9,.96);z-index:60;display:flex;flex-direction:column;align-items:center}
+.lbar{width:100%;display:flex;align-items:center;gap:10px;padding:8px 12px;background:var(--bg-surface);
+  border-bottom:1px solid var(--border-subtle)}
+.lb img{max-width:92vw;max-height:86vh;margin:auto;transition:transform var(--dur) var(--ease)}
+</style>

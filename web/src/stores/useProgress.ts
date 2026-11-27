@@ -1,0 +1,95 @@
+// ComfyUI /ws 进度订阅：节点、步数、潜空间预览（方案 §1.5-2）
+import { reactive } from 'vue'
+
+export const P = reactive({
+  step: 0,
+  total: 0,
+  node: '',
+  preview: '' as string,
+  pid: '' as string,      // 当前 executing 的 prompt_id
+  online: false,
+})
+
+let ws: WebSocket | null = null
+let retry = 0
+const listeners = new Set<(m: any) => void>()
+
+export function onProgress(fn: (m: any) => void) {
+  listeners.add(fn)
+  return () => listeners.delete(fn)
+}
+
+let clientId = ''
+
+/**
+ * ComfyUI 只把某个 prompt 的进度推给「提交时用的 clientId」对应的 socket，
+ * 所以浏览器必须用后端同一个 clientId 连接，才能真正收到步数与预览。
+ */
+export function setClientId(id: string) {
+  if (id && id !== clientId) {
+    clientId = id
+    try { ws?.close() } catch { /* ignore */ }
+    ws = null
+    connectWS()
+  }
+}
+
+function wsUrl() {
+  // 走同源后端代理：浏览器直连 8188 会被 ComfyUI 的 Origin 校验挡掉（403）
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
+  const id = clientId || 'krea-studio-' + Math.random().toString(16).slice(2, 8)
+  return `${proto}//${location.host}/ws?clientId=${encodeURIComponent(id)}`
+}
+
+export function connectWS() {
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return
+  try {
+    ws = new WebSocket(wsUrl())
+  } catch {
+    return
+  }
+  ws.binaryType = 'arraybuffer'
+
+  ws.onopen = () => { P.online = true; retry = 0 }
+  ws.onclose = () => {
+    P.online = false
+    ws = null
+    const wait = Math.min(15000, 1000 * 2 ** Math.min(retry++, 4))
+    setTimeout(connectWS, wait)
+  }
+  ws.onerror = () => { try { ws?.close() } catch { /* ignore */ } }
+
+  ws.onmessage = ev => {
+    // 二进制帧：前 4 字节是事件类型，1 = 潜空间预览图
+    if (ev.data instanceof ArrayBuffer) {
+      const buf = ev.data as ArrayBuffer
+      const view = new DataView(buf)
+      if (view.byteLength > 4 && view.getUint32(0) === 1) {
+        if (P.preview) URL.revokeObjectURL(P.preview)
+        P.preview = URL.createObjectURL(new Blob([buf.slice(4)], { type: 'image/jpeg' }))
+      }
+      return
+    }
+    let msg: any
+    try { msg = JSON.parse(ev.data) } catch { return }
+    const { type, data } = msg
+    if (type === 'execution_start') { P.pid = data?.prompt_id || ''; P.step = 0; P.total = 0; P.preview = '' }
+    if (type === 'progress') {
+      P.step = data?.value ?? 0
+      P.total = data?.max ?? P.total
+      P.node = data?.node ?? P.node
+    }
+    if (type === 'executing') {
+      if (data?.prompt_id) P.pid = data.prompt_id
+      P.node = data?.node ?? ''
+      if (data?.node === null) { P.step = 0; P.total = 0 }
+    }
+    if (type === 'execution_cached' && data?.prompt_id) P.pid = data.prompt_id
+    if (type === 'execution_success' || type === 'execution_error') { P.step = 0 }
+    listeners.forEach(fn => fn(msg))
+  }
+}
+
+export function resetProgress() {
+  P.step = 0; P.total = 0; P.preview = ''
+}

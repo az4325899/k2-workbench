@@ -1,0 +1,1275 @@
+# -*- coding: utf-8 -*-
+"""
+Krea Studio 后端 —— SQLite 持久化任务调度 + ComfyUI 客户端 + 静态前端。
+
+设计说明（选型理由）：
+  * 本机 venv 没有 FastAPI/uvicorn，而 ComfyUI 共用同一个 venv，不宜擅自装包；
+    因此用标准库 http.server + sqlite3 + threading，零新增依赖，单机单用户足够。
+  * 任务状态机与参数快照全部落库；浏览器刷新/关闭不影响执行，服务重启后可对账恢复。
+  * 只监听 127.0.0.1，CORS 仅允许本机同源。
+
+端口：8788（旧的 8777 千问/克雷亚台继续保留，互不影响）
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import mimetypes
+import os
+import re
+import shutil
+import sqlite3
+import threading
+import time
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from PIL import Image
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+WS = os.path.dirname(HERE)
+DATA = os.path.join(HERE, "data")
+STATIC = os.path.join(HERE, "static")
+DB = os.path.join(DATA, "studio.db")
+COMFY = os.environ.get("COMFY_URL", "http://127.0.0.1:8188")
+OUT_ROOT = os.path.join(WS, "output")
+LORA_NOTES = os.path.join(WS, "lora_notes.json")
+SAMPLES = os.path.join(WS, "lora_samples")
+LORA_DIR = r"E:/ai/ComfyUI/models/loras"
+
+OP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+DEFAULTS = {
+    "unet": "krea2_turbo_int8_convrot.safetensors",
+    "clip": "qwen3vl_4b_int8_convrot.safetensors",
+    "clipType": "krea2",
+    "vae": "qwen_image_vae.safetensors",
+    "steps": 8,
+    "cfg": 1.0,
+    "sampler": "euler",
+    "scheduler": "simple",
+    "denoise": 1.0,
+    "up": 2,
+    "upSteps": 8,
+    "upDen": 0.42,
+    "upMax": 2816,
+    "pxScale": 1.0,
+    "pre": "",
+    "post": "",
+    "loraMode": "random",       # none | fixed | random | custom_pool | core_aux | combo
+    "loraPool": "all_krea",     # all_krea | custom | category | workflow | all
+    "loraCategory": "官方风格",
+    "loraMin": 1,
+    "loraMax": 3,
+    "loraWMin": 0.3,
+    "loraWMax": 0.85,
+    "loraWSumMax": 1.8,
+    "loraFixed": [],            # [{name, weight, clipWeight}]
+    "loraPicks": [],            # custom pool
+    "loraCore": [],             # core_aux: 必选
+    "loraAux": [],              # core_aux: 随机池
+    "loraExclude": [],
+    "loraSeed": 0,              # 0=跟随任务 seed
+    "injectTrigger": False,
+    "sharpen": 30,
+    "outDir": os.path.join(OUT_ROOT, "studio"),
+    "maxRetry": 2,
+    "vramPolicy": "auto",   # auto | performance | lowvram
+    "loraCombos": [],
+}
+
+
+# ------------------------------------------------------------------ 工具
+def effective_settings(batch_id: int, task: dict | None = None) -> dict:
+    """三层继承：全局设置 → 批次覆盖 → 单任务覆盖（锁定字段一定来自任务层）。"""
+    s = dict(DB.get_settings())
+    try:
+        b = DB.q("SELECT overrides FROM batches WHERE id=?", (batch_id,), one=True)
+        if b and b.get("overrides"):
+            s.update(json.loads(b["overrides"]))
+    except Exception:
+        pass
+    if task:
+        try:
+            if task.get("overrides"):
+                s.update(json.loads(task["overrides"]))
+            elif "overrides" in task:
+                pass
+        except Exception:
+            pass
+    return s
+
+
+def now() -> int:
+    return int(time.time())
+
+
+def jload(p, default=None):
+    try:
+        return json.load(open(p, encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def safe_name(s: str, n=40) -> str:
+    s = re.sub(r'[\\/:*?"<>|\s]+', "_", str(s or "")).strip("_")
+    return (s[:n] or "task")
+
+
+def sha(s: str) -> str:
+    return hashlib.sha1(s.encode("utf-8")).hexdigest()[:12]
+
+
+# ------------------------------------------------------------------ 数据库
+class DBH:
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        self.init()
+
+    def conn(self):
+        c = sqlite3.connect(self.path, timeout=20, check_same_thread=False)
+        c.row_factory = sqlite3.Row
+        c.execute("PRAGMA journal_mode=WAL")
+        return c
+
+    def init(self):
+        with self.conn() as c:
+            c.executescript("""
+            CREATE TABLE IF NOT EXISTS projects(
+              id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, created_at INTEGER);
+            CREATE TABLE IF NOT EXISTS batches(
+              id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER, name TEXT NOT NULL,
+              note TEXT DEFAULT '', created_at INTEGER, updated_at INTEGER);
+            CREATE TABLE IF NOT EXISTS tasks(
+              id INTEGER PRIMARY KEY AUTOINCREMENT, batch_id INTEGER, idx INTEGER,
+              name TEXT, prompt TEXT, neg TEXT, ratio TEXT, seed INTEGER,
+              status TEXT DEFAULT 'pending', attempts INTEGER DEFAULT 0, error TEXT,
+              prompt_id TEXT, snapshot TEXT, cfg_hash TEXT, out_path TEXT,
+              w INTEGER, h INTEGER, created_at INTEGER, started_at INTEGER, finished_at INTEGER);
+            CREATE TABLE IF NOT EXISTS images(
+              id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER, batch_id INTEGER,
+              path TEXT, thumb TEXT, w INTEGER, h INTEGER, seed INTEGER,
+              loras TEXT, seconds REAL, prompt TEXT, neg TEXT, snapshot TEXT, created_at INTEGER);
+            CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE IF NOT EXISTS attempts(
+              id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER, attempt_id TEXT UNIQUE,
+              prompt_id TEXT, started_at INTEGER, finished_at INTEGER,
+              status TEXT, error TEXT, seconds REAL, workflow TEXT, client_id TEXT);
+            CREATE TABLE IF NOT EXISTS matrices(
+              id INTEGER PRIMARY KEY AUTOINCREMENT, batch_id INTEGER,
+              axis_x TEXT, axis_y TEXT, cells TEXT, created_at INTEGER);
+            CREATE TABLE IF NOT EXISTS lora_usage(
+              name TEXT PRIMARY KEY, uses INTEGER DEFAULT 0, last_used INTEGER);
+            CREATE INDEX IF NOT EXISTS idx_tasks_batch ON tasks(batch_id, idx);
+            CREATE INDEX IF NOT EXISTS idx_images_batch ON images(batch_id, id);
+            """)
+            if not c.execute("SELECT 1 FROM projects LIMIT 1").fetchone():
+                c.execute("INSERT INTO projects(name, created_at) VALUES(?,?)", ("默认项目", now()))
+            # 轻量迁移：老库补列
+            for sql in (
+                "ALTER TABLE images ADD COLUMN rating INTEGER DEFAULT 0",
+                "ALTER TABLE images ADD COLUMN fav INTEGER DEFAULT 0",
+                "ALTER TABLE images ADD COLUMN variant TEXT DEFAULT 'original'",
+                "ALTER TABLE images ADD COLUMN meta_ok INTEGER DEFAULT 0",
+                "ALTER TABLE tasks ADD COLUMN client_id TEXT",
+                "ALTER TABLE tasks ADD COLUMN attempt_id TEXT",
+                "ALTER TABLE tasks ADD COLUMN recovery_reason TEXT",
+                "ALTER TABLE tasks ADD COLUMN cfg_hash TEXT",
+                "ALTER TABLE batches ADD COLUMN overrides TEXT",
+                "ALTER TABLE tasks ADD COLUMN overrides TEXT",
+                "ALTER TABLE tasks ADD COLUMN locked TEXT",
+                "ALTER TABLE tasks ADD COLUMN out_meta TEXT",
+                "ALTER TABLE tasks ADD COLUMN save_error TEXT",
+                "ALTER TABLE attempts ADD COLUMN workflow TEXT",
+                "ALTER TABLE attempts ADD COLUMN client_id TEXT",
+            ):
+                try:
+                    c.execute(sql)
+                except Exception:
+                    pass
+            if not c.execute("SELECT 1 FROM batches LIMIT 1").fetchone():
+                c.execute("INSERT INTO batches(project_id,name,created_at,updated_at) VALUES(1,'批次 1',?,?)",
+                          (now(), now()))
+
+    def q(self, sql, args=(), one=False):
+        with self.lock, self.conn() as c:
+            cur = c.execute(sql, args)
+            rows = [dict(r) for r in cur.fetchall()]
+            return (rows[0] if rows else None) if one else rows
+
+    def x(self, sql, args=()):
+        with self.lock, self.conn() as c:
+            cur = c.execute(sql, args)
+            return cur.lastrowid
+
+    def many(self, sql, rows):
+        """批量写入：单连接 + 单事务，导入大文本时用（R2）。"""
+        if not rows:
+            return 0
+        with self.lock, self.conn() as c:
+            c.executemany(sql, rows)
+            return len(rows)
+
+    # ---- settings
+    def get_settings(self) -> dict:
+        rows = self.q("SELECT key,value FROM settings")
+        out = dict(DEFAULTS)
+        for r in rows:
+            try:
+                out[r["key"]] = json.loads(r["value"])
+            except Exception:
+                out[r["key"]] = r["value"]
+        return out
+
+    def set_settings(self, patch: dict):
+        for k, v in (patch or {}).items():
+            if k not in DEFAULTS:
+                continue
+            self.x("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                   (k, json.dumps(v, ensure_ascii=False)))
+
+
+DB = DBH(DB)
+
+
+# ------------------------------------------------------------------ 提示词解析（Python 版，与前端同规则）
+RE_GROUP = re.compile(r"^[一二三四五六七八九十]+\s*[、.．]\s*")
+RE_THEME = re.compile(r"^主题\s*[:：]")
+RE_POS = re.compile(r"^(?:正向提示词|正面提示词|正向|提示词|positive\s*prompt|prompt)\s*[:：]?\s*(.*)$", re.I)
+RE_NEG = re.compile(r"^(?:反向提示词|负面提示词|负向提示词|反向|负面|negative\s*prompt|negative)\s*[:：]?\s*(.*)$", re.I)
+RE_RATIO = re.compile(r"^(?:建议比例|推荐比例|比例|画幅|尺寸比|aspect\s*ratio|aspect|ratio|--ar)\s*[:：]?\s*(.*)$", re.I)
+RE_HEAD = re.compile(r"^(?:\((\d{1,5})\)|(\d{1,5})\s*[.)、:：\-–—·•|｜）】\]]|第\s*(\d{1,5})\s*[条项章节]?\s*[：:、.\-]?|([①-⑳]))\s*(.+)$")
+RE_PURE_RATIO = re.compile(r"^[\d\s:：x×]{3,14}$")
+
+
+def clean_line(raw: str) -> str:
+    t = str(raw).replace("\u00a0", " ").replace("\u3000", " ")
+    t = re.sub(r"^\s*#{1,6}\s*", "", t)
+    t = re.sub(r"^\s*>+\s*", "", t)
+    t = re.sub(r"^\s*[-*+•·]\s+", "", t)
+    t = re.sub(r"\*\*|__|`", "", t)
+    t = re.sub(r"^[*_]+|[*_]+$", "", t)
+    t = re.sub(r"^[【\[［]\s*", "", t)
+    t = re.sub(r"\s*[】\]］]$", "", t)
+    return t.strip()
+
+
+def label_of(t: str) -> str:
+    if RE_POS.match(t):
+        return "pos"
+    if RE_NEG.match(t):
+        return "neg"
+    if RE_RATIO.match(t):
+        return "ratio"
+    return ""
+
+
+def norm_ratio(t: str) -> str:
+    m = re.search(r"(\d{1,2})\s*[:：]\s*(\d{1,2})", t)
+    if m:
+        return f"{m.group(1)}:{m.group(2)}"
+    m = re.search(r"(\d{1,2})\s*[x×]\s*(\d{1,2})(?!\d)", t)
+    if m:
+        return f"{m.group(1)}:{m.group(2)}"
+    m = re.search(r"(\d{3,4})\s*[x×*]\s*(\d{3,4})", t)
+    if m:
+        a, b = int(m.group(1)), int(m.group(2))
+        g = a
+        y = b
+        while y:
+            g, y = y, g % y
+        return f"{a//g}:{b//g}"
+    return ""
+
+
+def parse_prompts(text: str) -> list[dict]:
+    lines = [clean_line(x) for x in str(text or "").splitlines()]
+    rows, cur, mode, heads = [], None, "idle", 0
+
+    def push():
+        nonlocal cur
+        if not cur:
+            return
+        if not cur["prompt"] and not cur["neg"] and len(cur["name"]) > 30:
+            cur["prompt"], cur["name"] = cur["name"], ""
+        cur["prompt"] = re.sub(r"\s+", " ", cur["prompt"]).strip()
+        cur["neg"] = re.sub(r"\s+", " ", cur["neg"]).strip()
+        cur["name"] = re.sub(r"\s+", " ", cur["name"]).strip()
+        if cur["prompt"]:
+            rows.append(cur)
+        cur = None
+
+    for i, t in enumerate(lines):
+        if not t:
+            continue
+        if re.fullmatch(r"[=\-_*~—–·•\s]{3,}", t):
+            continue
+        if RE_GROUP.match(t) and not RE_HEAD.match(t):
+            push()
+            mode = "idle"
+            continue
+        if RE_PURE_RATIO.match(t):
+            r = norm_ratio(t)
+            if r:
+                cur = cur or {"name": "", "prompt": "", "neg": "", "ratio": ""}
+                cur["ratio"] = r
+                mode = "ratio"
+                continue
+        m = RE_HEAD.match(t)
+        if m:
+            if heads == 0:
+                cur = None
+            else:
+                push()
+            heads += 1
+            cur = {"name": (m.group(5) or "").strip(" 、.．:：-·•|｜"), "prompt": "", "neg": "", "ratio": ""}
+            mode = "head"
+            continue
+        # 无编号小标题
+        nxt = ""
+        for j in range(i + 1, len(lines)):
+            if lines[j]:
+                nxt = lines[j]
+                break
+        if len(t) <= 40 and not label_of(t) and label_of(nxt) == "pos" and (not cur or cur["prompt"] or cur["neg"]):
+            push()
+            heads += 1
+            cur = {"name": t, "prompt": "", "neg": "", "ratio": ""}
+            mode = "head"
+            continue
+        if RE_THEME.match(t):
+            cur = cur or {"name": "", "prompt": "", "neg": "", "ratio": ""}
+            mode = "theme"
+            continue
+        lab = label_of(t)
+        if lab:
+            cur = cur or {"name": "", "prompt": "", "neg": "", "ratio": ""}
+            rx = RE_POS if lab == "pos" else RE_NEG if lab == "neg" else RE_RATIO
+            mm = rx.match(t)
+            val = (mm.group(1) or "").strip() if mm else ""
+            if lab == "ratio":
+                r = norm_ratio(val) or norm_ratio(t)
+                if r:
+                    cur["ratio"] = r
+            elif val:
+                cur["prompt" if lab == "pos" else "neg"] += " " + val
+            mode = lab
+            continue
+        cur = cur or {"name": "", "prompt": "", "neg": "", "ratio": ""}
+        if mode == "neg":
+            cur["neg"] += " " + t
+        elif mode == "ratio":
+            r = norm_ratio(t)
+            if r:
+                cur["ratio"] = r
+        elif mode == "head":
+            cur["name"] += " " + t
+        elif mode == "theme":
+            pass
+        else:
+            cur["prompt"] += " " + t
+    push()
+    if not rows and text.strip():
+        rows = [{"name": "", "prompt": text.strip(), "neg": "", "ratio": ""}]
+    for i, r in enumerate(rows, 1):
+        r["name"] = r["name"] or f"p{i:02d}"
+    return rows
+
+
+# ------------------------------------------------------------------ 尺寸
+def ratio_size(ratio: str, scale: float) -> tuple[int, int]:
+    try:
+        a, b = [float(x) for x in str(ratio).replace("×", ":").replace("x", ":").replace("：", ":").split(":")[:2]]
+    except Exception:
+        a, b = 2, 3
+    if a <= 0 or b <= 0:
+        a, b = 2, 3
+    area = 1024 * 1024 * float(scale or 1)
+    w = max(256, round((area * a / b) ** 0.5 / 16) * 16)
+    h = max(256, round((w * b / a) / 16) * 16)
+    return w, h
+
+
+def final_size(bw: int, bh: int, up: float, max_edge: int) -> tuple[int, int]:
+    fw, fh = round(bw * up), round(bh * up)
+    long_edge = max(fw, fh)
+    if max_edge and long_edge > max_edge:
+        k = max_edge / long_edge
+        fw, fh = round(fw * k), round(fh * k)
+    return max(8, round(fw / 8) * 8), max(8, round(fh / 8) * 8)
+
+
+# ------------------------------------------------------------------ ComfyUI 客户端
+def comfy(path, payload=None, timeout=60, method=None):
+    body = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(COMFY + path, data=body, method=method or ("POST" if body else "GET"),
+                                 headers={"Content-Type": "application/json"} if body else {})
+    with OP.open(req, timeout=timeout) as r:
+        txt = r.read().decode()
+        return json.loads(txt) if txt.strip() else {}
+
+
+def comfy_alive() -> bool:
+    try:
+        comfy("/system_stats", timeout=3)
+        return True
+    except Exception:
+        return False
+
+
+def comfy_models(kind: str, field: str, node: str) -> list[str]:
+    try:
+        d = comfy(f"/object_info/{node}", timeout=8)
+        return list(d[node]["input"]["required"][field][0])
+    except Exception:
+        return []
+
+
+# ------------------------------------------------------------------ LoRA 池与随机
+def lora_lib() -> list[str]:
+    try:
+        return comfy_models("lora", "lora_name", "LoraLoaderModelOnly")
+    except Exception:
+        return []
+
+
+def notes() -> dict:
+    return jload(LORA_NOTES, {}) or {}
+
+
+def lora_category(name: str, note: dict | None = None) -> str:
+    note = note or {}
+    src = str(note.get("src", "")).lower()
+    if "官方" in str(note.get("src", "")) or "official" in src or             re.match(r"^krea2_(darkbrush|dotmatrix|kidsdrawing|neondrip|rainywindow|retroanime|softwatercolor|sunsetblur|vintagetarot)", name):
+        return "官方风格"
+    if re.search(r"niji|kazutake|kieed|endfi|anime in real|画风|style", src + name.lower()):
+        return "画师画风"
+    if re.search(r"auroral|masterpiece|quality", src + name.lower()):
+        return "光影画质"
+    if re.search(r"priestess|character|角色", src + name.lower()):
+        return "角色"
+    return "其他"
+
+
+def build_pool(s: dict, lib: list[str], nt: dict) -> list[str]:
+    mode = s.get("loraPool") or "all_krea"
+    if mode == "custom":
+        return [n for n in (s.get("loraPicks") or []) if n in lib]
+    if mode == "all":
+        return list(lib)
+    if mode == "category":
+        cat = s.get("loraCategory") or "官方风格"
+        return [n for n in lib if lora_category(n, (nt or {}).get(n)) == cat]
+    if mode == "workflow":
+        return [l["name"] for l in (s.get("loraFixed") or []) if l.get("name") in lib]
+    krea = [n for n in lib if re.search(r"krea|niji|kazutake|kieed", n, re.I)]
+    for k in (nt or {}):
+        if k in lib and k not in krea:
+            krea.append(k)
+    return krea or list(lib)
+
+
+def mulberry32(a: int):
+    state = a & 0xFFFFFFFF
+
+    def rnd():
+        nonlocal state
+        state = (state + 0x6D2B79F5) & 0xFFFFFFFF
+        t = state
+        t = (t ^ (t >> 15)) * (t | 1) & 0xFFFFFFFF
+        t ^= (t + ((t ^ (t >> 7)) * (t | 61) & 0xFFFFFFFF)) & 0xFFFFFFFF
+        return ((t ^ (t >> 14)) & 0xFFFFFFFF) / 4294967296
+
+    return rnd
+
+
+def resolve_loras(s: dict, seed: int, idx: int, lib: list[str], nt: dict) -> list[dict]:
+    """返回 [{name, weight, clipWeight}]；随机逻辑与前端一致，保证可复现。"""
+    mode = s.get("loraMode") or "random"
+    fixed = [l for l in (s.get("loraFixed") or []) if l.get("name")]
+    if mode == "none":
+        return []
+    if mode == "fixed":
+        return [{"name": l["name"], "weight": round(float(l.get("weight", 1.0)), 2),
+                 "clipWeight": float(l.get("clipWeight") or 0)} for l in fixed]
+
+    core = [l for l in (s.get("loraCore") or []) if l.get("name")] if mode == "core_aux" else []
+    pool = build_pool(s, lib, nt)
+    if mode == "core_aux":
+        pool = [n for n in (s.get("loraAux") or []) if n in lib] or pool
+    exclude = set(s.get("loraExclude") or [])
+    pool = [n for n in pool if n not in exclude and n not in {c["name"] for c in core}]
+    if not pool and not core:
+        return []
+
+    rs = int(s.get("loraSeed") or 0) or seed
+    rnd = mulberry32((rs ^ ((idx + 1) * 2654435761)) & 0xFFFFFFFF)
+    lo = int(min(s.get("loraMin", 1), s.get("loraMax", 3)))
+    hi = int(max(s.get("loraMin", 1), s.get("loraMax", 3)))
+    lo = max(0, lo - len(core))
+    hi = max(0, hi - len(core))
+    k = min(len(pool), lo + int(rnd() * (hi - lo + 1))) if pool else 0
+
+    arr = list(pool)
+    for i in range(len(arr) - 1, 0, -1):
+        j = int(rnd() * (i + 1))
+        arr[i], arr[j] = arr[j], arr[i]
+
+    wmin, wmax = sorted([float(s.get("loraWMin", 0.3)), float(s.get("loraWMax", 0.85))])
+    out = [{"name": c["name"], "weight": round(float(c.get("weight", 1.0)), 2),
+            "clipWeight": float(c.get("clipWeight") or 0)} for c in core]
+    wf_clip = {l["name"]: float(l.get("clipWeight") or 0) for l in fixed}
+    for n in arr[:k]:
+        w = round((wmin + rnd() * (wmax - wmin)) * 20) / 20
+        out.append({"name": n, "weight": max(0.05, round(w, 2)), "clipWeight": wf_clip.get(n, 0.0)})
+
+    cap = float(s.get("loraWSumMax") or 0)
+    if cap > 0 and len(out) > 1:
+        total = sum(x["weight"] for x in out)
+        if total > cap:
+            r = cap / total
+            for x in out:
+                x["weight"] = max(0.05, round(x["weight"] * r, 2))
+    return out
+
+
+# ------------------------------------------------------------------ 工作流构建
+def build_workflow(snap: dict, prompt: str, neg: str, seed: int, w: int, h: int,
+                   fw: int, fh: int, loras: list[dict], prefix: str) -> dict:
+    unet = snap.get("unet")
+    is_gguf = str(unet).lower().endswith(".gguf")
+    g = {
+        "1": {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": unet}} if is_gguf
+        else {"class_type": "UNETLoader", "inputs": {"unet_name": unet, "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": snap.get("clip"), "type": snap.get("clipType", "krea2"), "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": snap.get("vae")}},
+        "4": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": prompt}},
+        "5": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": neg}} if float(snap.get("cfg") or 1) > 1.01
+        else {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["4", 0]}},
+        "6": {"class_type": "EmptyLatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}},
+        "7": {"class_type": "KSampler", "inputs": {
+            "model": ["1", 0], "positive": ["4", 0], "negative": ["5", 0], "latent_image": ["6", 0],
+            "seed": seed, "steps": int(snap.get("steps", 8)), "cfg": float(snap.get("cfg", 1.0)),
+            "sampler_name": snap.get("sampler", "euler"), "scheduler": snap.get("scheduler", "simple"),
+            "denoise": float(snap.get("denoise", 1.0))}},
+        "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["3", 0]}},
+        "9": {"class_type": "SaveImage", "inputs": {"images": ["8", 0], "filename_prefix": prefix}},
+    }
+    mo, co, n = ["1", 0], ["2", 0], 30
+    for l in loras:
+        sid = str(n)
+        n += 1
+        if float(l.get("clipWeight") or 0) > 0:
+            g[sid] = {"class_type": "LoraLoader", "inputs": {"model": mo, "clip": co, "lora_name": l["name"],
+                                                             "strength_model": float(l["weight"]),
+                                                             "strength_clip": float(l["clipWeight"])}}
+            mo, co = [sid, 0], [sid, 1]
+        else:
+            g[sid] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": mo, "lora_name": l["name"],
+                                                                      "strength_model": float(l["weight"])}}
+            mo = [sid, 0]
+    g["4"]["inputs"]["clip"] = co
+    if g["5"]["class_type"] == "CLIPTextEncode":
+        g["5"]["inputs"]["clip"] = co
+    g["7"]["inputs"]["model"] = mo
+
+    up = float(snap.get("up") or 1)
+    if up > 1:
+        g["12"] = {"class_type": "LatentUpscaleBy", "inputs": {
+            "samples": ["7", 0], "upscale_method": "nearest-exact",
+            "scale_by": max(fw / max(w, 1), fh / max(h, 1))}}
+        g["13"] = {"class_type": "KSampler", "inputs": {
+            "model": mo, "positive": ["4", 0], "negative": ["5", 0], "latent_image": ["12", 0],
+            "seed": seed + 11, "steps": int(snap.get("upSteps", 8)), "cfg": float(snap.get("cfg", 1.0)),
+            "sampler_name": snap.get("sampler", "euler"), "scheduler": snap.get("scheduler", "simple"),
+            "denoise": float(snap.get("upDen", 0.42))}}
+        g["14"] = {"class_type": "VAEDecodeTiled", "inputs": {"samples": ["13", 0], "vae": ["3", 0],
+                                                             "tile_size": 512, "overlap": 64,
+                                                             "temporal_size": 64, "temporal_overlap": 8}}
+        g["9"]["inputs"]["images"] = ["14", 0]
+    return g
+
+
+def free_vram(unload_models: bool = True) -> dict:
+    """释放显存。调用前确认没有其它客户端在跑，避免打断共享任务。"""
+    try:
+        q = comfy("/queue", timeout=5)
+        running = q.get("queue_running") or []
+        if running:
+            return {"ok": False, "error": f"ComfyUI 正在执行 {len(running)} 个任务，已拒绝释放"}
+        comfy("/free", {"unload_models": bool(unload_models), "free_memory": True}, timeout=10)
+        return {"ok": True, "unload_models": unload_models}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+# ------------------------------------------------------------------ 调度器
+def new_client_id() -> str:
+    import uuid
+    return str(uuid.uuid4())
+
+
+CLIENT_ID = new_client_id()
+
+
+DEFAULT_NEG = "low quality, bad anatomy, extra fingers, watermark, text"
+
+
+def freeze_batch(batch_id: int, task_ids=None, force: bool = False) -> dict:
+    """入队冻结：一次性为待执行任务生成不可变参数快照（含工作流、LoRA 抽取结果、Seed、尺寸）。
+
+    - 只处理 draft / pending；已有 snapshot 的（重试）默认沿用，force=True 才重建。
+    - 全部在同一事务内写入，避免半冻结状态。
+    """
+    lib = lora_lib()
+    nt = notes()
+    if task_ids:
+        qs = ",".join("?" * len(task_ids))
+        rows = DB.q(f"SELECT * FROM tasks WHERE id IN ({qs}) AND status IN ('draft','pending')", tuple(task_ids))
+    else:
+        rows = DB.q("SELECT * FROM tasks WHERE batch_id=? AND status IN ('draft','pending')", (batch_id,))
+    if not rows:
+        return {"frozen": 0, "skipped": 0}
+
+    updates = []
+    skipped = 0
+    for r in rows:
+        if r.get("snapshot") and not force:
+            skipped += 1
+            continue
+        eff = effective_settings(batch_id, r)
+        seed = int(r["seed"] or 0) or (int(time.time() * 1000) % 2_000_000_000)
+        loras = resolve_loras(eff, seed, int(r["idx"] or 0), lib, nt)
+        ratio = r["ratio"] or "2:3"
+        bw, bh = ratio_size(ratio, float(eff.get("pxScale") or 1))
+        fw, fh = final_size(bw, bh, float(eff.get("up") or 1), int(eff.get("upMax") or 2816))
+
+        raw_prompt = r["prompt"] or ""
+        if eff.get("injectTrigger"):
+            trig = [str((nt.get(l["name"]) or {}).get("trigger", "")) for l in loras]
+            trig = [t for t in trig if t and t not in ("待补", "无", "无（自动生效）")]
+            if trig:
+                raw_prompt = ", ".join(trig) + ", " + raw_prompt
+        pos = ", ".join([x for x in [eff.get("pre"), raw_prompt, eff.get("post")] if x])
+        neg = r["neg"] or DEFAULT_NEG
+
+        snap = dict(eff)
+        snap.update({
+            "loras": loras, "seed": seed,
+            "bw": bw, "bh": bh, "fw": fw, "fh": fh,
+            "ratio": ratio, "rawPrompt": raw_prompt, "finalPrompt": pos, "negative": neg,
+            "frozen_at": now(), "snapshot_version": 2,
+        })
+        wf = build_workflow(snap, pos, neg, seed, bw, bh, fw, fh, loras,
+                            f"studio/{safe_name(r['name'])}")
+        snap["workflow"] = wf
+        cfg_hash = sha(json.dumps([pos, neg, seed, bw, bh, fw, fh, loras, eff.get("unet"),
+                                   eff.get("steps"), eff.get("cfg"), eff.get("sampler"),
+                                   eff.get("scheduler"), eff.get("denoise")], sort_keys=True))
+        updates.append((json.dumps(snap, ensure_ascii=False), cfg_hash, seed, fw, fh, r["id"]))
+
+    if updates:
+        DB.many("UPDATE tasks SET snapshot=?, cfg_hash=?, seed=?, w=?, h=? WHERE id=?", updates)
+    return {"frozen": len(updates), "skipped": skipped}
+
+
+class Scheduler:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.thread = None
+        self.running_batch = 0
+        self.mode = "idle"          # idle | running | paused | draining
+        self.cancel_pid = ""        # 用户要求取消的当前 prompt
+        self.current_task = 0
+        self.current_prompt = ""
+        self.t0 = 0
+        self.paused_at = 0
+        self.paused_total = 0
+        self.last_error = ""
+        self.subs = []              # (queue, event) 简单 SSE 订阅
+        self.sub_lock = threading.Lock()
+
+    # ---- SSE
+    def subscribe(self):
+        import queue
+        q = queue.Queue(maxsize=100)
+        with self.sub_lock:
+            self.subs.append(q)
+        return q
+
+    def unsubscribe(self, q):
+        with self.sub_lock:
+            if q in self.subs:
+                self.subs.remove(q)
+
+    def broadcast(self, payload: dict):
+        with self.sub_lock:
+            dead = []
+            for q in self.subs:
+                try:
+                    q.put_nowait(payload)
+                except Exception:
+                    dead.append(q)
+            for q in dead:
+                self.subs.remove(q)
+
+    # ---- 状态
+    def stats(self, batch_id=None) -> dict:
+        where = "WHERE batch_id=?" if batch_id else ""
+        args = (batch_id,) if batch_id else ()
+        rows = DB.q(f"SELECT status, COUNT(*) n FROM tasks {where} GROUP BY status", args)
+        cnt = {r["status"]: r["n"] for r in rows}
+        total = sum(cnt.values())
+        done = cnt.get("completed", 0)
+        fail = cnt.get("failed", 0) + cnt.get("interrupted", 0)
+        elapsed = (time.time() - self.t0) - (self.paused_total + ((time.time() - self.paused_at) if self.mode == "paused" else 0)) if self.t0 else 0
+        fin = done + fail
+        eta = (elapsed / fin * (total - fin)) if fin and total > fin else 0
+        vram = {}
+        try:
+            st = comfy("/system_stats", timeout=3)
+            for d in st.get("devices", []):
+                vram = {"total": round(d.get("vram_total", 0) / 1024 / 1024),
+                        "free": round(d.get("vram_free", 0) / 1024 / 1024)}
+                break
+        except Exception:
+            pass
+        cur_pid = ""
+        try:
+            row = DB.q("SELECT prompt_id FROM tasks WHERE id=?", (self.current_task,), one=True) if self.current_task else None
+            cur_pid = (row or {}).get("prompt_id") or ""
+        except Exception:
+            pass
+        return {"mode": self.mode, "batch": self.running_batch, "counts": cnt, "total": total,
+                "prompt_id": cur_pid,
+                "client_id": CLIENT_ID,
+                "done": done, "fail": fail, "pending": cnt.get("pending", 0) + cnt.get("draft", 0),
+                "running": cnt.get("running", 0) + cnt.get("submitted", 0) + cnt.get("saving", 0),
+                "elapsed": round(max(0, elapsed)), "eta": round(eta), "vram": vram,
+                "current": self.current_task, "error": self.last_error,
+                "comfy": comfy_alive()}
+
+    # ---- 控制
+    def run_batch(self, batch_id: int, task_ids=None):
+        with self.lock:
+            if self.thread and self.thread.is_alive():
+                return {"ok": False, "error": "已有任务在跑，先暂停或停止"}
+            if task_ids:
+                qs = ",".join("?" * len(task_ids))
+                DB.x(f"UPDATE tasks SET status='pending', error=NULL, save_error=NULL WHERE id IN ({qs}) "
+                     f"AND status IN ('draft','failed','interrupted','cancelled','save_failed')", tuple(task_ids))
+            frozen = freeze_batch(batch_id, task_ids)
+            self.running_batch = batch_id
+            self.mode = "running"
+            self.cancel_pid = ""
+            self.t0 = time.time()
+            self.paused_total = 0
+            self.paused_at = 0
+            self.thread = threading.Thread(target=self._loop, args=(batch_id,), daemon=True)
+            self.thread.start()
+        self.broadcast({"type": "state"})
+        return {"ok": True, "frozen": frozen["frozen"], "kept": frozen["skipped"]}
+
+    def pause(self):
+        with self.lock:
+            if self.mode == "running":
+                self.mode = "paused"
+                self.paused_at = time.time()
+        self.broadcast({"type": "state"})
+        return {"ok": True}
+
+    def resume(self):
+        with self.lock:
+            if self.mode == "paused":
+                self.paused_total += time.time() - self.paused_at
+                self.paused_at = 0
+                self.mode = "running"
+        self.broadcast({"type": "state"})
+        return {"ok": True}
+
+    def stop_dispatch(self):
+        """停止派发：当前这张继续跑完并正常保存，之后不再派发。"""
+        with self.lock:
+            if self.mode in ("running", "paused"):
+                self.mode = "draining"
+        self.broadcast({"type": "state"})
+        return {"ok": True, "note": "已停止派发，当前任务会跑完并保存"}
+
+    def cancel_current(self):
+        """取消当前 GPU 任务：只定向中断自己的 prompt，并校验 ComfyUI 实际状态。"""
+        pid = self.current_prompt
+        if not pid:
+            self.stop_dispatch()
+            return {"ok": True, "note": "当前没有运行中的任务，仅停止派发"}
+        try:
+            comfy("/interrupt", {"prompt_id": pid}, timeout=6)
+        except Exception as e:
+            return {"ok": False, "error": f"中断请求失败：{e}"}
+        # 校验：队列里不再有该 prompt 才算取消成功
+        ok = False
+        for _ in range(8):
+            time.sleep(1)
+            try:
+                q = comfy("/queue", timeout=5)
+                ids = {it[1] for it in (q.get("queue_running") or []) + (q.get("queue_pending") or [])}
+                if pid not in ids:
+                    ok = True
+                    break
+            except Exception:
+                pass
+        tid = self.current_task
+        if ok and tid:
+            DB.x("UPDATE tasks SET status='cancelled', error='用户取消' WHERE id=?", (tid,))
+            self.broadcast({"type": "task", "id": tid, "status": "cancelled"})
+        self.cancel_pid = pid
+        with self.lock:
+            self.mode = "draining" if self.mode == "running" else self.mode
+        return {"ok": ok, "note": "已取消当前任务" if ok else "中断已发出，但 ComfyUI 仍在执行（请稍后确认）"}
+
+    def cancel_pending(self):
+        """取消本台在 ComfyUI 里排队但未开始的任务（按 prompt_id 精确匹配）。"""
+        try:
+            mine = {r["prompt_id"] for r in DB.q(
+                "SELECT prompt_id FROM tasks WHERE client_id=? AND status IN ('submitted','pending') AND prompt_id IS NOT NULL",
+                (CLIENT_ID,))}
+            q = comfy("/queue", timeout=5)
+            deleted = 0
+            for it in q.get("queue_pending") or []:
+                if it[1] in mine:
+                    comfy("/queue", {"delete": [it[0]]}, timeout=5)
+                    DB.x("UPDATE tasks SET status='cancelled', error='用户取消排队' WHERE prompt_id=?", (it[1],))
+                    deleted += 1
+            self.broadcast({"type": "state"})
+            return {"ok": True, "deleted": deleted}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    # ---- 主循环
+    def _loop(self, batch_id: int):
+        lib = lora_lib()
+        nt = notes()
+        try:
+            while True:
+                with self.lock:
+                    if self.mode in ("idle", "draining"):
+                        break
+                    paused = self.mode == "paused"
+                if paused:
+                    time.sleep(0.5)
+                    continue
+                max_retry = int(DB.get_settings().get("maxRetry", 2))
+                # 已耗尽重试的任务不参与自动派发（P0-1：避免死循环）
+                row = DB.q(
+                    "SELECT * FROM tasks WHERE batch_id=? AND status IN ('pending','failed','interrupted') "
+                    "AND COALESCE(attempts, 0) < ? ORDER BY idx LIMIT 1",
+                    (batch_id, max(1, max_retry)), one=True)
+                if not row:
+                    break
+                self._run_task(row, lib, nt)
+        except Exception as e:
+            self.last_error = f"{type(e).__name__}: {e}"
+        finally:
+            # 收尾：把耗尽重试的失败任务标清楚原因
+            try:
+                DB.x("UPDATE tasks SET status='failed', error=COALESCE(error,'重试次数用尽') "
+                     "WHERE batch_id=? AND status='failed' AND COALESCE(attempts,0) >= ?",
+                     (batch_id, max(1, int(DB.get_settings().get("maxRetry", 2)))))
+            except Exception:
+                pass
+            with self.lock:
+                if self.mode != "paused":
+                    self.mode = "idle"
+                self.current_task = 0
+                self.current_prompt = ""
+                self.cancel_pid = ""
+            self.broadcast({"type": "state"})
+
+    # ---- 单任务执行（快照优先）
+    def _plan(self, row: dict) -> dict:
+        """取任务快照；没有则现场冻结（兼容旧数据）。"""
+        if row.get("snapshot"):
+            try:
+                snap = json.loads(row["snapshot"])
+                if snap.get("workflow"):
+                    return snap
+            except Exception:
+                pass
+        freeze_batch(int(row["batch_id"]), [row["id"]], force=True)
+        row2 = DB.q("SELECT * FROM tasks WHERE id=?", (row["id"],), one=True)
+        return json.loads(row2["snapshot"])
+
+    def _run_task(self, row: dict, lib: list[str], nt: dict):
+        tid = row["id"]
+        import uuid
+        attempt_id = f"{tid}-a{int(row['attempts'] or 0) + 1}-{uuid.uuid4().hex[:6]}"
+        try:
+            snap = self._plan(row)
+        except Exception as e:
+            DB.x("UPDATE tasks SET status='failed', error=? WHERE id=?", (f"冻结失败：{e}", tid))
+            return
+
+        seed = int(snap.get("seed") or 0)
+        loras = snap.get("loras") or []
+        fw, fh = int(snap.get("fw") or 0), int(snap.get("fh") or 0)
+        pos, neg = snap.get("finalPrompt") or row["prompt"], snap.get("negative") or row["neg"]
+        wf = snap.get("workflow") or build_workflow(snap, pos, neg, seed,
+                                                   int(snap.get("bw") or 512), int(snap.get("bh") or 512),
+                                                   fw, fh, loras, f"studio/{safe_name(row['name'])}")
+
+        # P0-3：提交前先落库（submitting + attempt + 工作流），再发 HTTP
+        self.current_task = tid
+        DB.x("UPDATE tasks SET status='submitting', attempts=attempts+1, attempt_id=?, client_id=?, "
+             "w=?, h=?, error=NULL WHERE id=?", (attempt_id, CLIENT_ID, fw, fh, tid))
+        DB.x("INSERT INTO attempts(task_id,attempt_id,started_at,status,workflow,client_id) "
+             "VALUES(?,?,?,?,?,?)",
+             (tid, attempt_id, now(), "submitting", json.dumps(wf, ensure_ascii=False), CLIENT_ID))
+        self.broadcast({"type": "task", "id": tid, "status": "submitting"})
+
+        try:
+            res = comfy("/prompt", {"prompt": wf, "client_id": CLIENT_ID}, timeout=30)
+        except Exception as e:
+            msg = str(e)[:200]
+            # 提交结果未知 → 对账；无法确认就 recovery_required，绝不盲目重试
+            found = self._find_in_queue_by_attempt(tid)
+            if found:
+                pid = found
+            else:
+                DB.x("UPDATE tasks SET status='recovery_required', error=? WHERE id=?",
+                     (f"提交结果未知：{msg}", tid))
+                DB.x("UPDATE attempts SET status='unknown', error=?, finished_at=? WHERE attempt_id=?",
+                     (msg, now(), attempt_id))
+                self.broadcast({"type": "task", "id": tid, "status": "recovery_required", "error": msg})
+                return
+        else:
+            pid = res.get("prompt_id", "")
+
+        self.current_prompt = pid
+        DB.x("UPDATE tasks SET status='running', prompt_id=? WHERE id=?", (pid, tid))
+        DB.x("UPDATE attempts SET prompt_id=?, status='running' WHERE attempt_id=?", (pid, attempt_id))
+        self.broadcast({"type": "task", "id": tid, "status": "running"})
+
+        t0 = time.time()
+        img = None
+        while time.time() - t0 < 900:
+            # 取消：由 cancel_current 校验后才标记 cancelled，这里只结束等待
+            if self.cancel_pid and self.cancel_pid == pid:
+                row2 = DB.q("SELECT status FROM tasks WHERE id=?", (tid,), one=True)
+                if row2 and row2["status"] == "cancelled":
+                    DB.x("UPDATE attempts SET status='cancelled', finished_at=?, seconds=? WHERE attempt_id=?",
+                         (now(), round(time.time() - t0, 1), attempt_id))
+                    return
+            time.sleep(2)
+            try:
+                h = comfy(f"/history/{pid}", timeout=10)
+            except Exception:
+                continue
+            if pid in h:
+                ent = h[pid]
+                imgs = [im for o in (ent.get("outputs") or {}).values() for im in (o.get("images") or [])]
+                if imgs:
+                    img = imgs[0]
+                    break
+                em = ""
+                for m in ent.get("status", {}).get("messages", []):
+                    if m[0] == "execution_error":
+                        em = f"{m[1].get('node_type')}: {str(m[1].get('exception_message', ''))[:200]}"
+                DB.x("UPDATE tasks SET status='failed', error=? WHERE id=?", (em or "无输出", tid))
+                DB.x("UPDATE attempts SET status='failed', error=?, finished_at=?, seconds=? WHERE attempt_id=?",
+                     (em or "无输出", now(), round(time.time() - t0, 1), attempt_id))
+                self.broadcast({"type": "task", "id": tid, "status": "failed", "error": em})
+                if "out of memory" in (em or "").lower() or "alloc" in (em or "").lower():
+                    free_vram(unload_models=True)      # 统一走安全入口
+                self._backoff(row["attempts"])
+                return
+
+        if not img:
+            DB.x("UPDATE tasks SET status='failed', error='执行超时' WHERE id=?", (tid,))
+            DB.x("UPDATE attempts SET status='failed', error='执行超时', finished_at=? WHERE attempt_id=?",
+                 (now(), attempt_id))
+            return
+
+        DB.x("UPDATE tasks SET status='saving', out_meta=? WHERE id=?",
+             (json.dumps({"filename": img.get("filename"), "subfolder": img.get("subfolder", ""),
+                          "type": img.get("type", "output")}, ensure_ascii=False), tid))
+        self.broadcast({"type": "task", "id": tid, "status": "saving"})
+        secs = round(time.time() - t0, 1)
+        okd = self._save(row, snap, tid, img, loras, seed, fw, fh, pos, neg, snap, secs)
+        if not okd:
+            DB.x("UPDATE tasks SET status='save_failed', save_error='落盘失败（成图已生成，可补存）' WHERE id=?", (tid,))
+            DB.x("UPDATE attempts SET status='save_failed', finished_at=?, seconds=? WHERE attempt_id=?",
+                 (now(), secs, attempt_id))
+            self.broadcast({"type": "task", "id": tid, "status": "save_failed"})
+            return
+        DB.x("UPDATE tasks SET status='completed', finished_at=?, error=NULL WHERE id=?", (now(), tid))
+        DB.x("UPDATE attempts SET status='completed', finished_at=?, seconds=? WHERE attempt_id=?",
+             (now(), secs, attempt_id))
+        self.current_prompt = ""
+        self.broadcast({"type": "task", "id": tid, "status": "completed"})
+        if (snap.get("vramPolicy") or "auto") == "lowvram":
+            free_vram(unload_models=False)             # 统一走安全入口
+
+    def _find_in_queue_by_attempt(self, tid: int) -> str:
+        """提交异常后对账：在 ComfyUI 队列里找本任务（同 client_id + 名称前缀）。"""
+        try:
+            q = comfy("/queue", timeout=5)
+        except Exception:
+            return ""
+        for it in (q.get("queue_running") or []) + (q.get("queue_pending") or []):
+            extra = it[3] if len(it) > 3 and isinstance(it[3], dict) else {}
+            if extra.get("client_id") != CLIENT_ID:
+                continue
+            pid = it[1]
+            h = DB.q("SELECT id FROM tasks WHERE prompt_id=?", (pid,), one=True)
+            if h and int(h["id"]) == int(tid):
+                return pid
+        return ""
+
+    def _backoff(self, attempts: int):
+        time.sleep(min(30, 2 ** max(0, attempts - 1)))
+
+    def resave(self, tid: int) -> bool:
+        """补存：用已记录的输出位置重新下载落盘，不重新跑 GPU。"""
+        row = DB.q("SELECT * FROM tasks WHERE id=?", (tid,), one=True)
+        if not row:
+            return False
+        try:
+            meta = json.loads(row.get("out_meta") or "{}")
+            snap = json.loads(row.get("snapshot") or "{}")
+        except Exception:
+            return False
+        if not meta.get("filename"):
+            return False
+        loras = snap.get("loras") or []
+        try:
+            snap["outDir"] = DB.get_settings().get("outDir") or snap.get("outDir")
+        except Exception:
+            pass
+        ok_saved = self._save(row, snap, tid, meta, loras, int(row.get("seed") or 0),
+                              int(row.get("w") or snap.get("fw") or 0),
+                              int(row.get("h") or snap.get("fh") or 0),
+                              row.get("prompt") or "", row.get("neg") or "", snap, 0)
+        if ok_saved:
+            DB.x("UPDATE tasks SET status='completed', finished_at=?, error=NULL, save_error=NULL WHERE id=?",
+                 (now(), tid))
+            self.broadcast({"type": "task", "id": tid, "status": "completed"})
+        else:
+            DB.x("UPDATE tasks SET save_error='补存仍失败' WHERE id=?", (tid,))
+        return ok_saved
+
+    def _save(self, row, s, tid, img, loras, seed, fw, fh, pos, neg, snap, seconds=0.0) -> bool:
+        try:
+            return self._save_inner(row, s, tid, img, loras, seed, fw, fh, pos, neg, snap, seconds)
+        except Exception as e:
+            msg = f"{type(e).__name__}: {e}"[:200]
+            try:
+                DB.x("UPDATE tasks SET save_error=? WHERE id=?", (msg, tid))
+            except Exception:
+                pass
+            print("[save]", msg, flush=True)
+            return False
+
+    def _save_inner(self, row, s, tid, img, loras, seed, fw, fh, pos, neg, snap, seconds=0.0) -> bool:
+        outdir = s.get("outDir") or os.path.join(OUT_ROOT, "studio")
+        os.makedirs(outdir, exist_ok=True)
+        q = (f"/view?filename={urllib.parse.quote(img['filename'])}"
+             f"&subfolder={urllib.parse.quote(img.get('subfolder', ''))}&type=output")
+        base = f"{int(row['idx'] or 0) + 1:03d}_{safe_name(row['name'])}_{tid}"
+        dst = os.path.join(outdir, base + ".png")
+        try:
+            data = OP.open(COMFY + q, timeout=120).read()
+            tmp = dst + ".part"
+            open(tmp, "wb").write(data)
+            os.replace(tmp, dst)
+        except Exception as e:
+            DB.x("UPDATE images SET path=NULL WHERE task_id=?", (tid,))
+            print("[save]", e, flush=True)
+            return False
+        thumb_dir = os.path.join(outdir, "_thumbs")
+        os.makedirs(thumb_dir, exist_ok=True)
+        tpath = os.path.join(thumb_dir, base + ".jpg")
+        rw, rh = fw, fh
+        try:
+            with Image.open(dst) as im0:
+                rw, rh = im0.size
+                thumb = im0.convert("RGB")          # 同一对象完成转换 → 缩放 → 保存
+                thumb.thumbnail((640, 640), Image.LANCZOS)
+                thumb.save(tpath, quality=85, optimize=True)
+                tw, th = thumb.size
+                if max(tw, th) > 640:
+                    raise RuntimeError("缩略图尺寸异常")
+        except Exception as e:
+            print("[thumb]", e, flush=True)
+        # 方案 §3.6：完整可复现元数据（原始/最终提示词、工作流、LoRA 顺序、计划与实际尺寸）
+        meta_ok = 0
+        try:
+            from PIL.PngImagePlugin import PngInfo
+            info = PngInfo()
+            size_mismatch = bool(fw and fh and (rw, rh) != (fw, fh))
+            payload = {
+                "krea_studio": {
+                    "version": 3,
+                    "task_id": tid, "attempt_id": row.get("attempt_id"), "seed": seed,
+                    "raw_prompt": snap.get("rawPrompt") or row.get("prompt"),
+                    "final_prompt": snap.get("finalPrompt") or pos,
+                    "negative": snap.get("negative") or neg,
+                    "unet": snap.get("unet"), "clip": snap.get("clip"), "vae": snap.get("vae"),
+                    "clip_type": snap.get("clipType"),
+                    "loras": loras,
+                    "sampler": snap.get("sampler"), "scheduler": snap.get("scheduler"),
+                    "steps": snap.get("steps"), "cfg": snap.get("cfg"), "denoise": snap.get("denoise"),
+                    "base_size": [snap.get("bw"), snap.get("bh")],
+                    "planned_size": [fw, fh],
+                    "actual_size": [rw, rh],
+                    "size_mismatch": size_mismatch,
+                    "up": snap.get("up"), "up_steps": snap.get("upSteps"), "up_denoise": snap.get("upDen"),
+                    "ratio": snap.get("ratio"),
+                    "cfg_hash": row.get("cfg_hash"),
+                    "meta_version": 3,
+                }
+            }
+            with Image.open(dst) as im2:
+                # 保留 ComfyUI 原有文本块（含完整工作流 JSON），不得覆盖
+                for k, v in (getattr(im2, "text", {}) or {}).items():
+                    if k in ("krea_studio", "prompt_positive", "prompt_negative", "krea_workflow"):
+                        continue
+                    try:
+                        (info.add_itxt if any(ord(c) > 127 for c in str(v)) else info.add_text)(k, str(v))
+                    except Exception:
+                        pass
+                info.add_itxt("krea_studio", json.dumps(payload, ensure_ascii=False))
+                info.add_itxt("krea_workflow", json.dumps(snap.get("workflow") or {}, ensure_ascii=False))
+                info.add_itxt("prompt_positive", payload["krea_studio"]["final_prompt"] or "")
+                info.add_itxt("prompt_negative", payload["krea_studio"]["negative"] or "")
+                im2.save(dst, pnginfo=info)
+            meta_ok = 0 if size_mismatch else 1
+        except Exception as e:
+            print("[itxt]", e, flush=True)
+
+        DB.x("INSERT INTO images(task_id,batch_id,path,thumb,w,h,seed,loras,seconds,prompt,neg,snapshot,meta_ok,created_at)"
+             " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+             (tid, row["batch_id"], dst, tpath, rw, rh, seed,
+              json.dumps(loras, ensure_ascii=False), seconds, pos, neg,
+              json.dumps(snap, ensure_ascii=False), meta_ok, now()))
+        for l in loras:
+            DB.x("INSERT INTO lora_usage(name, uses, last_used) VALUES(?,1,?) "
+                 "ON CONFLICT(name) DO UPDATE SET uses=uses+1, last_used=excluded.last_used",
+                 (l["name"], now()))
+        DB.x("UPDATE tasks SET out_path=?, w=?, h=? WHERE id=?", (dst, rw, rh, tid))
+        # 复现日志
+        try:
+            with open(os.path.join(outdir, "_studio_log.jsonl"), "a", encoding="utf-8") as f:
+                f.write(json.dumps({"task": tid, "file": base + ".png", "seed": seed, "size": f"{rw}x{rh}",
+                                    "loras": loras, "prompt": pos, "neg": neg,
+                                    "unet": snap.get("unet"), "clip": snap.get("clip"), "vae": snap.get("vae"),
+                                    "sampler": snap.get("sampler"), "steps": snap.get("steps"),
+                                    "cfg": snap.get("cfg"), "up": snap.get("up"),
+                                    "time": time.strftime("%Y-%m-%d %H:%M:%S")}, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+        return True
+
+    # ---- 重启对账
+    def reconcile(self):
+        """重启对账：同时考虑运行队列、等待队列与历史；能补存的直接补存，不重跑 GPU。"""
+        rows = DB.q("SELECT * FROM tasks WHERE status IN ('submitting','submitted','running','saving')")
+        if not rows:
+            return {"tasks": 0, "resaved": 0, "recovered": 0}
+        try:
+            q = comfy("/queue", timeout=6)
+            running = {it[1] for it in (q.get("queue_running") or [])}
+            pending = {it[1] for it in (q.get("queue_pending") or [])}
+        except Exception:
+            # ComfyUI 不可达：一律不进可执行队列，交人工确认
+            for r in rows:
+                DB.x("UPDATE tasks SET status='recovery_required', recovery_reason=? WHERE id=?",
+                     ("服务重启且 ComfyUI 不可达，结果未知", r["id"]))
+            return {"tasks": len(rows), "resaved": 0, "recovered": 0, "comfy": False}
+
+        resaved = recovered = 0
+        for r in rows:
+            pid = r.get("prompt_id")
+            if not pid:
+                DB.x("UPDATE tasks SET status='recovery_required', recovery_reason=? WHERE id=?",
+                     ("提交结果未知（无 prompt_id）", r["id"]))
+                continue
+            if pid in running or pid in pending:
+                # 仍在 ComfyUI 队列里：交给后台 watcher 继续等待，不重复提交
+                DB.x("UPDATE tasks SET status='submitted', recovery_reason='重启后仍在 ComfyUI 队列' WHERE id=?",
+                     (r["id"],))
+                threading.Thread(target=self._watch_recovered, args=(r["id"], pid), daemon=True).start()
+                recovered += 1
+                continue
+            try:
+                h = comfy(f"/history/{pid}", timeout=8)
+            except Exception:
+                DB.x("UPDATE tasks SET status='recovery_required', recovery_reason=? WHERE id=?",
+                     ("查历史失败", r["id"]))
+                continue
+            if pid not in h:
+                DB.x("UPDATE tasks SET status='recovery_required', recovery_reason=? WHERE id=?",
+                     ("不在队列也查不到历史", r["id"]))
+                continue
+            ent = h[pid]
+            imgs = [im for o in (ent.get("outputs") or {}).values() for im in (o.get("images") or [])]
+            if not imgs:
+                DB.x("UPDATE tasks SET status='failed', error='重启前执行失败' WHERE id=?", (r["id"],))
+                continue
+            # 已有成图：先看是否已经落过盘（幂等）
+            if r.get("out_path") and os.path.isfile(r["out_path"]):
+                DB.x("UPDATE tasks SET status='completed', error=NULL WHERE id=?", (r["id"],))
+                continue
+            snap = {}
+            try:
+                snap = json.loads(r.get("snapshot") or "{}")
+            except Exception:
+                pass
+            okd = self._save(r, snap, r["id"], imgs[0], snap.get("loras") or [],
+                             int(r.get("seed") or 0), int(r.get("w") or 0), int(r.get("h") or 0),
+                             snap.get("finalPrompt") or r.get("prompt") or "",
+                             snap.get("negative") or r.get("neg") or "", snap, 0)
+            if okd:
+                DB.x("UPDATE tasks SET status='completed', error=NULL, recovery_reason='重启后补存' WHERE id=?",
+                     (r["id"],))
+                resaved += 1
+            else:
+                DB.x("UPDATE tasks SET status='save_failed', save_error='重启后补存失败' WHERE id=?", (r["id"],))
+        return {"tasks": len(rows), "resaved": resaved, "recovered": recovered, "comfy": True}
+
+    def _watch_recovered(self, tid: int, pid: str):
+        """重启后仍在队列的任务：等它跑完并落盘。"""
+        t0 = time.time()
+        while time.time() - t0 < 1800:
+            time.sleep(3)
+            try:
+                h = comfy(f"/history/{pid}", timeout=8)
+            except Exception:
+                continue
+            if pid not in h:
+                continue
+            ent = h[pid]
+            imgs = [im for o in (ent.get("outputs") or {}).values() for im in (o.get("images") or [])]
+            if not imgs:
+                DB.x("UPDATE tasks SET status='failed', error='恢复等待后无输出' WHERE id=?", (tid,))
+                return
+            row = DB.q("SELECT * FROM tasks WHERE id=?", (tid,), one=True)
+            snap = {}
+            try:
+                snap = json.loads(row.get("snapshot") or "{}")
+            except Exception:
+                pass
+            okd = self._save(row, snap, tid, imgs[0], snap.get("loras") or [],
+                             int(row.get("seed") or 0), int(row.get("w") or 0), int(row.get("h") or 0),
+                             snap.get("finalPrompt") or row.get("prompt") or "",
+                             snap.get("negative") or row.get("neg") or "", snap, 0)
+            DB.x("UPDATE tasks SET status=?, error=? WHERE id=?",
+                 ("completed" if okd else "save_failed", None if okd else "恢复补存失败", tid))
+            return
+        DB.x("UPDATE tasks SET status='recovery_required', recovery_reason='恢复等待超时' WHERE id=?", (tid,))
+
+SCH = Scheduler()
+
+
+

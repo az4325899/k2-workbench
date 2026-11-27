@@ -1,0 +1,89 @@
+import { reactive } from 'vue'
+import { api, type Batch, type ImageRow, type ScopeView, type Settings, type Stat, type Task } from '../api'
+
+export const S = reactive({
+  ready: false,
+  comfy: false,
+  batches: [] as Batch[],
+  batch: 0,
+  tasks: [] as Task[],
+  images: [] as ImageRow[],
+  settings: {} as Settings,
+  models: { unet: [] as string[], clip: [] as string[], vae: [] as string[] },
+  notes: {} as Record<string, any>,
+  lib: [] as string[],
+  combos: [] as any[],
+  stat: {} as Stat,
+  view: 'grid' as 'grid' | 'list',
+  cardW: 210,
+  sel: new Set<number>(),
+  log: [] as string[],
+  drawer: '' as '' | 'import' | 'log',
+  picker: false,
+  ws: 'work' as 'work' | 'lora' | 'gallery' | 'queue' | 'matrix',
+  scope: 'global' as 'global' | 'batch' | 'task',
+  selTasks: new Set<number>(),
+  scopeData: null as ScopeView | null,
+})
+
+export function say(msg: string) {
+  const t = new Date().toLocaleTimeString('zh-CN', { hour12: false })
+  S.log.push(`[${t}] ${msg}`)
+  if (S.log.length > 300) S.log.shift()
+}
+
+export async function boot() {
+  const d = await api.boot()
+  S.batches = d.batches; S.settings = d.settings; S.notes = d.notes; S.lib = d.lib
+  S.models = d.models; S.combos = d.combos || []; S.comfy = d.comfy
+  S.batch = d.batches[0]?.id || 0
+  S.stat = d.state
+  S.ready = true
+  await refresh()
+  say(`就绪：${S.batches.length} 个批次 / ${S.lib.length} 个 LoRA`)
+}
+
+export async function onSelectionChanged() {
+  if (S.scope === 'task' && !S.selTasks.size) S.scope = 'batch'
+  await loadScope()
+}
+
+export async function refresh() {
+  if (!S.batch) return
+  const [t, im] = await Promise.all([api.tasks(S.batch), api.images(S.batch)])
+  S.tasks = t.items; S.images = im.items
+  await pullState()
+}
+
+export async function pullState() {
+  try { S.stat = await api.state(S.batch) } catch { /* 离线时忽略 */ }
+}
+
+export async function loadScope() {
+  try {
+    S.scopeData = await api.scope(S.batch, [...S.selTasks])
+  } catch (e) { S.scopeData = null }
+}
+
+/** 按当前作用域写入参数：全局 / 批次 / 选中任务（锁定） */
+export async function writeSetting(k: string, v: any) {
+  try {
+    if (S.scope === 'batch' && S.batch) {
+      await api.batchOverrides(S.batch, { [k]: v })
+    } else if (S.scope === 'task' && S.selTasks.size) {
+      await api.taskOverrides([...S.selTasks], { [k]: v })
+    } else {
+      await api.settings({ [k]: v })
+    }
+    await loadScope()
+  } catch (e: any) { say('写入参数失败：' + e.message) }
+}
+
+export async function setSetting(k: string, v: any) {
+  S.settings[k] = v
+  try { await api.settings({ [k]: v }) } catch (e: any) { say('保存设置失败：' + e.message) }
+}
+
+export function toggleSel(id: number) {
+  S.sel.has(id) ? S.sel.delete(id) : S.sel.add(id)
+}

@@ -1,0 +1,1035 @@
+"""
+Krea Studio 2.1 — FastAPI 应用层。
+
+职责：HTTP 路由 / 参数校验 / SSE；业务逻辑全部在 core.py（DB、解析、工作流、调度器）。
+启动：uvicorn app:app --host 127.0.0.1 --port 8788
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import re
+import queue
+import time
+from typing import Any, Optional
+
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+import core
+from core import DB, SCH, notes, lora_lib, parse_prompts, now, jload, LORA_NOTES, SAMPLES
+
+app = FastAPI(title="Krea Studio", version="2.1.0")
+
+STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+OUT_ROOT = core.OUT_ROOT
+
+
+# ------------------------------------------------------------------ 模型
+class SettingsPatch(BaseModel):
+    model_config = {"extra": "allow"}
+
+
+class ImportReq(BaseModel):
+    batch: int
+    text: str
+    prefix: str = ""
+    suffix: str = ""
+    replaceFrom: str = ""
+    replaceTo: str = ""
+    multiplicity: int = Field(1, ge=1, le=8)
+    dryRun: bool = False
+    confirmMismatch: bool = False
+    onDuplicate: str = "skip"          # skip | keep
+
+
+class IdReq(BaseModel):
+    id: int
+    batch: Optional[int] = None
+
+
+class IdsReq(BaseModel):
+    ids: list[int] = Field(default_factory=list)
+    batch: Optional[int] = None
+
+
+class RateReq(BaseModel):
+    id: int
+    rating: Optional[int] = Field(None, ge=0, le=5)
+    fav: Optional[bool] = None
+
+
+class RegenReq(BaseModel):
+    id: int
+    seedMode: str = "same"           # same | new
+    batch: Optional[int] = None
+
+
+class BatchRegenReq(BaseModel):
+    ids: list[int] = Field(default_factory=list)
+    batch: int
+    variants: int = Field(2, ge=1, le=8)      # 每张图生成几个变体
+    seedMode: str = "new"                     # same | new
+    loraJitter: bool = False                  # 变体间是否扰动 LoRA 权重
+
+
+class ExportReq(BaseModel):
+    ids: list[int] = Field(default_factory=list)
+    dest: str = ""
+
+
+class PresetReq(BaseModel):
+    name: str
+
+
+class ComboReq(BaseModel):
+    name: str
+    loras: list[dict[str, Any]] = Field(default_factory=list)
+    note: str = ""
+
+
+def ok(**kw):
+    return {"ok": True, **kw}
+
+
+# ------------------------------------------------------------------ 基础
+@app.get("/api/bootstrap")
+def bootstrap():
+    projs = DB.q("SELECT * FROM projects ORDER BY id")
+    bats = DB.q("SELECT b.*, (SELECT COUNT(*) FROM tasks t WHERE t.batch_id=b.id) n_tasks,"
+                " (SELECT COUNT(*) FROM tasks t WHERE t.batch_id=b.id AND status='completed') n_done"
+                " FROM batches b ORDER BY b.id DESC")
+    unets = core.comfy_models("unet", "unet_name", "UNETLoader")
+    try:
+        unets = sorted(set(unets + core.comfy_models("unet", "unet_name", "UnetLoaderGGUF")))
+    except Exception:
+        pass
+    return {"projects": projs, "batches": bats, "settings": DB.get_settings(),
+            "notes": notes(), "lib": lora_lib(), "state": SCH.stats(),
+            "models": {"unet": unets,
+                       "clip": core.comfy_models("clip", "clip_name", "CLIPLoader"),
+                       "vae": core.comfy_models("vae", "vae_name", "VAELoader")},
+            "combos": DB.get_settings().get("loraCombos", []),
+            "comfy": core.comfy_alive()}
+
+
+@app.get("/api/tasks")
+def tasks(batch: int = 0, offset: int = 0, limit: int = 0):
+    total = DB.q("SELECT COUNT(*) n FROM tasks WHERE batch_id=?", (batch,), one=True)["n"]
+    sql = ("SELECT id,idx,name,prompt,neg,ratio,seed,status,attempts,error,prompt_id,w,h,out_path,"
+           "overrides,locked,snapshot,save_error FROM tasks WHERE batch_id=? ORDER BY idx")
+    rows = DB.q(sql + (" LIMIT ? OFFSET ?" if limit else ""), (batch, limit, offset) if limit else (batch,))
+    return {"items": rows, "total": total}
+
+
+@app.get("/api/images")
+def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", ratio: str = "", q: str = ""):
+    rows = DB.q("SELECT i.*, t.name FROM images i LEFT JOIN tasks t ON t.id=i.task_id"
+                " WHERE i.batch_id=? ORDER BY i.id DESC LIMIT 1000", (batch,))
+    if rating > 0:
+        rows = [r for r in rows if (r.get("rating") or 0) >= rating]
+    if fav == 1:
+        rows = [r for r in rows if (r.get("fav") or 0) == 1]
+    if lora:
+        rows = [r for r in rows if lora.lower() in (r.get("loras") or "").lower()]
+    if ratio:
+        rows = [r for r in rows if (r.get("w") or 0) and (r.get("h") or 0) and
+                f"{r['w']}:{r['h']}".startswith(ratio)]
+    if q:
+        ql = q.lower()
+        rows = [r for r in rows if ql in (r.get("prompt") or "").lower() or ql in (r.get("name") or "").lower()]
+    return {"items": rows}
+
+
+@app.get("/api/stats/summary")
+def stats_summary(batch: int = 0):
+    """任务中心用：按状态计数 + 最近失败原因列表。"""
+    rows = DB.q("SELECT status, COUNT(*) n FROM tasks WHERE batch_id=? GROUP BY status", (batch,))
+    counts = {r["status"]: r["n"] for r in rows}
+    bad = DB.q("SELECT id, name, status, error, save_error FROM tasks WHERE batch_id=? AND status IN "
+               "('failed','interrupted','save_failed','recovery_required') ORDER BY id DESC LIMIT 50", (batch,))
+    return {"counts": counts, "total": sum(counts.values()), "issues": bad}
+
+
+class MatrixAxis(BaseModel):
+    key: str
+    values: list[Any] = Field(default_factory=list)
+    lora: Optional[str] = None
+
+
+class MatrixReq(BaseModel):
+    batch: int
+    promptId: Optional[int] = None
+    prompt: Optional[str] = None
+    neg: str = ""
+    ratio: str = "2:3"
+    axisX: MatrixAxis
+    axisY: MatrixAxis
+    seed: Optional[int] = None
+
+
+AXIS_KEYS = {"cfg", "steps", "upDen", "seed", "ratio", "sampler", "loraWeight"}
+
+
+def _axis_patch(axis: MatrixAxis, v: Any) -> dict:
+    k = axis.key
+    if k == "ratio":
+        return {"ratio": str(v)}
+    if k == "loraWeight":
+        if not axis.lora:
+            raise HTTPException(400, "LoRA 权重轴需要指定 LoRA")
+        return {"loraMode": "fixed", "loraFixed": [{"name": axis.lora, "weight": float(v), "clipWeight": 0}]}
+    if k in ("cfg", "upDen", "pxScale"):
+        return {k: float(v)}
+    if k in ("steps", "upSteps", "seed"):
+        return {k: int(float(v))}
+    if k in ("sampler", "scheduler"):
+        return {k: str(v)}
+    raise HTTPException(400, f"不支持的轴变量：{k}")
+
+
+@app.post("/api/matrix/run")
+def matrix_run(r: MatrixReq):
+    """X/Y 矩阵：冻结全部非实验变量，只让两个轴变化。"""
+    if r.axisX.key not in AXIS_KEYS or r.axisY.key not in AXIS_KEYS:
+        raise HTTPException(400, "轴变量不在支持范围")
+    if not r.axisX.values or not r.axisY.values:
+        raise HTTPException(400, "X/Y 至少各给一个值")
+    if r.axisX.key == r.axisY.key:
+        if not (r.axisX.key == "loraWeight" and r.axisX.lora != r.axisY.lora):
+            raise HTTPException(400, "X/Y 不能使用同一个变量（LoRA 权重轴需分别指定不同 LoRA）")
+    if len(r.axisX.values) * len(r.axisY.values) > 64:
+        raise HTTPException(400, "矩阵超过 64 格，请减少取值")
+
+    src = DB.q("SELECT * FROM tasks WHERE id=?", (r.promptId,), one=True) if r.promptId else None
+    prompt = (src["prompt"] if src else r.prompt) or ""
+    neg = (src["neg"] if src else r.neg) or ""
+    ratio = (src["ratio"] if src else r.ratio) or "2:3"
+    if not prompt.strip():
+        raise HTTPException(400, "缺少基础提示词")
+
+    # 基线：当前生效参数（批次层），整份冻结
+    base = core.effective_settings(r.batch, src)
+    base_seed = int(r.seed or (src["seed"] if src and src.get("seed") else 0) or
+                    (int(time.time() * 1000) % 2_000_000_000))
+    lib = lora_lib()
+    nt = notes()
+    base_loras = core.resolve_loras(base, base_seed, 0, lib, nt)
+
+    idx0 = (DB.q("SELECT COALESCE(MAX(idx),-1) m FROM tasks WHERE batch_id=?", (r.batch,), one=True)["m"] or -1) + 1
+    cells, n = [], 0
+    for yi, vy in enumerate(r.axisY.values):
+        for xi, vx in enumerate(r.axisX.values):
+            patch = {}
+            patch.update(_axis_patch(r.axisX, vx))
+            patch.update(_axis_patch(r.axisY, vy))
+            # 仅 seed 轴改变 seed，否则所有单元格同 seed（控制变量）
+            seed = int(patch.pop("seed", base_seed)) if (r.axisX.key == "seed" or r.axisY.key == "seed") else base_seed
+            loras = patch.pop("loraFixed", base_loras) if patch.get("loraMode") == "fixed" else base_loras
+            eff = dict(base)
+            eff.update({k: v for k, v in patch.items() if k not in ("loraFixed", "loraMode")})
+            eff["seed"] = seed
+            ratio_cell = patch.get("ratio", ratio)
+            bw, bh = core.ratio_size(ratio_cell, float(eff.get("pxScale") or 1))
+            fw, fh = core.final_size(bw, bh, float(eff.get("up") or 1), int(eff.get("upMax") or 2816))
+            pos = ", ".join([x for x in [eff.get("pre"), prompt, eff.get("post")] if x])
+            negf = neg or core.DEFAULT_NEG
+            snap = dict(eff)
+            snap.update({"loras": loras, "seed": seed, "bw": bw, "bh": bh, "fw": fw, "fh": fh,
+                         "ratio": ratio_cell, "rawPrompt": prompt, "finalPrompt": pos, "negative": negf,
+                         "frozen_at": now(), "snapshot_version": 2, "matrix": True})
+            wf = core.build_workflow(snap, pos, negf, seed, bw, bh, fw, fh, loras,
+                                     f"studio/MX_{core.safe_name(str(vx))}_{core.safe_name(str(vy))}")
+            snap["workflow"] = wf
+            name = f"MX_{r.axisX.key}{_vtag(vx)}_x_{r.axisY.key}{_vtag(vy)}"[:60]
+            tid = DB.x(
+                "INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,seed,status,snapshot,cfg_hash,created_at)"
+                " VALUES(?,?,?,?,?,?,?, 'pending', ?, ?, ?)",
+                (r.batch, idx0 + n, name, prompt, negf, ratio_cell, seed,
+                 json.dumps(snap, ensure_ascii=False),
+                 core.sha(json.dumps([pos, negf, seed, loras], sort_keys=True)), now()))
+            cells.append({"x": xi, "y": yi, "vx": vx, "vy": vy, "task": tid})
+            n += 1
+
+    DB.x("UPDATE batches SET updated_at=? WHERE id=?", (now(), r.batch))
+    DB.x("INSERT INTO matrices(batch_id,axis_x,axis_y,cells,created_at) VALUES(?,?,?,?,?)",
+         (r.batch, json.dumps(r.axisX.model_dump(), ensure_ascii=False),
+          json.dumps(r.axisY.model_dump(), ensure_ascii=False),
+          json.dumps(cells, ensure_ascii=False), now()))
+    return ok(cells=cells, cols=len(r.axisX.values), rows=len(r.axisY.values), count=n,
+              seed=base_seed, frozenLoras=base_loras)
+
+
+@app.get("/api/matrix/latest")
+def matrix_latest(batch: int = 0):
+    row = DB.q("SELECT * FROM matrices WHERE batch_id=? ORDER BY id DESC LIMIT 1", (batch,), one=True)
+    if not row:
+        return {"items": None}
+    return {"items": {"axisX": json.loads(row["axis_x"]), "axisY": json.loads(row["axis_y"]),
+                      "cells": json.loads(row["cells"]), "created_at": row["created_at"]}}
+
+
+def _vtag(v: Any) -> str:
+    """轴取值的文件名安全标签（与路径校验的 _safe 区分）。"""
+    t = re.sub(r"[^0-9A-Za-z._-]+", "", str(v))
+    return t[:12] or "v"
+
+
+@app.post("/api/png/apply")
+def png_apply(p: dict):
+    """浏览器已解析出元数据时，直接校验并应用（拖入 PNG 用）。"""
+    meta = p.get("meta") or {}
+    if not isinstance(meta, dict) or not meta:
+        raise HTTPException(400, "缺少元数据")
+    warn = []
+    try:
+        unets = core.comfy_models("unet", "unet_name", "UNETLoader")
+        if meta.get("unet") and meta["unet"] not in unets:
+            warn.append(f"缺少 UNet：{meta['unet']}")
+        lib = lora_lib()
+        for l in (meta.get("loras") or []):
+            if l.get("name") and l["name"] not in lib:
+                warn.append(f"缺少 LoRA：{l['name']}")
+    except Exception:
+        pass
+    keys = ["unet", "clip", "vae", "steps", "cfg", "sampler", "scheduler", "up", "upSteps", "upDen", "pxScale"]
+    patch = {k: meta[k] for k in keys if k in meta}
+    if meta.get("loras"):
+        patch["loraMode"] = "fixed"
+        patch["loraFixed"] = meta["loras"]
+    if p.get("apply") and not warn:
+        bid = int(p.get("batch") or 0)
+        if p.get("scope") == "global":
+            DB.set_settings(patch)
+        elif bid:
+            cur = DB.q("SELECT overrides FROM batches WHERE id=?", (bid,), one=True)
+            data = json.loads(cur["overrides"]) if cur and cur.get("overrides") else {}
+            data.update(patch)
+            DB.x("UPDATE batches SET overrides=?, updated_at=? WHERE id=?",
+                 (json.dumps(data, ensure_ascii=False), now(), bid))
+    return {"ok": True, "patch": patch, "warn": warn, "applied": bool(p.get("apply") and not warn)}
+
+
+@app.post("/api/png/import")
+def png_import(p: dict):
+    """拖入历史 PNG：读 iTXt 元数据 → 校验 → 返回可直接应用的参数（不自动覆盖）。"""
+    path = (p.get("path") or "").strip()
+    scope = p.get("scope") or "batch"
+    apply_now = bool(p.get("apply"))
+    if not path or not os.path.isfile(path):
+        raise HTTPException(404, "文件不存在")
+    if not path.lower().endswith(".png"):
+        raise HTTPException(400, "只支持 PNG")
+    from PIL import Image
+    try:
+        im = Image.open(path)
+        txt = getattr(im, "text", {}) or {}
+    except Exception as e:
+        raise HTTPException(400, f"无法读取：{e}")
+    raw = txt.get("krea_studio")
+    if not raw:
+        raise HTTPException(400, "该 PNG 没有 krea_studio 元数据（不是本工作台生成，或版本过旧）")
+    try:
+        meta = json.loads(raw).get("krea_studio", {})
+    except Exception:
+        raise HTTPException(400, "元数据解析失败")
+    warn = []
+    if meta.get("unet") and meta["unet"] not in core.comfy_models("unet", "unet_name", "UNETLoader"):
+        warn.append(f"缺少 UNet：{meta['unet']}")
+    for l in (meta.get("loras") or []):
+        if l.get("name") and l["name"] not in lora_lib():
+            warn.append(f"缺少 LoRA：{l['name']}")
+    keys = ["unet", "clip", "vae", "steps", "cfg", "sampler", "scheduler", "up", "upSteps", "upDen", "pxScale"]
+    patch = {k: meta[k] for k in keys if k in meta}
+    if meta.get("loras"):
+        patch["loraMode"] = "fixed"
+        patch["loraFixed"] = meta["loras"]
+    if apply_now and not warn:
+        if scope == "global":
+            DB.set_settings(patch)
+        else:
+            cur = DB.q("SELECT overrides FROM batches WHERE id=?", (int(p.get("batch") or 0),), one=True)
+            data = json.loads(cur["overrides"]) if cur and cur.get("overrides") else {}
+            data.update(patch)
+            DB.x("UPDATE batches SET overrides=?, updated_at=? WHERE id=?",
+                 (json.dumps(data, ensure_ascii=False), now(), int(p.get("batch") or 0)))
+    return {"ok": True, "meta": meta, "patch": patch, "warn": warn, "applied": bool(apply_now and not warn)}
+
+
+@app.post("/api/image/reuse")
+def image_reuse(p: dict):
+    """一键参数复用：把该图的快照写回批次（或全局）设置。"""
+    iid = int(p.get("id") or 0)
+    scope = p.get("scope") or "batch"
+    im = DB.q("SELECT i.*, t.snapshot FROM images i LEFT JOIN tasks t ON t.id=i.task_id WHERE i.id=?", (iid,), one=True)
+    if not im or not im.get("snapshot"):
+        raise HTTPException(404, "该图没有参数快照")
+    snap = json.loads(im["snapshot"])
+    keys = ["unet", "clip", "clipType", "vae", "steps", "cfg", "sampler", "scheduler", "denoise",
+            "up", "upSteps", "upDen", "pxScale", "loraMode", "loraFixed"]
+    patch = {k: snap[k] for k in keys if k in snap}
+    if scope == "global":
+        DB.set_settings(patch)
+    else:
+        cur = DB.q("SELECT overrides FROM batches WHERE id=?", (im["batch_id"],), one=True)
+        data = json.loads(cur["overrides"]) if cur and cur.get("overrides") else {}
+        data.update(patch)
+        DB.x("UPDATE batches SET overrides=?, updated_at=? WHERE id=?",
+             (json.dumps(data, ensure_ascii=False), now(), im["batch_id"]))
+    return ok(applied=patch)
+
+
+@app.get("/api/state")
+def state(batch: Optional[int] = None):
+    return SCH.stats(batch)
+
+
+@app.get("/api/events")
+async def events(request: Request):
+    q = SCH.subscribe()
+
+    async def gen():
+        try:
+            yield ": connected\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    msg = await asyncio.to_thread(q.get, True, 5)
+                    yield f"data: {json.dumps(msg, ensure_ascii=False)}\n\n"
+                except queue.Empty:
+                    yield ": ping\n\n"
+        finally:
+            SCH.unsubscribe(q)
+
+    return StreamingResponse(gen(), media_type="text/event-stream")
+
+
+@app.get("/api/sheet/view")
+def sheet_view(p: str):
+    root = os.path.realpath(os.path.join(OUT_ROOT, "sheets"))
+    fp = os.path.realpath(p)
+    if not fp.startswith(root) or not os.path.isfile(fp):
+        raise HTTPException(404, "missing")
+    return FileResponse(fp, headers={"Cache-Control": "max-age=3600"})
+
+
+@app.websocket("/ws")
+async def ws_proxy(ws: WebSocket):
+    """把浏览器的 /ws 透传到 ComfyUI（浏览器直连会被 ComfyUI 的 Origin 校验 403）。"""
+    await ws.accept()
+    import aiohttp
+    client_id = ws.query_params.get("clientId") or "krea-studio"
+    url = f"ws://127.0.0.1:8188/ws?clientId={client_id}"
+    try:
+        async with aiohttp.ClientSession() as sess:
+            async with sess.ws_connect(url, timeout=10) as up:
+                async def down():
+                    async for msg in up:
+                        if msg.type == aiohttp.WSMsgType.TEXT:
+                            await ws.send_text(msg.data)
+                        elif msg.type == aiohttp.WSMsgType.BINARY:
+                            await ws.send_bytes(msg.data)
+                        elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                            break
+
+                async def up_():
+                    while True:
+                        m = await ws.receive()
+                        if m.get("type") == "websocket.disconnect":
+                            break
+                        if m.get("text") is not None:
+                            await up.send_str(m["text"])
+                        elif m.get("bytes") is not None:
+                            await up.send_bytes(m["bytes"])
+
+                await asyncio.gather(down(), up_())
+    except (WebSocketDisconnect, Exception):
+        pass
+    finally:
+        try:
+            await ws.close()
+        except Exception:
+            pass
+
+
+@app.get("/api/thumb")
+def thumb(id: int):
+    row = DB.q("SELECT thumb FROM images WHERE id=?", (id,), one=True)
+    if not row or not os.path.isfile(row["thumb"]):
+        raise HTTPException(404, "missing")
+    return FileResponse(row["thumb"], headers={"Cache-Control": "max-age=3600"})
+
+
+@app.get("/api/full")
+def full(id: int):
+    row = DB.q("SELECT path FROM images WHERE id=?", (id,), one=True)
+    if not row or not os.path.isfile(row["path"]):
+        raise HTTPException(404, "missing")
+    return FileResponse(row["path"], headers={"Cache-Control": "max-age=3600"})
+
+
+@app.get("/api/lora_sample")
+def lora_sample(f: str):
+    root = os.path.realpath(SAMPLES)
+    fp = os.path.realpath(os.path.join(root, f.replace("\\", "/")))
+    if not fp.startswith(root) or not os.path.isfile(fp):
+        raise HTTPException(404, "missing")
+    return FileResponse(fp, headers={"Cache-Control": "max-age=3600"})
+
+
+@app.get("/api/lora_lib")
+def lora_lib_api():
+    return {"lib": lora_lib(), "notes": notes(), "files": sorted(os.listdir(core.LORA_DIR))
+            if os.path.isdir(core.LORA_DIR) else []}
+
+
+@app.get("/api/lora/library")
+def lora_library():
+    """资产库视图：文件 + 备注 + 分类 + 使用次数 + 体积。"""
+    nt = notes()
+    lib = lora_lib()
+    usage = {r["name"]: r["uses"] for r in DB.q("SELECT name, uses FROM lora_usage")}
+    items = []
+    for n in lib:
+        note = nt.get(n, {})
+        size = 0
+        try:
+            fp = os.path.join(core.LORA_DIR, n)
+            if os.path.isfile(fp):
+                size = os.path.getsize(fp)
+        except Exception:
+            pass
+        items.append({"name": n, "note": note, "cat": core.lora_category(n, note),
+                      "uses": usage.get(n, 0), "size": size,
+                      "fav": bool(note.get("fav"))})
+    cats = sorted({x["cat"] for x in items})
+    return {"items": items, "cats": cats}
+
+
+@app.get("/api/lora/stats")
+def lora_stats():
+    return {"items": DB.q("SELECT name, uses, last_used FROM lora_usage ORDER BY uses DESC")}
+
+
+# ------------------------------------------------------------------ 写入
+@app.post("/api/import")
+def import_prompts(r: ImportReq):
+    rows = parse_prompts(r.text)
+    for x in rows:
+        q = ", ".join([t for t in [r.prefix.strip(), x["prompt"], r.suffix.strip()] if t])
+        if r.replaceFrom:
+            q = q.replace(r.replaceFrom, r.replaceTo)
+        x["prompt"] = q
+
+    # 完整去重键：正向 + 反向 + 比例（不再截断 200 字符）
+    def key_of(x):
+        raw = json.dumps([x["prompt"].strip(), (x["neg"] or "").strip(), x["ratio"] or ""], ensure_ascii=False)
+        return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+    exist = {}
+    for t in DB.q("SELECT id, prompt, neg, ratio FROM tasks WHERE batch_id=?", (r.batch,)):
+        exist[key_of({"prompt": t["prompt"] or "", "neg": t["neg"] or "", "ratio": t["ratio"] or ""})] = t["id"]
+
+    dup_rows, new_rows = [], []
+    for x in rows:
+        k = key_of(x)
+        if k in exist:
+            dup_rows.append({"name": x["name"], "task": exist[k], "prompt": x["prompt"][:80]})
+        else:
+            exist[k] = None
+            new_rows.append(x)
+
+    segs = len(re.findall(r"(?m)^[=]{3,}$", r.text)) + 1 if r.text.strip() else 0
+    mismatch = bool(rows) and segs != len(rows) and segs > 1
+    base = {"total": len(rows), "segments": segs, "mismatch": mismatch,
+            "duplicate": len(dup_rows), "duplicates": dup_rows[:20],
+            "preview": [{"name": x["name"], "ratio": x["ratio"], "prompt": x["prompt"][:80]} for x in rows[:20]]}
+
+    # 仅预览：不写库
+    if getattr(r, "dryRun", False):
+        return {"ok": True, **base, "wouldAdd": len(new_rows)}
+
+    if mismatch and not getattr(r, "confirmMismatch", False):
+        return JSONResponse(status_code=409, content={
+            "error": "解析条数与分隔符数量不一致，请确认后再导入",
+            "needConfirm": True, **base})
+
+    if r.onDuplicate == "keep":
+        new_rows = rows
+    idx0 = (DB.q("SELECT COALESCE(MAX(idx),-1) m FROM tasks WHERE batch_id=?", (r.batch,), one=True)["m"] or -1) + 1
+    batch_rows = []
+    for x in new_rows:
+        for m in range(r.multiplicity):
+            nm = x["name"] if m == 0 else f'{x["name"]}_{m + 1}'
+            batch_rows.append((r.batch, idx0 + len(batch_rows), nm, x["prompt"], x["neg"],
+                               x["ratio"] or "2:3", now()))
+    added = DB.many("INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,status,created_at)"
+                    " VALUES(?,?,?,?,?,?, 'pending', ?)", batch_rows)
+    DB.x("UPDATE batches SET updated_at=? WHERE id=?", (now(), r.batch))
+    return {"ok": True, **base, "added": added, "skippedDuplicate": 0 if r.onDuplicate == "keep" else len(dup_rows)}
+
+
+@app.post("/api/batches")
+def new_batch(p: dict):
+    name = (p.get("name") or f"批次 {now()}").strip()
+    return ok(id=DB.x("INSERT INTO batches(project_id,name,created_at,updated_at) VALUES(1,?,?,?)",
+                      (name, now(), now())))
+
+
+@app.post("/api/batch/rename")
+def rename_batch(p: dict):
+    DB.x("UPDATE batches SET name=?, updated_at=? WHERE id=?", (p.get("name", "批次"), now(), int(p.get("id") or 0)))
+    return ok()
+
+
+ACTIVE = ("submitting", "submitted", "running", "saving")
+
+
+@app.post("/api/batch/delete")
+def del_batch(p: dict):
+    bid = int(p.get("id") or 0)
+    act = DB.q(f"SELECT COUNT(*) n FROM tasks WHERE batch_id=? AND status IN ({','.join('?'*len(ACTIVE))})",
+               (bid, *ACTIVE), one=True)["n"]
+    if act:
+        raise HTTPException(409, f"该批次有 {act} 个任务正在提交/运行/保存，禁止删除")
+    for t in ("tasks", "images", "batches"):
+        DB.x(f"DELETE FROM {t} WHERE {'id' if t=='batches' else 'batch_id'}=?", (bid,))
+    return ok()
+
+
+@app.post("/api/tasks/update")
+def update_task(p: dict):
+    tid = int(p.get("id") or 0)
+    fields, args = [], []
+    for k in ("name", "prompt", "neg", "ratio", "seed"):
+        if k in p:
+            fields.append(f"{k}=?")
+            args.append(p[k])
+    if fields:
+        DB.x(f"UPDATE tasks SET {','.join(fields)} WHERE id=?", tuple(args + [tid]))
+    return ok()
+
+
+@app.post("/api/tasks/delete")
+def delete_tasks(r: IdsReq):
+    if r.ids:
+        qs = ",".join("?" * len(r.ids))
+        act = DB.q(f"SELECT COUNT(*) n FROM tasks WHERE id IN ({qs}) AND status IN ({','.join('?'*len(ACTIVE))})",
+                   (*r.ids, *ACTIVE), one=True)["n"]
+        if act:
+            raise HTTPException(409, f"选中的任务里有 {act} 个正在提交/运行/保存，禁止删除")
+        DB.x(f"DELETE FROM tasks WHERE id IN ({','.join('?'*len(r.ids))})", tuple(r.ids))
+    return ok()
+
+
+@app.get("/api/scope")
+def scope(batch: int = 0, ids: str = ""):
+    """三层继承视图：返回全局、批次覆盖、以及选中任务的有效值与混合标记。"""
+    g = DB.get_settings()
+    b = DB.q("SELECT overrides FROM batches WHERE id=?", (batch,), one=True)
+    bo = json.loads(b["overrides"]) if b and b.get("overrides") else {}
+    tasks = []
+    id_list = [int(x) for x in ids.split(",") if x.strip().isdigit()]
+    if id_list:
+        qs = ",".join("?" * len(id_list))
+        tasks = DB.q(f"SELECT id,name,overrides,locked FROM tasks WHERE id IN ({qs})", tuple(id_list))
+    effs = []
+    for t in tasks:
+        e = dict(g); e.update(bo)
+        if t.get("overrides"):
+            e.update(json.loads(t["overrides"]))
+        effs.append(e)
+    mixed = []
+    if effs:
+        for k in set().union(*[set(e) for e in effs]):
+            vals = {json.dumps(e.get(k), sort_keys=True, ensure_ascii=False) for e in effs}
+            if len(vals) > 1:
+                mixed.append(k)
+    return {"global": g, "batch": bo,
+            "tasks": [{"id": t["id"], "name": t["name"],
+                       "overrides": json.loads(t["overrides"]) if t.get("overrides") else {},
+                       "locked": json.loads(t["locked"]) if t.get("locked") else [],
+                       "effective": effs[i]} for i, t in enumerate(tasks)],
+            "mixed": mixed,
+            "effective": effs[0] if effs else {**g, **bo}}
+
+
+@app.post("/api/batch/overrides")
+def batch_overrides(p: dict):
+    bid = int(p.get("id") or 0)
+    patch = p.get("patch") or {}
+    cur = DB.q("SELECT overrides FROM batches WHERE id=?", (bid,), one=True)
+    data = json.loads(cur["overrides"]) if cur and cur.get("overrides") else {}
+    for k, v in patch.items():
+        if v is None:
+            data.pop(k, None)      # null = 取消覆盖，跟随全局
+        else:
+            data[k] = v
+    DB.x("UPDATE batches SET overrides=?, updated_at=? WHERE id=?", (json.dumps(data, ensure_ascii=False), now(), bid))
+    return ok(overrides=data)
+
+
+@app.post("/api/task/overrides")
+def task_overrides(p: dict):
+    ids = [int(x) for x in (p.get("ids") or [])]
+    patch = p.get("patch") or {}
+    if not ids:
+        raise HTTPException(400, "未选择任务")
+    qs = ",".join("?" * len(ids))
+    rows = DB.q(f"SELECT id, overrides, locked FROM tasks WHERE id IN ({qs})", tuple(ids))
+    for r in rows:
+        data = json.loads(r["overrides"]) if r.get("overrides") else {}
+        locked = set(json.loads(r["locked"]) if r.get("locked") else [])
+        for k, v in patch.items():
+            if v is None:
+                data.pop(k, None)
+                locked.discard(k)
+            else:
+                data[k] = v
+                locked.add(k)
+        DB.x("UPDATE tasks SET overrides=?, locked=? WHERE id=?",
+             (json.dumps(data, ensure_ascii=False), json.dumps(sorted(locked), ensure_ascii=False), r["id"]))
+    return ok(count=len(rows))
+
+
+@app.post("/api/task/unlock")
+def task_unlock(p: dict):
+    ids = [int(x) for x in (p.get("ids") or [])]
+    keys = p.get("keys") or []
+    if not ids:
+        raise HTTPException(400, "未选择任务")
+    qs = ",".join("?" * len(ids))
+    for r in DB.q(f"SELECT id, overrides, locked FROM tasks WHERE id IN ({qs})", tuple(ids)):
+        data = json.loads(r["overrides"]) if r.get("overrides") else {}
+        locked = [k for k in (json.loads(r["locked"]) if r.get("locked") else []) if k not in keys]
+        for k in keys:
+            data.pop(k, None)
+        DB.x("UPDATE tasks SET overrides=?, locked=? WHERE id=?",
+             (json.dumps(data, ensure_ascii=False), json.dumps(locked, ensure_ascii=False), r["id"]))
+    return ok()
+
+
+@app.post("/api/settings")
+def set_settings(p: SettingsPatch):
+    DB.set_settings(dict(p))
+    return ok(settings=DB.get_settings())
+
+
+@app.post("/api/run")
+def run(p: dict):
+    return SCH.run_batch(int(p.get("batch") or 0), p.get("ids"))
+
+
+@app.post("/api/pause")
+def pause():
+    return SCH.pause()
+
+
+@app.post("/api/resume")
+def resume():
+    return SCH.resume()
+
+
+@app.post("/api/stop")
+def stop(p: dict | None = None):
+    """mode: dispatch（停止派发，当前跑完保存）| current（取消当前 GPU 任务）| pending（取消排队）。"""
+    p = p or {}
+    mode = p.get("mode") or ("current" if p.get("interrupt") else "dispatch")
+    if mode == "current":
+        r = SCH.cancel_current()
+        SCH.stop_dispatch()
+        return r
+    if mode == "pending":
+        return SCH.cancel_pending()
+    return SCH.stop_dispatch()
+
+
+@app.post("/api/task/resave")
+def task_resave(r: IdReq):
+    """补存：只重新下载落盘，不重跑 GPU。"""
+    okd = SCH.resave(r.id)
+    return ok(saved=1 if okd else 0)
+
+
+@app.post("/api/resave_batch")
+def resave_batch(p: dict):
+    bid = int(p.get("batch") or 0)
+    rows = DB.q("SELECT id FROM tasks WHERE batch_id=? AND status='save_failed'", (bid,))
+    n = 0
+    for x in rows:
+        if SCH.resave(x["id"]):
+            n += 1
+    return ok(saved=n, total=len(rows))
+
+
+@app.post("/api/retry")
+def retry(r: IdsReq):
+    if r.ids:
+        DB.x(f"UPDATE tasks SET status='pending', attempts=0, error=NULL WHERE id IN ({','.join('?'*len(r.ids))})",
+             tuple(r.ids))
+    return ok()
+
+
+@app.post("/api/task/retry")
+def task_retry(r: IdReq):
+    DB.x("UPDATE tasks SET status='pending', attempts=0, error=NULL WHERE id=?", (r.id,))
+    return SCH.run_batch(int(r.batch or 0), [r.id])
+
+
+# ------------------------------------------------------------------ 作品
+@app.post("/api/image/rate")
+def rate(r: RateReq):
+    if r.rating is not None:
+        DB.x("UPDATE images SET rating=? WHERE id=?", (r.rating, r.id))
+    if r.fav is not None:
+        DB.x("UPDATE images SET fav=? WHERE id=?", (1 if r.fav else 0, r.id))
+    return ok(image=DB.q("SELECT id,rating,fav FROM images WHERE id=?", (r.id,), one=True))
+
+
+def _gcd(a: int, b: int) -> int:
+    while b:
+        a, b = b, a % b
+    return a or 1
+
+
+def _add_regen_task(img: dict, batch: int, seed: int, loras: Optional[list[dict]] = None) -> int:
+    w, h = int(img["w"] or 1), int(img["h"] or 1)
+    g = _gcd(w, h)
+    ratio = f"{max(1, w // g)}:{max(1, h // g)}"
+    if int(ratio.split(":")[0]) > 32:
+        ratio = "1:1"
+    idx = (DB.q("SELECT COALESCE(MAX(idx),-1) m FROM tasks WHERE batch_id=?", (batch,), one=True)["m"] or -1) + 1
+    snap = {}
+    try:
+        snap = json.loads(img.get("snapshot") or "{}")
+    except Exception:
+        pass
+    if loras is not None:
+        snap["loras"] = loras
+        snap["loraMode"] = "fixed"
+        snap["loraFixed"] = loras
+    nm = ((img.get("name") or "regen") + "_v")[:60]
+    tid = DB.x("INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,seed,status,snapshot,created_at)"
+               " VALUES(?,?,?,?,?,?,?, 'pending', ?, ?)",
+               (batch, idx, nm, img["prompt"], img["neg"], ratio, seed, json.dumps(snap, ensure_ascii=False), now()))
+    return tid
+
+
+@app.post("/api/image/regen")
+def regen(r: RegenReq):
+    img = DB.q("SELECT i.*, t.name FROM images i LEFT JOIN tasks t ON t.id=i.task_id WHERE i.id=?", (r.id,), one=True)
+    if not img:
+        raise HTTPException(404, "missing")
+    batch = int(r.batch or img["batch_id"])
+    seed = int(img["seed"] or 0) if r.seedMode == "same" else 0
+    tid = _add_regen_task(img, batch, seed)
+    return ok(task=tid, seed=seed)
+
+
+@app.post("/api/regen_batch")
+def regen_batch(r: BatchRegenReq):
+    """批量再生成：每张图 N 个变体；可选 LoRA 权重扰动。"""
+    created = []
+    for iid in r.ids:
+        img = DB.q("SELECT i.*, t.name FROM images i LEFT JOIN tasks t ON t.id=i.task_id WHERE i.id=?", (iid,), one=True)
+        if not img:
+            continue
+        try:
+            loras = json.loads(img.get("loras") or "[]")
+        except Exception:
+            loras = []
+        for v in range(r.variants):
+            seed = int(img["seed"] or 0) if (r.seedMode == "same" and v == 0) else 0
+            l2 = None
+            if r.loraJitter and loras:
+                l2 = []
+                for l in loras:
+                    w = max(0.05, round((float(l.get("weight", 1.0)) + (v - (r.variants - 1) / 2) * 0.1) * 20) / 20)
+                    l2.append({"name": l["name"], "weight": w, "clipWeight": l.get("clipWeight", 0)})
+            created.append(_add_regen_task(img, r.batch, seed, l2))
+    return ok(tasks=created, count=len(created))
+
+
+SAFE_ROOTS = [os.path.realpath(core.OUT_ROOT)]
+
+
+def _safe(p: str, must_exist=True) -> str:
+    """所有本地文件操作统一白名单校验（输出根目录 / 配置的输出目录 / 样图目录）。"""
+    if not p:
+        raise HTTPException(400, "缺少路径")
+    roots = list(SAFE_ROOTS)
+    try:
+        roots.append(os.path.realpath(core.DB.get_settings().get("outDir") or ""))
+        roots.append(os.path.realpath(core.SAMPLES))
+    except Exception:
+        pass
+    fp = os.path.realpath(p)
+    if not any(fp == r or fp.startswith(r + os.sep) for r in roots if r):
+        raise HTTPException(403, "路径不在允许的目录内")
+    if must_exist and not os.path.exists(fp):
+        raise HTTPException(404, "文件不存在")
+    return fp
+
+
+@app.post("/api/export")
+def export(r: ExportReq):
+    if not r.ids:
+        raise HTTPException(400, "未选择作品")
+    dest = (r.dest or "").strip() or os.path.join(OUT_ROOT, "export_" + time.strftime("%Y%m%d_%H%M%S"))
+    dest = _safe(dest, must_exist=False)
+    os.makedirs(dest, exist_ok=True)
+    rows = DB.q(f"SELECT path FROM images WHERE id IN ({','.join('?'*len(r.ids))})", tuple(r.ids))
+    n = 0
+    for x in rows:
+        if x["path"] and os.path.isfile(x["path"]):
+            import shutil
+            shutil.copy2(x["path"], os.path.join(dest, os.path.basename(x["path"])))
+            n += 1
+    return ok(exported=n, dest=dest)
+
+
+@app.post("/api/sheet")
+def sheet(p: dict):
+    """联系表：把一批作品拼成网格图。"""
+    ids = p.get("ids") or []
+    batch = int(p.get("batch") or 0)
+    if ids:
+        rows = DB.q(f"SELECT path FROM images WHERE id IN ({','.join('?'*len(ids))})", tuple(ids))
+    else:
+        rows = DB.q("SELECT path FROM images WHERE batch_id=? ORDER BY id", (batch,))
+    paths = [x["path"] for x in rows if x["path"] and os.path.isfile(x["path"])]
+    if not paths:
+        raise HTTPException(400, "没有可用的图片")
+    from PIL import Image, ImageDraw
+    cols = max(1, int(p.get("cols") or 5))
+    cell = (int(p.get("w") or 320), int(p.get("h") or 320))
+    rowsn = (len(paths) + cols - 1) // cols
+    out = Image.new("RGB", (cols * cell[0], rowsn * cell[1]), (24, 25, 28))
+    for i, fp in enumerate(paths):
+        im = Image.open(fp).convert("RGB")
+        im.thumbnail(cell, Image.LANCZOS)
+        x = (i % cols) * cell[0] + (cell[0] - im.width) // 2
+        y = (i // cols) * cell[1] + (cell[1] - im.height) // 2
+        out.paste(im, (x, y))
+    dst = os.path.join(OUT_ROOT, "sheets")
+    os.makedirs(dst, exist_ok=True)
+    fp = os.path.join(dst, f"sheet_{int(time.time())}.jpg")
+    out.save(fp, quality=88, optimize=True)
+    return ok(path=fp, count=len(paths))
+
+
+# ------------------------------------------------------------------ LoRA 组合
+@app.get("/api/combos")
+def combos():
+    return {"items": DB.get_settings().get("loraCombos", [])}
+
+
+@app.post("/api/combo/save")
+def combo_save(r: ComboReq):
+    s = DB.get_settings()
+    items = s.get("loraCombos", [])
+    cid = int(time.time() * 1000)
+    items = [c for c in items if c.get("name") != r.name]
+    items.append({"id": cid, "name": r.name, "loras": r.loras, "note": r.note})
+    DB.set_settings({"loraCombos": items})
+    return ok(id=cid, items=items)
+
+
+@app.post("/api/combo/delete")
+def combo_delete(p: dict):
+    s = DB.get_settings()
+    items = [c for c in s.get("loraCombos", []) if c.get("name") != p.get("name")]
+    DB.set_settings({"loraCombos": items})
+    return ok(items=items)
+
+
+@app.post("/api/combo/apply")
+def combo_apply(p: dict):
+    s = DB.get_settings()
+    c = next((x for x in s.get("loraCombos", []) if x.get("name") == p.get("name")), None)
+    if not c:
+        raise HTTPException(404, "组合不存在")
+    DB.set_settings({"loraMode": "fixed", "loraFixed": c["loras"]})
+    return ok(settings=DB.get_settings())
+
+
+# ------------------------------------------------------------------ 预设 / 备注 / 打开目录
+@app.post("/api/free")
+def api_free(p: dict | None = None):
+    p = p or {}
+    return core.free_vram(bool(p.get("unloadModels", True)))
+
+
+@app.get("/api/vram")
+def api_vram():
+    try:
+        st = core.comfy("/system_stats", timeout=5)
+        d = (st.get("devices") or [{}])[0]
+        return {"total": round(d.get("vram_total", 0) / 1024 / 1024),
+                "free": round(d.get("vram_free", 0) / 1024 / 1024),
+                "torch_free": round(d.get("torch_vram_free", 0) / 1024 / 1024)}
+    except Exception as e:
+        raise HTTPException(500, str(e))
+
+
+@app.post("/api/preset")
+def preset(r: PresetReq):
+    presets = {
+        "speed": {"steps": 8, "up": 1, "upSteps": 6, "upDen": 0.35, "pxScale": 0.9},
+        "balanced": {"steps": 8, "up": 2, "upSteps": 8, "upDen": 0.42, "pxScale": 1.0},
+        "quality": {"steps": 12, "up": 2, "upSteps": 10, "upDen": 0.45, "pxScale": 1.1},
+    }
+    patch = presets.get(r.name)
+    if not patch:
+        raise HTTPException(400, "未知预设")
+    DB.set_settings(patch)
+    return ok(settings=DB.get_settings(), applied=patch)
+
+
+@app.post("/api/lora_notes/save")
+def save_notes(p: dict):
+    cur = notes()
+    cur.update(p.get("notes") or {})
+    json.dump(cur, open(LORA_NOTES, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    return ok()
+
+
+@app.post("/api/open")
+def open_path(p: dict):
+    path = _safe(p.get("path") or "")
+    os.startfile(path)  # noqa: 本机，仅白名单目录
+    return ok()
+
+
+# ------------------------------------------------------------------ 静态
+DIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dist")
+
+
+@app.get("/")
+def index():
+    # 新版：Vite 构建产物；未构建时回退到单文件版（v1）
+    dist_index = os.path.join(DIST, "index.html")
+    if os.path.isfile(dist_index):
+        return FileResponse(dist_index)
+    return FileResponse(os.path.join(STATIC, "studio.html"))
+
+
+@app.get("/v1")
+def index_v1():
+    """回滚入口：v2.2 单文件版（构建失败或对比用）。"""
+    return FileResponse(os.path.join(STATIC, "studio.html"))
+
+
+if os.path.isdir(os.path.join(DIST, "assets")):
+    app.mount("/assets", StaticFiles(directory=os.path.join(DIST, "assets")), name="assets")
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+
+@app.on_event("startup")
+def _startup():
+    SCH.reconcile()

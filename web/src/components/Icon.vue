@@ -1,0 +1,29 @@
+<script setup lang="ts">
+// 单一线性图标体系（1.5px 描边，16/18px），替代 Emoji
+const paths: Record<string, string> = {
+  play: 'M6 4l12 8-12 8z',
+  pause: 'M8 5v14M16 5v14',
+  stop: 'M6 6h12v12H6z',
+  plus: 'M12 5v14M5 12h14',
+  search: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4-4',
+  folder: 'M3 7h6l2 2h10v10H3z',
+  image: 'M3 5h18v14H3zM3 15l5-5 4 4 3-3 6 6',
+  grid: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z',
+  list: 'M4 6h16M4 12h16M4 18h16',
+  x: 'M6 6l12 12M18 6L6 18',
+  star: 'M12 3l3 6 6 .8-4.5 4.2 1.2 6L12 17l-5.7 3 1.2-6L3 9.8 9 9z',
+  heart: 'M12 20s-7-4.5-7-9a4 4 0 0 1 7-2.5A4 4 0 0 1 19 11c0 4.5-7 9-7 9z',
+  upload: 'M12 17V5M6 11l6-6 6 6M4 20h16',
+  layers: 'M12 3l9 5-9 5-9-5zM3 13l9 5 9-5',
+  gear: 'M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM19 12l2-1-2-4-2 1-2-1-1-2H10l-1 2-2 1-2-1-2 4 2 1v2l-2 1 2 4 2-1 2 1 1 2h4l1-2 2-1 2 1 2-4-2-1z',
+  queue: 'M4 6h16M4 12h10M4 18h7',
+  matrix: 'M4 4h16v16H4zM4 9.3h16M4 14.6h16M9.3 4v16M14.6 4v16',
+}
+defineProps<{ n: string; s?: number }>()
+</script>
+<template>
+  <svg :width="s || 16" :height="s || 16" viewBox="0 0 24 24" fill="none"
+       stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <path :d="paths[n] || ''" />
+  </svg>
+</template>
