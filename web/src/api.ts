@@ -38,11 +38,17 @@ async function j<T>(p: string, body?: any): Promise<T> {
 export const api = {
   boot: () => j<Boot>('/api/bootstrap'),
   tasks: (batch: number) => j<{ items: Task[]; total: number }>(`/api/tasks?batch=${batch}`),
-  images: (batch: number, f: { rating?: number; fav?: number; lora?: string; ratio?: string; q?: string; scope?: string } = {}) => {
+  images: (batch: number, f: { rating?: number; fav?: number; lora?: string; ratio?: string; q?: string; scope?: string; sort?: string } = {}) => {
     const qs = Object.entries(f).filter(([, v]) => v !== '' && v !== undefined && v !== 0)
       .map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join('&')
     return j<{ items: ImageRow[] }>(`/api/images?batch=${batch}` + (qs ? '&' + qs : ''))
   },
+  imageDetail: (id: number) => j<any>('/api/image/detail?id=' + id),
+  rateMany: (ids: number[], patch: { rating?: number; fav?: boolean }) =>
+    j<{ count: number }>('/api/images/rate', { ids, ...patch }),
+  saveCombo: (name: string) => j('/api/combo/save', { name }),
+  configExport: () => j<any>('/api/config/export'),
+  configImport: (settings: Settings) => j('/api/config/import', { settings }),
   reuse: (id: number, scope: 'batch' | 'global' = 'batch') =>
     j<{ applied: Settings }>('/api/image/reuse', { id, scope }),
   summary: (batch: number) =>

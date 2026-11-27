@@ -3,6 +3,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import Icon from '../components/Icon.vue'
 import type { ImageRow } from '../api'
+import { api } from '../api'
 
 const props = defineProps<{ images: ImageRow[]; start: number }>()
 const emit = defineEmits<{ (e: 'close'): void }>()
@@ -15,6 +16,55 @@ const bg = ref<'black' | 'gray' | 'mid'>('black')
 const compare = ref(false)
 const split = ref(50)          // A/B 分割位置 %
 const dragging = ref(false)
+const showDiff = ref(false)
+const dA = ref<any>(null)
+const dB = ref<any>(null)
+
+/** A/B 参数差异：同项折叠、异项高亮 */
+async function loadDiff() {
+  if (!cur.value || !other.value) return
+  try {
+    dA.value = await api.imageDetail(cur.value.id)
+    dB.value = await api.imageDetail(other.value.id)
+  } catch { dA.value = dB.value = null }
+}
+function toggleDiff() {
+  showDiff.value = !showDiff.value
+  if (showDiff.value) loadDiff()
+}
+watch([() => cur.value?.id, () => showDiff.value], () => { if (showDiff.value) loadDiff() })
+
+const KEYF = [
+  ['seed', 'Seed'], ['unet', '模型'], ['sampler', '采样器'], ['scheduler', '调度器'],
+  ['steps', 'Steps'], ['cfg', 'CFG'], ['denoise', 'Denoise'],
+  ['up', '放大'], ['upSteps', '二段步数'], ['upDen', '二段 denoise'],
+  ['upCfg', '二段 CFG'], ['ratio', '比例'],
+]
+function val(d: any, k: string) {
+  if (!d) return '—'
+  if (k === 'seed') return d.image?.seed ?? '—'
+  if (k === 'ratio') return d.params?.ratio ?? '—'
+  return d.params?.[k] ?? '—'
+}
+const diffRows = computed(() => KEYF.map(([k, label]) => {
+  const a = val(dA.value, k), b = val(dB.value, k)
+  return { k, label, a, b, same: JSON.stringify(a) === JSON.stringify(b) }
+}))
+const diffPrompts = computed(() => {
+  const a: string[] = (dA.value?.prompts?.final || '').split(/,\s*/).filter(Boolean)
+  const b: string[] = (dB.value?.prompts?.final || '').split(/,\s*/).filter(Boolean)
+  return {
+    onlyA: a.filter(x => !b.includes(x)),
+    onlyB: b.filter(x => !a.includes(x)),
+    common: a.filter(x => b.includes(x)),
+  }
+})
+const diffLoras = computed(() => {
+  const m = (d: any) => Object.fromEntries(((d?.loras || []) as any[]).map(l => [l.name, l.weight]))
+  const A = m(dA.value), B = m(dB.value)
+  const names = [...new Set([...Object.keys(A), ...Object.keys(B)])]
+  return names.map(n => ({ n, a: A[n], b: B[n], same: A[n] === B[n] }))
+})
 
 const cur = computed(() => props.images[idx.value])
 const other = computed(() => props.images[(idx.value + 1) % Math.max(1, props.images.length)])
@@ -55,6 +105,7 @@ function key(e: KeyboardEvent) {
   if (e.key === 'ArrowLeft') go(-1)
   if (e.key === 'ArrowRight') go(1)
   if (e.key.toLowerCase() === 'c') compare.value = !compare.value
+  if (e.key.toLowerCase() === 'd') toggleDiff()
   if (e.key.toLowerCase() === 'b') bg.value = bg.value === 'black' ? 'gray' : bg.value === 'gray' ? 'mid' : 'black'
 }
 onMounted(() => window.addEventListener('keydown', key))
@@ -69,6 +120,7 @@ watch(() => props.start, v => { idx.value = v })
       <span class="mono" v-if="cur">{{ cur.w }}×{{ cur.h }} · S:{{ cur.seed }}</span>
       <div class="grow"></div>
       <button class="ghost" :class="{ on: compare }" title="A/B 对比 (C)" @click="compare = !compare">A/B</button>
+      <button class="ghost" :class="{ on: showDiff }" title="参数差异 (D)" @click="toggleDiff">差异</button>
       <button class="ghost" title="背景亮度 (B)" @click="bg = bg === 'black' ? 'gray' : bg === 'gray' ? 'mid' : 'black'">亮度</button>
       <span class="mono">{{ Math.round(zoom * 100) }}%</span>
       <button class="ghost" @click="zoom = Math.max(0.4, zoom - 0.25)">−</button>
@@ -97,6 +149,27 @@ watch(() => props.start, v => { idx.value = v })
       </div>
     </div>
 
+    <aside v-if="showDiff" class="diff scroll">
+      <h5>参数差异</h5>
+      <div v-for="r in diffRows" :key="r.k" class="drow" :class="{ diff: !r.same }">
+        <span class="k">{{ r.label }}</span>
+        <span class="a mono">{{ r.a }}</span>
+        <span class="b mono">{{ r.b }}</span>
+      </div>
+      <h5>提示词差异</h5>
+      <div class="pgroup">
+        <div class="pl">仅 A <span class="mono">{{ diffPrompts.onlyA.join(', ') || '—' }}</span></div>
+        <div class="pl">仅 B <span class="mono">{{ diffPrompts.onlyB.join(', ') || '—' }}</span></div>
+        <div class="pl dim">共有 {{ diffPrompts.common.length }} 段</div>
+      </div>
+      <h5>LoRA</h5>
+      <div v-for="l in diffLoras" :key="l.n" class="drow" :class="{ diff: !l.same }">
+        <span class="k">{{ l.n.replace('.safetensors', '') }}</span>
+        <span class="a mono">{{ l.a ?? '—' }}</span>
+        <span class="b mono">{{ l.b ?? '—' }}</span>
+      </div>
+    </aside>
+
     <footer class="strip">
       <img v-for="(im, i) in images" :key="im.id" :src="`/api/thumb?id=${im.id}`" alt=""
            :class="{ on: i === idx }" @click="idx = i; zoom = 1; panX = 0; panY = 0" />
@@ -106,6 +179,7 @@ watch(() => props.start, v => { idx.value = v })
 
 <style scoped>
 .vw{position:fixed;inset:0;z-index:80;display:grid;grid-template-rows:40px minmax(0,1fr) 74px;
+  grid-template-columns:minmax(0,1fr);
   transition:background var(--dur) var(--ease)}
 header{display:flex;align-items:center;gap:10px;padding:0 12px;background:rgba(12,12,14,.86);
   border-bottom:1px solid var(--border-subtle);backdrop-filter:blur(6px)}
@@ -122,6 +196,16 @@ header button.on{background:var(--bg-selected);color:var(--text-primary)}
 .tag.b{right:8px}
 .nav{position:absolute;bottom:10px;display:flex;gap:8px;opacity:.5;transition:opacity var(--dur) var(--ease)}
 .stage:hover .nav{opacity:1}
+.diff{position:absolute;right:0;top:40px;bottom:74px;width:320px;overflow:auto;z-index:5;
+  background:rgba(14,14,16,.94);border-left:1px solid var(--border-subtle);padding:10px 12px;backdrop-filter:blur(8px)}
+.diff h5{margin:10px 0 6px;font-size:11px;color:var(--text-group);letter-spacing:.06em;text-transform:uppercase}
+.drow{display:grid;grid-template-columns:88px 1fr 1fr;gap:6px;font-size:11px;padding:3px 0;
+  border-bottom:1px solid rgba(255,255,255,.04);color:var(--text-group)}
+.drow.diff{background:rgba(210,245,120,.06);color:var(--text-primary)}
+.drow .a,.drow .b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pgroup{display:flex;flex-direction:column;gap:4px;font-size:11px}
+.pl{color:var(--text-secondary)}
+.pl.dim{color:var(--text-group)}
 .strip{display:flex;gap:6px;align-items:center;padding:8px 12px;overflow:auto;
   background:rgba(12,12,14,.86);border-top:1px solid var(--border-subtle)}
 .strip img{height:56px;width:auto;object-fit:cover;opacity:.55;cursor:pointer;border-radius:2px;

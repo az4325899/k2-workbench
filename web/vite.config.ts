@@ -5,7 +5,8 @@ import vue from '@vitejs/plugin-vue'
 export default defineConfig({
   base: './',
   plugins: [vue()],
-  build: { outDir: '../dist', emptyOutDir: true },
+  // esbuild 压缩会把 useApp 的 S 绑定与渲染闭包搅在一起（TDZ），改用 terser
+  build: { outDir: '../dist', emptyOutDir: true, minify: 'terser' },
   server: {
     port: 5273,
     proxy: {

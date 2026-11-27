@@ -12,6 +12,33 @@ async function freeVram() {
   const r = await api.freeVram(true)
   say(r.ok ? '已释放显存' : '未释放：' + r.error)
 }
+async function exportCfg() {
+  const data = await api.configExport()
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
+  const a = document.createElement('a')
+  a.href = URL.createObjectURL(blob)
+  a.download = 'krea_studio_config.json'
+  a.click()
+  URL.revokeObjectURL(a.href)
+  say('已导出配置')
+}
+function importCfg() {
+  const inp = document.createElement('input')
+  inp.type = 'file'
+  inp.accept = '.json'
+  inp.onchange = async () => {
+    const f = inp.files?.[0]
+    if (!f) return
+    const js = JSON.parse(await f.text())
+    await api.configImport(js.settings || {})
+    const b = await api.boot()
+    S.settings = b.settings
+    await loadScope()
+    say('已导入配置')
+  }
+  inp.click()
+}
+
 async function caps(force: number) {
   const c = await api.caps(force)
   S.caps = c as any
@@ -67,8 +94,13 @@ async function caps(force: number) {
         </section>
 
         <section>
-          <div class="grp">数据</div>
-          <button @click="refresh(); loadScope(); say('已刷新')">刷新全部数据</button>
+          <div class="grp">个人配置</div>
+          <div class="row">
+            <button @click="exportCfg">导出配置</button>
+            <button @click="importCfg">导入配置</button>
+            <button @click="refresh(); loadScope(); say('已刷新')">刷新全部数据</button>
+          </div>
+          <div class="hint">导出包含输出目录、显存策略、默认参数与 LoRA 组合；导入会覆盖当前全局设置。</div>
         </section>
       </div>
     </div>

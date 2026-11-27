@@ -1,6 +1,7 @@
 import { reactive } from 'vue'
 import { api, type Batch, type ImageRow, type ScopeView, type Settings, type Stat, type Task } from '../api'
 
+const LAST_WS = localStorage.getItem('ks_lastWs')
 export const S = reactive({
   ready: false,
   comfy: false,
@@ -20,10 +21,12 @@ export const S = reactive({
   log: [] as string[],
   drawer: '' as '' | 'import' | 'log',
   picker: false,
-  ws: 'work' as 'work' | 'lora' | 'queue' | 'matrix',
+  ws: (['work','lora','matrix','queue'].includes(LAST_WS || '') ? LAST_WS : 'work') as 'work' | 'lora' | 'queue' | 'matrix',
   wide: true,
   panel: false,
   settingsOpen: false,
+  inspMode: 'config' as 'config' | 'detail',
+  detailId: 0,
   viewScope: 'batch' as 'batch' | 'all' | 'fav',
   caps: { samplers: [] as string[], schedulers: [] as string[], samplers_advanced: [] as string[],
           schedulers_advanced: [] as string[], stale: true, fetched_at: 0 },

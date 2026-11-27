@@ -10,7 +10,8 @@ import { P, onProgress } from '../stores/useProgress'
 import { onMounted as _onM } from 'vue'
 
 const viewerIdx = ref(-1)
-const layout = ref<'auto' | 'grid' | 'justified' | 'masonry'>('auto')
+const layout = ref<'auto' | 'grid' | 'justified' | 'masonry'>(
+  (localStorage.getItem('ks_layout') as any) || 'auto')
 const stageEl = ref<HTMLElement | null>(null)
 const stageW = ref(1200)
 const focus = ref(0)
@@ -18,7 +19,7 @@ const sel = ref<Set<number>>(new Set())
 const filters = ref({ rating: 0, fav: 0, lora: "", ratio: "", q: "" })
 
 async function applyFilters() {
-  const r = await api.images(S.batch, { ...filters.value, scope: S.viewScope })
+  const r = await api.images(S.batch, { ...filters.value, scope: S.viewScope, sort: sortBy.value })
   S.images = r.items
   sel.value.clear()
 }
@@ -82,10 +83,15 @@ _onM(() => {
     if (stageEl.value) { stageW.value = stageEl.value.clientWidth; ro.observe(stageEl.value) }
   }, 400)
   window.addEventListener('keydown', onKey)
+  window.addEventListener('keydown', ratingKey)
   const selAll = () => { S.images.forEach(im => sel.value.add(im.id)); say(`已全选 ${sel.value.size} 张`) }
   window.addEventListener('ks:select-all', selAll)
   onUnmounted(() => window.removeEventListener('ks:select-all', selAll))
-  onUnmounted(() => { ro.disconnect(); window.removeEventListener('keydown', onKey) })
+  onUnmounted(() => {
+    ro.disconnect()
+    window.removeEventListener('keydown', onKey)
+    window.removeEventListener('keydown', ratingKey)
+  })
 })
 const shown = computed(() => (S.view === 'grid' ? S.images : []))
 
@@ -132,6 +138,49 @@ function open(im: ImageRow) {
   viewerIdx.value = S.images.findIndex(x => x.id === im.id)
   if (viewerIdx.value < 0) viewerIdx.value = 0
 }
+/** 单击：切到作品详情（不打断当前配置编辑） */
+function select(im: ImageRow) {
+  S.detailId = im.id
+  S.inspMode = 'detail'
+  localStorage.setItem('ks_lastDetail', String(im.id))
+}
+const hoverId = ref(0)
+async function setRating(im: ImageRow, n: number) {
+  try {
+    await api.rate(im.id, { rating: n })
+    im.rating = n
+    if (S.detailId === im.id && S.inspMode === 'detail') S.detailId = im.id
+    await refresh()
+    say(`#${im.id} → ${n} 星`)
+  } catch (e: any) { say('评分失败：' + e.message) }
+}
+async function bulkRate(n: number) {
+  if (!sel.value.size) return
+  await api.rateMany([...sel.value], { rating: n })
+  say(`已批量评为 ${n} 星（${sel.value.size} 张）`)
+  await applyFilters()
+}
+async function bulkFav() {
+  if (!sel.value.size) return
+  await api.rateMany([...sel.value], { fav: true })
+  say(`已收藏 ${sel.value.size} 张`)
+  await applyFilters()
+}
+const sortBy = ref(localStorage.getItem('ks_sort') || '')
+async function setSort(v: string) {
+  sortBy.value = v
+  localStorage.setItem('ks_sort', v)
+  await applyFilters()
+}
+// 键盘 1–5 评分 / 0 清除（输入框聚焦时不劫持）
+function ratingKey(e: KeyboardEvent) {
+  const tag = (e.target as HTMLElement)?.tagName
+  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) return
+  const id = hoverId.value || S.detailId
+  if (!id || !/^[0-5]$/.test(e.key)) return
+  const im = S.images.find(x => x.id === id)
+  if (im) setRating(im, Number(e.key))
+}
 function closeViewer() { viewerIdx.value = -1 }
 
 function onKey(e: KeyboardEvent) {
@@ -156,12 +205,13 @@ const smart = computed(() => {
   if (n === 1) return { kind: 'single' as const }
   if (n === 2) return { kind: 'pair' as const }
   if (n <= 6) return { kind: 'grid' as const, cols: n <= 4 ? 2 : 3 }
-  return { kind: 'justified' as const }
+  const maxCols = Math.max(3, Math.min(5, Math.floor(stageW.value / 240)))
+  return { kind: 'grid' as const, cols: maxCols }
 })
 
 /** 自适应等高：按目标行高把图分组，同组内按比例分配宽度 */
 const justifiedRows = computed(() => {
-  const on = layout.value === 'justified' || (layout.value === 'auto' && (smart.value?.kind === 'justified'))
+  const on = layout.value === 'justified'
   if (!on) return []
   const target = S.cardW * 0.82
   const gap = 10
@@ -226,10 +276,19 @@ const masonryCols = computed(() => Math.max(2, Math.round((stageW.value - 40) / 
       </div>
       <button class="ghost" :class="{ on: filters.fav === 1 }"
               @click="filters.fav = filters.fav ? 0 : 1; applyFilters()"><Icon n="heart" :s="14" /> 收藏</button>
-      <input v-model="filters.q" placeholder="搜索提示词 / 名称" style="width:200px" @keyup.enter="applyFilters" />
+      <input v-model="filters.q" placeholder="搜索提示词 / 名称" style="width:180px" @keyup.enter="applyFilters" />
+      <select :value="sortBy" style="width:88px" @change="setSort(($event.target as HTMLSelectElement).value)">
+        <option value="">最新</option>
+        <option value="rating">星级</option>
+        <option value="fav">收藏优先</option>
+      </select>
       <div class="grow"></div>
       <span class="mono" v-if="sel.size">已选 {{ sel.size }}</span>
       <template v-if="sel.size">
+        <span class="mono dim">评分</span>
+        <button v-for="n in 5" :key="'r' + n" class="ghost tiny" :title="`批量 ${n} 星`"
+                @click="bulkRate(n)">★{{ n }}</button>
+        <button class="ghost tiny" @click="bulkFav">♥</button>
         <button @click="exportSelected">导出</button>
         <button @click="sheetSelected">联系表</button>
         <button @click="regenSelected(3)">同参裂变 ×3</button>
@@ -241,14 +300,16 @@ const masonryCols = computed(() => Math.max(2, Math.round((stageW.value - 40) / 
     <div v-if="S.view === 'grid'" ref="stageEl" class="stage scroll">
       <!-- 智能适应：单张 / 两张 -->
       <div v-if="smart?.kind === 'single'" class="solo">
-        <figure v-for="im in S.images" :key="im.id" @click="open(im)">
+        <figure v-for="im in S.images" :key="im.id" @mouseenter="hoverId = im.id"
+                @click="select(im)" @dblclick="open(im)">
           <button class="pick" :class="{ on: sel.has(im.id) }" @click.stop="toggleSel(im.id)">{{ sel.has(im.id) ? '✓' : '' }}</button>
           <img :src="`/api/thumb?id=${im.id}`" alt="" />
           <figcaption class="mono">{{ im.w }}×{{ im.h }} · #{{ im.task_id }}</figcaption>
         </figure>
       </div>
       <div v-else-if="smart?.kind === 'pair'" class="pair">
-        <figure v-for="im in S.images" :key="im.id" @click="open(im)">
+        <figure v-for="im in S.images" :key="im.id" @mouseenter="hoverId = im.id"
+                @click="select(im)" @dblclick="open(im)">
           <button class="pick" :class="{ on: sel.has(im.id) }" @click.stop="toggleSel(im.id)">{{ sel.has(im.id) ? '✓' : '' }}</button>
           <img :src="`/api/thumb?id=${im.id}`" alt="" />
         </figure>
@@ -256,7 +317,6 @@ const masonryCols = computed(() => Math.max(2, Math.round((stageW.value - 40) / 
 
       <!-- 等宽网格（auto 的 3~6 张也走这里） -->
       <div v-if="layout === 'grid' || smart?.kind === 'grid'" class="grid"
-           :class="{ fitted: smart?.kind === 'grid' }"
            :style="smart?.kind === 'grid'
              ? { gridTemplateColumns: `repeat(${smart.cols}, minmax(0, 1fr))`,
                  gridTemplateRows: `repeat(${Math.ceil(S.images.length / smart.cols)}, minmax(0, 1fr))` }
@@ -264,7 +324,8 @@ const masonryCols = computed(() => Math.max(2, Math.round((stageW.value - 40) / 
         <Viewfinder v-if="runningTask" :ratio="runningTask.ratio || '2:3'"
                     :step="P.step" :total="P.total" :preview="P.preview"
                     :label="`${runningTask.name}`" />
-        <figure v-for="im in shown" :key="im.id" :class="{ sel: sel.has(im.id) }" @click="open(im)">
+        <figure v-for="im in shown" :key="im.id" :class="{ sel: sel.has(im.id) }"
+                @mouseenter="hoverId = im.id" @click="select(im)" @dblclick="open(im)">
           <button class="pick" :class="{ on: sel.has(im.id) }" @click.stop="toggleSel(im.id)">{{ sel.has(im.id) ? '✓' : '' }}</button>
           <img :src="`/api/thumb?id=${im.id}`" loading="lazy" alt="" />
           <div class="ov">
@@ -274,6 +335,13 @@ const masonryCols = computed(() => Math.max(2, Math.round((stageW.value - 40) / 
               <button class="ghost" @click="rate(im, 'star', $event)"><Icon n="star" :s="14" /></button>
             </span>
           </div>
+          <div class="ratebar" @click.stop>
+            <button v-for="n in 5" :key="n" class="ghost st" :class="{ on: n <= (im.rating || 0) }"
+                    @click="setRating(im, n)">★</button>
+            <button class="ghost st x" title="清除评分" @click="setRating(im, 0)">×</button>
+            <button class="ghost st" :class="{ on: im.fav }" title="收藏"
+                    @click="api.rate(im.id, { fav: !im.fav }).then(() => { im.fav = im.fav ? 0 : 1; refresh() })">♥</button>
+          </div>
           <figcaption class="mono">{{ im.w }}×{{ im.h }}
             <em v-if="im.rating">{{ '★'.repeat(im.rating) }}</em>
             <i v-if="im.fav" class="favmark">♥</i>
@@ -281,9 +349,10 @@ const masonryCols = computed(() => Math.max(2, Math.round((stageW.value - 40) / 
         </figure>
       </div>
       <!-- 自适应等高 -->
-      <div v-if="layout === 'justified' || (layout === 'auto' && smart?.kind === 'justified')" class="just">
+      <div v-if="layout === 'justified'" class="just">
         <div v-for="(row, ri) in justifiedRows" :key="ri" class="jrow" :style="{ height: row.h + 'px' }">
-          <figure v-for="im in row.items" :key="im.id" :class="{ sel: sel.has(im.id) }" @click="open(im)">
+          <figure v-for="im in row.items" :key="im.id" :class="{ sel: sel.has(im.id) }"
+                  @mouseenter="hoverId = im.id" @click="select(im)" @dblclick="open(im)">
             <button class="pick" :class="{ on: sel.has(im.id) }" @click.stop="toggleSel(im.id)">{{ sel.has(im.id) ? '✓' : '' }}</button>
             <img :src="`/api/thumb?id=${im.id}`" loading="lazy" alt="" />
           </figure>
@@ -291,7 +360,8 @@ const masonryCols = computed(() => Math.max(2, Math.round((stageW.value - 40) / 
       </div>
       <!-- 瀑布流 -->
       <div v-if="layout === 'masonry'" class="mason" :style="{ columnCount: masonryCols }">
-        <figure v-for="im in shown" :key="im.id" :class="{ sel: sel.has(im.id) }" @click="open(im)">
+        <figure v-for="im in shown" :key="im.id" :class="{ sel: sel.has(im.id) }"
+                @mouseenter="hoverId = im.id" @click="select(im)" @dblclick="open(im)">
           <button class="pick" :class="{ on: sel.has(im.id) }" @click.stop="toggleSel(im.id)">{{ sel.has(im.id) ? '✓' : '' }}</button>
           <img :src="`/api/thumb?id=${im.id}`" loading="lazy" alt="" />
           <figcaption class="mono">{{ im.w }}×{{ im.h }}</figcaption>
@@ -325,11 +395,7 @@ const masonryCols = computed(() => Math.max(2, Math.round((stageW.value - 40) / 
 .stage.list{padding:0;display:flex;flex-direction:column}
 .grid{display:grid;gap:10px;align-content:start}
 .grid figure{align-self:start}
-.grid.fitted{height:calc(100vh - 250px);align-content:stretch}
-.grid.fitted figure{align-self:stretch;display:grid;place-items:center;background:transparent;
-  box-shadow:none;padding:2px;min-height:0;min-width:0;overflow:hidden}
-.grid.fitted img{max-width:100%;max-height:100%;width:auto;height:auto;min-height:0;min-width:0;
-  box-shadow:0 8px 24px #0006}
+.grid figure img{width:100%;height:auto;display:block}
 .solo{display:grid;place-items:center;padding:8px 0}
 .solo figure{max-width:min(100%,1100px);background:transparent;box-shadow:none;cursor:zoom-in}
 .solo img{max-height:calc(100vh - 210px);width:auto;max-width:100%;display:block;
@@ -352,6 +418,13 @@ const masonryCols = computed(() => Math.max(2, Math.round((stageW.value - 40) / 
 .fseg button{border:0;background:transparent;padding:2px 8px;font-size:11px;color:var(--text-secondary);box-shadow:none}
 .fseg button.on{background:var(--bg-selected);color:var(--text-primary)}
 .filters .ghost.on{color:var(--accent)}
+.ratebar{position:absolute;left:0;right:0;bottom:0;display:flex;gap:0;justify-content:center;
+  padding:14px 4px 3px;background:linear-gradient(transparent,rgba(0,0,0,.7));opacity:0;
+  transition:opacity var(--dur) var(--ease)}
+figure:hover .ratebar{opacity:1}
+.st{font-size:11px;padding:0 1px;color:#9AA0AA;background:transparent;border:0;box-shadow:none;line-height:1}
+.st.on{color:var(--accent)}
+.st.x{font-size:10px;color:var(--text-group)}
 .pick{position:absolute;left:6px;top:6px;width:16px;height:16px;padding:0;font-size:11px;line-height:1;
   border-radius:3px;background:#000000a0;border:1px solid rgba(255,255,255,.25);color:var(--accent);z-index:2;
   opacity:0;transition:opacity var(--dur) var(--ease)}

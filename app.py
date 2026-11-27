@@ -128,7 +128,7 @@ def tasks(batch: int = 0, offset: int = 0, limit: int = 0):
 
 @app.get("/api/images")
 def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", ratio: str = "", q: str = "",
-           scope: str = "batch"):
+           scope: str = "batch", sort: str = ""):
     if scope == "all":
         rows = DB.q("SELECT i.*, t.name FROM images i LEFT JOIN tasks t ON t.id=i.task_id"
                     " ORDER BY i.id DESC LIMIT 1000")
@@ -150,6 +150,10 @@ def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", rati
     if q:
         ql = q.lower()
         rows = [r for r in rows if ql in (r.get("prompt") or "").lower() or ql in (r.get("name") or "").lower()]
+    if sort == "rating":
+        rows.sort(key=lambda r: (-(r.get("rating") or 0), -(r.get("id") or 0)))
+    elif sort == "fav":
+        rows.sort(key=lambda r: (-(r.get("fav") or 0), -(r.get("rating") or 0), -(r.get("id") or 0)))
     return {"items": rows}
 
 
@@ -410,6 +414,93 @@ def png_import(p: dict):
     return {"ok": True, "meta": meta, "patch": patch, "warn": warn, "applied": bool(apply_now and not warn)}
 
 
+@app.get("/api/image/detail")
+def image_detail(id: int):
+    """单张作品的可追溯详情：任务原始提示词 + 冻结快照 + 实际工作流 + 作品记录。"""
+    im = DB.q("SELECT i.*, t.name AS task_name, t.prompt AS task_prompt, t.neg AS task_neg,"
+              " t.snapshot AS task_snapshot, t.attempt_id, t.idx AS task_idx, t.batch_id AS tb"
+              " FROM images i LEFT JOIN tasks t ON t.id=i.task_id WHERE i.id=?", (id,), one=True)
+    if not im:
+        raise HTTPException(404, "作品不存在")
+    snap = {}
+    try:
+        snap = json.loads(im.get("task_snapshot") or im.get("snapshot") or "{}")
+    except Exception:
+        snap = {}
+    # 元数据（以 PNG 内为准，缺失则回落到快照）
+    file_meta = {}
+    try:
+        from PIL import Image as _I
+        with _I.open(im["path"]) as p0:
+            raw = (getattr(p0, "text", {}) or {}).get("krea_studio")
+            if raw:
+                file_meta = json.loads(raw).get("krea_studio", {})
+    except Exception as e:
+        file_meta = {"_read_error": str(e)}
+
+    raw_prompt = im.get("task_prompt") or file_meta.get("raw_prompt") or ""
+    final_prompt = snap.get("finalPrompt") or file_meta.get("final_prompt") or ""
+    prefix, suffix = snap.get("pre") or "", snap.get("post") or ""
+    trigger_added = ""
+    if raw_prompt and final_prompt and final_prompt != raw_prompt:
+        # 仅用于展示：final 去掉前后缀后与 raw 的差集就是注入的触发词
+        core_part = final_prompt
+        if prefix and core_part.startswith(prefix):
+            core_part = core_part[len(prefix):].lstrip(", ")
+        if suffix and core_part.endswith(suffix):
+            core_part = core_part[: -len(suffix)].rstrip(", ")
+        if core_part != raw_prompt and core_part.endswith(raw_prompt):
+            trigger_added = core_part[: -len(raw_prompt)].strip(", ")
+
+    detail = {
+        "image": {k: im.get(k) for k in ("id", "task_id", "batch_id", "w", "h", "seed", "path", "thumb",
+                                         "rating", "fav", "seconds", "created_at", "meta_ok")},
+        "task": {"id": im.get("task_id"), "name": im.get("task_name"), "idx": im.get("task_idx"),
+                 "attempt_id": im.get("attempt_id")},
+        "prompts": {
+            "raw": raw_prompt,
+            "negative": im.get("task_neg") or file_meta.get("negative") or snap.get("negative") or "",
+            "prefix": prefix,
+            "suffix": suffix,
+            "trigger": trigger_added or file_meta.get("trigger") or "",
+            "final": final_prompt or raw_prompt,
+        },
+        "params": {
+            "unet": snap.get("unet"), "clip": snap.get("clip"), "vae": snap.get("vae"),
+            "steps": snap.get("steps"), "cfg": snap.get("cfg"), "denoise": snap.get("denoise"),
+            "sampler": snap.get("sampler"), "scheduler": snap.get("scheduler"),
+            "up": snap.get("up"), "upSteps": snap.get("upSteps"), "upDen": snap.get("upDen"),
+            "upCfg": snap.get("upCfg"), "upSampler": snap.get("upSampler"), "upScheduler": snap.get("upScheduler"),
+            "pxScale": snap.get("pxScale"), "bw": snap.get("bw"), "bh": snap.get("bh"),
+            "fw": snap.get("fw"), "fh": snap.get("fh"), "ratio": snap.get("ratio"),
+            "vramPolicy": snap.get("vramPolicy"),
+        },
+        "loras": snap.get("loras") or file_meta.get("loras") or [],
+        "workflow": snap.get("workflow") or {},
+        "meta_ok": im.get("meta_ok"),
+        "missing": sorted([k for k, v in {
+            "unet": snap.get("unet"), "steps": snap.get("steps"), "sampler": snap.get("sampler"),
+            "seed": im.get("seed"), "final_prompt": final_prompt,
+        }.items() if v in (None, "", 0)]),
+    }
+    return detail
+
+
+@app.post("/api/images/rate")
+def images_rate(p: dict):
+    """批量评分 / 收藏：rating 0–5，fav true/false。"""
+    ids = [int(x) for x in (p.get("ids") or [])]
+    if not ids:
+        raise HTTPException(400, "未选择作品")
+    qs = ",".join("?" * len(ids))
+    if "rating" in p:
+        r = max(0, min(5, int(p["rating"])))
+        DB.x(f"UPDATE images SET rating=? WHERE id IN ({qs})", (r, *ids))
+    if "fav" in p:
+        DB.x(f"UPDATE images SET fav=? WHERE id IN ({qs})", (1 if p["fav"] else 0, *ids))
+    return ok(count=len(ids))
+
+
 @app.post("/api/image/reuse")
 def image_reuse(p: dict):
     """一键参数复用：把该图的快照写回批次（或全局）设置。"""
@@ -431,6 +522,20 @@ def image_reuse(p: dict):
         DB.x("UPDATE batches SET overrides=?, updated_at=? WHERE id=?",
              (json.dumps(data, ensure_ascii=False), now(), im["batch_id"]))
     return ok(applied=patch)
+
+
+@app.get("/api/config/export")
+def config_export():
+    return {"settings": DB.get_settings(), "exported_at": now(), "app": "krea-studio-2.0"}
+
+
+@app.post("/api/config/import")
+def config_import(p: dict):
+    st = p.get("settings") or {}
+    if not isinstance(st, dict) or not st:
+        raise HTTPException(400, "配置为空")
+    DB.set_settings(st)
+    return ok(applied=len(st))
 
 
 @app.get("/api/capabilities")

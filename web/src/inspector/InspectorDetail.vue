@@ -1,0 +1,212 @@
+<script setup lang="ts">
+// 作品详情：完整提示词 + 实际参数 + 二次创作动作（只读历史，改动生成新任务）
+import { computed, onMounted, ref, watch } from 'vue'
+import Icon from '../components/Icon.vue'
+import { S, say, refresh } from '../stores/useApp'
+import { api } from '../api'
+
+const d = ref<any>(null)
+const showRaw = ref(false)
+const msg = ref('')
+
+async function load() {
+  if (!S.detailId) { d.value = null; return }
+  try {
+    d.value = await api.imageDetail(S.detailId)
+  } catch (e: any) { msg.value = '读取失败：' + e.message }
+}
+onMounted(load)
+watch(() => S.detailId, load)
+
+const p = computed(() => d.value?.prompts || {})
+const pr = computed(() => d.value?.params || {})
+const loras = computed(() => (d.value?.loras || []) as any[])
+const star = computed(() => d.value?.image?.rating || 0)
+
+async function copy(text: string, label: string) {
+  try { await navigator.clipboard.writeText(text || ''); say(`已复制${label}`) } catch { say('复制失败（浏览器限制）') }
+}
+function allParams() {
+  const x = { ...pr.value, loras: loras.value, seed: d.value?.image?.seed,
+              size: [d.value?.image?.w, d.value?.image?.h] }
+  copy(JSON.stringify(x, null, 2), '全部参数')
+}
+async function regen(same: boolean) {
+  try {
+    const r = await api.regen(S.detailId, same ? 'same' : 'new', S.batch)
+    say(same ? `已创建同参同 Seed 任务 #${r.task}` : `已创建换 Seed 任务 #${r.task}（seed ${r.seed}）`)
+    await refresh()
+  } catch (e: any) { say('创建失败：' + e.message) }
+}
+async function rate(n: number) {
+  await api.rate(S.detailId, { rating: n })
+  if (d.value) d.value.image.rating = n
+  await refresh()
+  say(`已评为 ${n} 星`)
+}
+async function toggleFav() {
+  const next = !(d.value?.image?.fav)
+  await api.rate(S.detailId, { fav: next })
+  if (d.value) d.value.image.fav = next ? 1 : 0
+  await refresh()
+}
+async function openFile() {
+  try { await api.openPath(d.value?.image?.path); } catch (e: any) { say('打开失败：' + e.message) }
+}
+function exportWf() {
+  const blob = new Blob([JSON.stringify(d.value?.workflow || {}, null, 2)], { type: 'application/json' })
+  const a = document.createElement('a')
+  a.href = URL.createObjectURL(blob); a.download = `workflow_${S.detailId}.json`; a.click()
+  URL.revokeObjectURL(a.href)
+}
+async function savePreset() {
+  try {
+    await api.saveCombo(`作品${S.detailId} 参数`)
+    say('已保存为预设组合')
+  } catch (e: any) { say('保存失败：' + e.message) }
+}
+async function editPrompt() {
+  const t = prompt('编辑提示词后生成新任务', p.value.final || '')
+  if (!t) return
+  const r = await api.importText(S.batch, `001 · 二次创作_${S.detailId}\n建议比例：${pr.value.ratio || '2:3'}
+POSITIVE PROMPT
+${t}
+NEGATIVE PROMPT
+${p.value.negative || ''}`)
+  say(`已创建 ${r.added} 个任务，可在当前批次调整参数后生成`)
+  await refresh()
+}
+</script>
+
+<template>
+  <div class="dt scroll">
+    <div class="hd">
+      <b class="mono">#{{ S.detailId }}</b>
+      <span class="mono dim">{{ d?.image?.w }}×{{ d?.image?.h }} · S:{{ d?.image?.seed }}</span>
+      <div class="grow"></div>
+      <button class="ghost tiny" :class="{ on: d?.image?.fav }" title="收藏" @click="toggleFav">
+        <Icon n="heart" :s="13" />
+      </button>
+      <button class="ghost tiny" @click="S.inspMode = 'config'">返回配置</button>
+    </div>
+
+    <div v-if="msg" class="warn mono">{{ msg }}</div>
+
+    <template v-if="d">
+      <!-- 星级 -->
+      <div class="stars">
+        <button v-for="n in 5" :key="n" class="ghost star" :class="{ on: n <= star }" @click="rate(n)">★</button>
+        <button class="ghost tiny" @click="rate(0)">清除</button>
+        <span class="mono dim">数字键 1–5 评分，0 清除</span>
+      </div>
+
+      <!-- 最终提示词（默认展开）；原始/前后缀/触发词可展开 -->
+      <section>
+        <div class="grp">
+          最终生效提示词
+          <div class="grow"></div>
+          <button class="ghost tiny" @click="copy(p.final, '最终提示词')">复制</button>
+        </div>
+        <div class="prompt mono">{{ p.final || '未记录' }}</div>
+
+        <button class="ghost tiny more" @click="showRaw = !showRaw">{{ showRaw ? '收起组成' : '查看原始提示词与组成' }}</button>
+        <div v-if="showRaw" class="compose">
+          <div class="row"><span class="k">原始提示词</span>
+            <div class="v mono">{{ p.raw || '未记录' }}<button class="ghost tiny" @click="copy(p.raw, '原始提示词')">复制</button></div></div>
+          <div class="row"><span class="k">统一前缀</span><div class="v mono">{{ p.prefix || '—' }}</div></div>
+          <div class="row"><span class="k">统一后缀</span><div class="v mono">{{ p.suffix || '—' }}</div></div>
+          <div class="row"><span class="k">LoRA 触发词</span><div class="v mono">{{ p.trigger || '—' }}</div></div>
+          <div class="row"><span class="k">反向提示词</span>
+            <div class="v mono">{{ p.negative || '—' }}<button class="ghost tiny" @click="copy(p.negative, '反向提示词')">复制</button></div></div>
+        </div>
+      </section>
+
+      <!-- LoRA 实际组合 -->
+      <section>
+        <div class="grp">实际 LoRA（按挂载顺序）</div>
+        <div v-if="loras.length" class="loras">
+          <div v-for="(l, i) in loras" :key="l.name + i" class="lrow2">
+            <span class="mono idx">{{ i + 1 }}</span>
+            <span class="nm">{{ S.notes[l.name]?.zh || l.name }}</span>
+            <span class="mono w">M {{ l.weight }}</span>
+            <span v-if="l.clipWeight" class="mono w dim">C {{ l.clipWeight }}</span>
+          </div>
+        </div>
+        <div v-else class="dim mono">未使用 LoRA</div>
+      </section>
+
+      <!-- 核心参数 -->
+      <section>
+        <div class="grp">生成参数</div>
+        <div class="grid">
+          <span>模型</span><b class="mono">{{ pr.unet || '未记录' }}</b>
+          <span>Seed</span><b class="mono">{{ d.image.seed ?? '未记录' }}</b>
+          <span>采样</span><b class="mono">{{ pr.sampler || '—' }} / {{ pr.scheduler || '—' }}</b>
+          <span>Steps / CFG</span><b class="mono">{{ pr.steps ?? '—' }} / {{ pr.cfg ?? '—' }}</b>
+          <span>denoise</span><b class="mono">{{ pr.denoise ?? '—' }}</b>
+          <span>基础尺寸</span><b class="mono">{{ pr.bw ?? '—' }}×{{ pr.bh ?? '—' }} · {{ pr.ratio || '—' }}</b>
+          <span>放大</span><b class="mono">×{{ pr.up ?? 1 }} · 二段 {{ pr.upSteps ?? '—' }} 步 / den {{ pr.upDen ?? '—' }} / cfg {{ pr.upCfg ?? '—' }}</b>
+          <span>输出</span><b class="mono">{{ d.image.w }}×{{ d.image.h }}</b>
+          <span>耗时</span><b class="mono">{{ d.image.seconds ?? '—' }} s</b>
+          <span>文件</span><b class="mono ell" :title="d.image.path">{{ d.image.path || '未记录' }}</b>
+        </div>
+        <div v-if="d.missing?.length" class="warn mono small">未记录字段：{{ d.missing.join('、') }}</div>
+      </section>
+
+      <!-- 二次创作 -->
+      <section>
+        <div class="grp">二次创作</div>
+        <div class="acts">
+          <button @click="copy(p.final, '最终提示词')">复制提示词</button>
+          <button @click="allParams">复制全部参数</button>
+          <button @click="regen(true)">同参同 Seed</button>
+          <button class="primary" @click="regen(false)">同参换 Seed</button>
+        </div>
+        <div class="acts" style="margin-top:6px">
+          <button @click="editPrompt">编辑提示词生成</button>
+          <button @click="savePreset">存为预设</button>
+          <button @click="exportWf">导出工作流</button>
+          <button @click="openFile">打开文件位置</button>
+        </div>
+      </section>
+    </template>
+
+    <div v-else class="empty">点击任意作品查看完整生成信息</div>
+  </div>
+</template>
+
+<style scoped>
+.dt{display:flex;flex-direction:column;min-height:0}
+.hd{display:flex;align-items:center;gap:8px;padding:9px 12px;border-bottom:1px solid var(--border-subtle)}
+.grow{flex:1}
+.dim{color:var(--text-group)}
+.tiny{padding:0 6px;font-size:10px;line-height:18px;background:transparent;border-color:var(--border-subtle);box-shadow:none}
+.tiny.on{color:var(--accent);border-color:rgba(210,245,120,.4)}
+.stars{display:flex;align-items:center;gap:2px;padding:8px 12px;border-bottom:1px solid var(--border-subtle)}
+.star{font-size:14px;padding:0 2px;color:var(--text-group);background:transparent;border:0;box-shadow:none}
+.star.on{color:var(--accent)}
+section{border-bottom:1px solid var(--border-subtle);padding:10px 12px}
+.grp{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-group);
+  letter-spacing:.06em;text-transform:uppercase;margin-bottom:6px}
+.prompt{font-size:12px;line-height:1.55;color:var(--text-primary);max-height:180px;overflow:auto;
+  white-space:pre-wrap;word-break:break-word;background:var(--bg-input);border:1px solid var(--border-subtle);
+  border-radius:var(--r-sm);padding:8px}
+.more{margin-top:6px}
+.compose{margin-top:8px;display:flex;flex-direction:column;gap:6px}
+.row{display:grid;grid-template-columns:84px 1fr;gap:6px;font-size:11px}
+.k{color:var(--text-group)}
+.v{color:var(--text-secondary);word-break:break-word}
+.loras{display:flex;flex-direction:column;gap:4px}
+.lrow2{display:grid;grid-template-columns:16px 1fr auto auto;gap:8px;align-items:center;font-size:11.5px}
+.idx{color:var(--text-group)}
+.w{color:var(--text-primary)}
+.grid{display:grid;grid-template-columns:76px 1fr;gap:4px 8px;font-size:11.5px}
+.grid span{color:var(--text-group)}
+.grid b{font-weight:500;color:var(--text-primary);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.acts{display:flex;gap:6px;flex-wrap:wrap}
+.acts button{font-size:11.5px;padding:4px 8px}
+.warn{color:var(--warning);padding:6px 12px}
+.small{font-size:10.5px}
+.empty{padding:30px 12px;text-align:center;color:var(--text-group);font-size:12px}
+.ell{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+</style>

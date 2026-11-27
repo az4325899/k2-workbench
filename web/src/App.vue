@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted } from 'vue'
+import { onMounted, onUnmounted, watch } from 'vue'
 import TopBar from './shell/TopBar.vue'
 import NavRail from './shell/NavRail.vue'
 import StatusBar from './shell/StatusBar.vue'
 import ProjectPanel from './workspaces/ProjectPanel.vue'
 import Canvas from './workspaces/Canvas.vue'
 import Inspector from './inspector/Inspector.vue'
+import InspectorDetail from './inspector/InspectorDetail.vue'
 import ImportDrawer from './components/ImportDrawer.vue'
 import LoraPicker from './components/LoraPicker.vue'
 import LoraWorkspace from './workspaces/LoraWorkspace.vue'
@@ -19,6 +20,7 @@ import { connectWS, setClientId } from './stores/useProgress'
 import { ref } from 'vue'
 const wide = ref(true)
 const pal = ref(false)
+watch(() => S.ws, (v: string) => localStorage.setItem('ks_lastWs', v))
 
 let timer: number | undefined
 
@@ -26,6 +28,8 @@ onMounted(async () => {
   try { await boot() } catch (e: any) { console.error(e); S.log.push('启动失败：' + e.message) }
   timer = window.setInterval(pullState, 3000)
   try { S.caps = await api.caps() as any } catch { /* 离线也继续 */ }
+  const lastWs = localStorage.getItem('ks_lastWs')
+  if (lastWs && ['work', 'lora', 'matrix', 'queue'].includes(lastWs)) S.ws = lastWs as any
   if (S.stat.client_id) setClientId(S.stat.client_id)
   connectWS()
   // 窄视口自动折叠左侧项目栏（方案 §2.2）
@@ -173,7 +177,8 @@ function startDrag(which: 'left' | 'right', e: PointerEvent) {
     <MatrixWorkspace v-else />
     <template v-if="S.ws === 'work'">
       <div class="rz rz-r" @pointerdown="startDrag('right', $event)"></div>
-      <Inspector />
+      <InspectorDetail v-if="S.inspMode === 'detail' && S.detailId" />
+      <Inspector v-else />
     </template>
     <StatusBar />
   </div>
