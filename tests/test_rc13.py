@@ -80,3 +80,61 @@ def test_config_export_import_roundtrip(env):
     data["settings"]["steps"] = 11
     app_mod.config_import({"settings": data["settings"]})
     assert db.get_settings()["steps"] == 11
+
+
+def test_delete_batch_keep_images_still_browsable(env):
+    """删除批次（keep 模式）后：作品记录保留、仍可列出、详情可读。"""
+    db, out = env
+    bid, tid, iid = _seed_image(db, out)
+    r = app_mod.del_batch({"id": bid, "mode": "keep"})
+    assert r["ok"]
+    assert db.q("SELECT batch_id FROM images WHERE id=?", (iid,), one=True)["batch_id"] == 0
+    items = app_mod.images(0, scope="all")["items"]
+    assert any(x["id"] == iid for x in items)
+    d = app_mod.image_detail(iid)
+    assert d["prompts"]["final"].startswith("trigger")
+    assert d["image"]["seed"] == 12345
+
+
+def test_delete_batch_files_mode_removes(env):
+    db, out = env
+    bid, tid, iid = _seed_image(db, out)
+    path = db.q("SELECT path FROM images WHERE id=?", (iid,), one=True)["path"]
+    app_mod.del_batch({"id": bid, "mode": "files"})
+    assert db.q("SELECT COUNT(*) n FROM images WHERE id=?", (iid,), one=True)["n"] == 0
+    assert not Path(path).exists()
+
+
+def test_set_param_writes_effective_layer(env):
+    """显示什么就写什么：批次有覆盖时写批次，否则写全局。"""
+    db, out = env
+    bid, tid, iid = _seed_image(db, out)
+    r = app_mod.set_param({"key": "sampler", "value": "dpmpp_2m", "scope": "global", "batch": bid})
+    assert r["layer"] == "global" and r["effective"] == "dpmpp_2m"
+    db.x("UPDATE batches SET overrides=? WHERE id=?", (json.dumps({"sampler": "er_sde"}), bid))
+    r2 = app_mod.set_param({"key": "sampler", "value": "heun", "scope": "global", "batch": bid})
+    assert r2["layer"] == "batch" and r2["effective"] == "heun"
+    assert json.loads(db.q("SELECT overrides FROM batches WHERE id=?", (bid,), one=True)["overrides"])["sampler"] == "heun"
+
+
+def test_delete_tasks_guard(env):
+    """可删未执行任务；运行中的任务拒绝删除。"""
+    from fastapi.testclient import TestClient
+    db, out = env
+    bid, tid, iid = _seed_image(db, out)
+    t2 = db.x("INSERT INTO tasks(batch_id,idx,name,prompt,status,created_at) VALUES(?,1,'x','p','pending',0)", (bid,))
+    t3 = db.x("INSERT INTO tasks(batch_id,idx,name,prompt,status,created_at) VALUES(?,2,'y','p','running',0)", (bid,))
+    client = TestClient(app_mod.app)
+    assert client.post("/api/tasks/delete", json={"ids": [t2]}).status_code == 200
+    assert db.q("SELECT COUNT(*) n FROM tasks WHERE id=?", (t2,), one=True)["n"] == 0
+    assert client.post("/api/tasks/delete", json={"ids": [t3]}).status_code == 409
+
+
+def test_capabilities_prefers_live(env, monkeypatch, tmp_path):
+    """在线时返回实时数据，不再标 stale。"""
+    monkeypatch.setattr(core, "CAP_FILE", str(tmp_path / "cap.json"))
+    live = {"KSampler": {"input": {"required": {
+        "sampler_name": [["euler", "dpmpp_2m"]], "scheduler": [["simple", "karras"]]}}}}
+    monkeypatch.setattr(core, "comfy", lambda *a, **k: live)
+    c = core.capabilities()
+    assert c["stale"] is False and "dpmpp_2m" in c["samplers"]

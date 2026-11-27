@@ -124,8 +124,9 @@ const est = computed(() => S.tasks.filter(t => ['pending', 'draft'].includes(t.s
 
 async function gen() {
   try {
-    const r = await api.run(S.batch)
-    say(r.ok ? `开始生成（${est.value} 张待跑）` : '无法开始：' + r.error)
+    const ids = [...S.selTasks]
+    const r = await api.run(S.batch, ids.length ? ids : undefined)
+    say(r.ok ? (ids.length ? `开始生成选中的 ${ids.length} 个任务` : `开始生成（${est.value} 张待跑）`) : '无法开始：' + r.error)
   } catch (e: any) { say('生成失败：' + e.message) }
 }
 async function applyPreset(n: string) {

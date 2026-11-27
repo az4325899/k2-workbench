@@ -1,10 +1,44 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import type { Task } from '../api'
-import { S, onSelectionChanged } from '../stores/useApp'
+import { S, onSelectionChanged, say, refresh, pullState } from '../stores/useApp'
+import { api } from '../api'
 
 const props = defineProps<{ tasks: Task[] }>()
 const emit = defineEmits<{ (e: 'retry', id: number): void; (e: 'resave', id: number): void }>()
+const DELETABLE = ['pending', 'draft', 'failed', 'interrupted', 'save_failed', 'cancelled', 'recovery_required']
+
+async function delSelected() {
+  const ids = [...S.selTasks]
+  if (!ids.length) return say('先勾选任务')
+  try {
+    await api.deleteTasks(ids)
+    S.selTasks.clear()
+    say(`已删除 ${ids.length} 个任务`)
+    await refresh()
+  } catch (e: any) { say('删除失败：' + e.message) }
+}
+async function delOne(id: number) {
+  try {
+    await api.deleteTasks([id])
+    S.selTasks.delete(id)
+    say('已删除任务 #' + id)
+    await refresh()
+  } catch (e: any) { say('删除失败：' + e.message) }
+}
+async function runSelected() {
+  const ids = [...S.selTasks]
+  if (!ids.length) return say('先勾选要生成的任务')
+  try {
+    await api.pause().catch(() => {})
+    const r = await api.run(S.batch, ids)
+    say(r.ok ? `开始生成选中的 ${ids.length} 个任务（其余保持暂停）` : '无法开始：' + (r.error || ''))
+    await pullState()
+  } catch (e: any) { say('开始失败：' + e.message) }
+}
+async function pauseAll() {
+  try { await api.pause(); say('已暂停派发（当前那张会跑完）'); await pullState() } catch (e: any) { say('暂停失败：' + e.message) }
+}
 
 const ROW = 34
 const body = ref<HTMLElement | null>(null)
@@ -67,19 +101,30 @@ const ST: Record<string, string> = {
                     @click="emit('resave', t.id)">补存</button>
             <button v-else-if="['failed', 'interrupted', 'recovery_required'].includes(t.status)"
                     class="ghost mini" @click="emit('retry', t.id)">重试</button>
+            <button v-if="DELETABLE.includes(t.status)" class="ghost mini danger" title="删除任务记录"
+                    @click="delOne(t.id)">删</button>
           </span>
         </div>
       </div>
       <div v-if="!total" class="empty">这个批次还没有任务</div>
     </div>
     <div class="foot mono">
-      共 {{ total }} 条 · 当前渲染 {{ end - start }} 行 DOM
+      <div class="tools">
+        <button class="ghost tiny" @click="pauseAll">暂停全部</button>
+        <button class="ghost tiny" :disabled="!S.selTasks.size" @click="runSelected">开始选中</button>
+        <button class="ghost tiny danger" :disabled="!S.selTasks.size" @click="delSelected">删除选中</button>
+      </div>
+      <span>共 {{ total }} 条 · 渲染 {{ end - start }} 行</span>
     </div>
   </div>
 </template>
 
 <style scoped>
 .wrap{height:100%;display:flex;flex-direction:column;min-height:0}
+.foot{display:flex;align-items:center;gap:10px;justify-content:space-between}
+.tools{display:flex;gap:4px;align-items:center}
+.tiny{padding:0 6px;font-size:10.5px;line-height:18px;background:transparent;border-color:var(--border-subtle);box-shadow:none}
+.danger{color:var(--danger)}
 .head,.row{display:grid;grid-template-columns:26px 46px 170px minmax(0,1fr) 60px 88px 140px 56px;
   gap:8px;align-items:center}
 .head{padding:7px 12px;font-size:11px;color:var(--text-group);border-bottom:1px solid var(--border-subtle);

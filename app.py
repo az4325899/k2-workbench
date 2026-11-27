@@ -524,6 +524,46 @@ def image_reuse(p: dict):
     return ok(applied=patch)
 
 
+@app.post("/api/param")
+def set_param(p: dict):
+    """写入单个参数，自动选择层：任务 > 批次覆盖 > 全局，保证「看到什么就改什么」。"""
+    k = (p.get("key") or "").strip()
+    if not k:
+        raise HTTPException(400, "缺少参数名")
+    v = p.get("value")
+    scope = p.get("scope") or "global"
+    bid = int(p.get("batch") or 0)
+    ids = [int(x) for x in (p.get("ids") or [])]
+    layer = "global"
+    if scope == "task" and ids:
+        DB.x(f"UPDATE tasks SET overrides=json_set(COALESCE(overrides,'{{}}'),'$.{k}',json(?)) "
+             f"WHERE id IN ({','.join('?'*len(ids))})",
+             (json.dumps(v, ensure_ascii=False), *ids))
+        layer = "task"
+    elif scope == "batch" and bid:
+        cur = DB.q("SELECT overrides FROM batches WHERE id=?", (bid,), one=True)
+        data = json.loads(cur["overrides"]) if cur and cur.get("overrides") else {}
+        data[k] = v
+        DB.x("UPDATE batches SET overrides=?, updated_at=? WHERE id=?",
+             (json.dumps(data, ensure_ascii=False), now(), bid))
+        layer = "batch"
+    else:
+        ov = {}
+        if bid:
+            cur = DB.q("SELECT overrides FROM batches WHERE id=?", (bid,), one=True)
+            ov = json.loads(cur["overrides"]) if cur and cur.get("overrides") else {}
+        if k in ov and bid:
+            ov[k] = v
+            DB.x("UPDATE batches SET overrides=?, updated_at=? WHERE id=?",
+                 (json.dumps(ov, ensure_ascii=False), now(), bid))
+            layer = "batch"
+        else:
+            DB.set_settings({k: v})
+            layer = "global"
+    eff = core.effective_settings(bid, None)
+    return {"ok": True, "layer": layer, "effective": eff.get(k)}
+
+
 @app.get("/api/config/export")
 def config_export():
     return {"settings": DB.get_settings(), "exported_at": now(), "app": "krea-studio-2.0"}
@@ -822,7 +862,11 @@ def del_batch(p: dict):
                 except Exception:
                     pass
     with DB.lock, DB.conn() as c:
-        c.execute("DELETE FROM images WHERE batch_id=?", (bid,))
+        if mode == "files":
+            c.execute("DELETE FROM images WHERE batch_id=?", (bid,))
+        else:
+            # 保留作品：保留 images 行（含 prompt/snapshot），只断开批次关联，仍可在「全部作品」浏览
+            c.execute("UPDATE images SET batch_id=0 WHERE batch_id=?", (bid,))
         c.execute("DELETE FROM tasks WHERE batch_id=?", (bid,))
         c.execute("DELETE FROM matrices WHERE batch_id=?", (bid,))
         c.execute("DELETE FROM batches WHERE id=?", (bid,))

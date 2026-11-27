@@ -241,8 +241,8 @@ const masonryCols = computed(() => Math.max(2, Math.round((stageW.value - 40) / 
   <main class="canvas">
     <div class="bar">
       <div class="segv">
-        <button :class="{ on: S.view === 'grid' }" title="作品" @click="S.view = 'grid'"><Icon n="grid" :s="14" /></button>
-        <button :class="{ on: S.view === 'list' }" title="任务" @click="S.view = 'list'"><Icon n="list" :s="14" /></button>
+        <button :class="{ on: S.view === 'grid' }" title="作品视图" @click="S.view = 'grid'">作品</button>
+        <button :class="{ on: S.view === 'list' }" title="任务列表" @click="S.view = 'list'">任务</button>
       </div>
       <div v-if="S.view === 'grid'" class="segv">
         <button :class="{ on: layout === 'auto' }" title="自动（按数量适应）" @click="layout = 'auto'">自动</button>

@@ -611,18 +611,13 @@ CAP_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "cap
 
 def capabilities(force: bool = False) -> dict:
     """从 ComfyUI object_info 读取真实可用的采样器/调度器；断线时用上次成功缓存并标记。"""
+    cached = None
     if not force:
         try:
             with open(CAP_FILE, encoding="utf-8") as f:
                 cached = json.load(f)
         except Exception:
             cached = None
-    else:
-        cached = None
-    if cached:
-        cached["stale"] = True          # 缓存值：调用方需标记「离线缓存」
-        cached["source"] = "cache"
-        return cached
     try:
         info = comfy("/object_info", timeout=15)
         ks = info["KSampler"]["input"]["required"]
@@ -641,6 +636,9 @@ def capabilities(force: bool = False) -> dict:
             json.dump(out, f, ensure_ascii=False)
         return out
     except Exception as e:
+        if cached:
+            cached.update({"stale": True, "source": "cache", "error": str(e)})
+            return cached
         try:
             with open(CAP_FILE, encoding="utf-8") as f:
                 old = json.load(f)

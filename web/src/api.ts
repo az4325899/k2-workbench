@@ -47,6 +47,8 @@ export const api = {
   rateMany: (ids: number[], patch: { rating?: number; fav?: boolean }) =>
     j<{ count: number }>('/api/images/rate', { ids, ...patch }),
   saveCombo: (name: string) => j('/api/combo/save', { name }),
+  setParam: (key: string, value: any, opts: { scope?: string; batch?: number; ids?: number[] } = {}) =>
+    j<{ layer: string; effective: any }>('/api/param', { key, value, ...opts }),
   configExport: () => j<any>('/api/config/export'),
   configImport: (settings: Settings) => j('/api/config/import', { settings }),
   reuse: (id: number, scope: 'batch' | 'global' = 'batch') =>
@@ -66,7 +68,7 @@ export const api = {
   renameBatch: (id: number, name: string) => j('/api/batch/rename', { id, name }),
   delBatch: (id: number) => j('/api/batch/delete', { id }),
   settings: (patch: Settings) => j('/api/settings', patch),
-  run: (batch: number) => j<{ ok: boolean; error?: string }>('/api/run', { batch }),
+  run: (batch: number, ids?: number[]) => j<{ ok: boolean; error?: string }>('/api/run', { batch, ids }),
   pause: () => j('/api/pause', {}),
   resume: () => j('/api/resume', {}),
   stop: (interrupt = false) => j<{ note?: string }>('/api/stop', { interrupt }),
@@ -75,6 +77,7 @@ export const api = {
   retry: (id: number, batch: number) => j('/api/task/retry', { id, batch }),
   resave: (id: number) => j<{ saved: number }>('/api/task/resave', { id }),
   retryBatch: (ids: number[]) => j('/api/retry', { ids }),
+  deleteTasks: (ids: number[]) => j('/api/tasks/delete', { ids }),
   openPath: (path: string) => j('/api/open', { path }),
   caps: (force = 0) => j<{ samplers: string[]; schedulers: string[]; samplers_advanced: string[]; schedulers_advanced: string[]; stale: boolean; fetched_at: number }>('/api/capabilities?force=' + force),
   copyBatch: (id: number) => j<{ id: number; tasks: number }>('/api/batch/copy', { id }),

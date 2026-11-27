@@ -78,21 +78,14 @@ export async function loadScope() {
 /** 写参数：尊重作用域；若当前是全局但该字段已被批次覆盖，则写到批次层（否则用户看不到变化） */
 export async function writeSetting(k: string, v: any) {
   try {
-    const batchOverridden = !!(S.scopeData?.batch && k in (S.scopeData.batch as any))
-    if (S.scope === 'global' && batchOverridden && S.batch) {
-      await api.batchOverrides(S.batch, { [k]: v })
-      say(`「${k}」已按批次覆盖写入（该字段当前被批次覆盖）`)
-      await loadScope()
-      return
-    }
-    if (S.scope === 'batch' && S.batch) {
-      await api.batchOverrides(S.batch, { [k]: v })
-    } else if (S.scope === 'task' && S.selTasks.size) {
-      await api.taskOverrides([...S.selTasks], { [k]: v })
-    } else {
-      await api.settings({ [k]: v })
-    }
+    const r = await api.setParam(k, v, {
+      scope: S.scope, batch: S.batch, ids: [...S.selTasks],
+    })
+    if (r.layer === 'global') (S.settings as any)[k] = v
     await loadScope()
+    if (r.layer === 'batch' && S.scope === 'global') {
+      say(`「${k}」已写入批次覆盖（该字段当前由批次覆盖）`)
+    }
   } catch (e: any) { say('写入参数失败：' + e.message) }
 }
 
