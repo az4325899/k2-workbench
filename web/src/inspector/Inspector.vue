@@ -1,11 +1,12 @@
 <script setup lang="ts">
 // 属性检查器：模型感知参数控件 / 可搜索采样器 / LoRA 栈 / 三层作用域
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import Seg from '../components/Seg.vue'
 import ParamField from '../components/ParamField.vue'
 import RangeField from '../components/RangeField.vue'
 import SearchSelect from '../components/SearchSelect.vue'
 import LoraStack from './LoraStack.vue'
+import WorkflowPanel from '../components/WorkflowPanel.vue'
 import { S, writeSetting, say, refresh, loadScope } from '../stores/useApp'
 import { api } from '../api'
 
@@ -15,6 +16,7 @@ const scopeOpts = computed(() => [
   { v: 'task', t: `任务${S.selTasks.size ? '(' + S.selTasks.size + ')' : ''}` },
 ])
 
+const wfOpen = ref(false)
 const eff = (k: string) => {
   const d = S.scopeData
   if (d && d.effective && k in d.effective) return d.effective[k]
@@ -162,6 +164,10 @@ async function applyPreset(n: string) {
           <SearchSelect :model-value="String(eff('clip') || '')" :options="S.models.clip" ckey="clip"
                         :labels="KNOWN" @update:model-value="(v: string) => put('clip', v)" />
         </div>
+        <div class="row" style="margin-top:8px">
+          <button class="ghost tiny" @click="wfOpen = true">读取工作流…</button>
+          <span class="hint">从 ComfyUI 工作流提取参数</span>
+        </div>
         <div class="field" style="margin-top:10px">
           <label class="lbl">VAE</label>
           <SearchSelect :model-value="String(eff('vae') || '')" :options="S.models.vae" ckey="vae"
@@ -178,7 +184,8 @@ async function applyPreset(n: string) {
              @update:model-value="(v: string) => put('loraMode', v)" />
 
         <div v-if="eff('loraMode') === 'fixed'" style="margin-top:8px">
-          <LoraStack @add="S.picker = true" />
+          <LoraStack :list="(eff('loraFixed') || []) as any[]"
+                     @commit="(v: any[]) => put('loraFixed', v)" @add="S.picker = true" />
         </div>
 
         <div v-else-if="['random', 'custom_pool'].includes(eff('loraMode'))" style="margin-top:8px">
@@ -305,6 +312,8 @@ async function applyPreset(n: string) {
         </div>
       </div>
     </section>
+
+    <WorkflowPanel v-if="wfOpen" @close="wfOpen = false" />
 
     <div class="genbar">
       <div class="est"><span class="mono">待生成</span><b class="mono">{{ est }}</b><span class="mono">张</span></div>

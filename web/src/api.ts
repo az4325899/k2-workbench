@@ -47,6 +47,16 @@ export const api = {
   rateMany: (ids: number[], patch: { rating?: number; fav?: boolean }) =>
     j<{ count: number }>('/api/images/rate', { ids, ...patch }),
   saveCombo: (name: string) => j('/api/combo/save', { name }),
+  compose: (batch: number, prompt: string, neg: string, count: number, ratio = '') =>
+    j<{ ok: boolean; tasks: number[]; count: number; appended?: number; error?: string }>(
+      '/api/compose', { batch, prompt, neg, count, ratio }),
+  deleteImages: (ids: number[], mode: 'trash' | 'record' | 'purge' = 'trash') =>
+    j<{ deleted: number; trashed: number; purged: number; failed: any[] }>('/api/image/delete', { ids, mode }),
+  restoreImages: (ids: number[]) => j<{ restored: number; failed: any[] }>('/api/image/restore', { ids }),
+  trashList: () => j<{ items: any[] }>('/api/trash'),
+  workflows: () => j<{ items: any[]; dirs: string[] }>('/api/workflows'),
+  workflowParse: (body: { path?: string; json?: any }) => j<any>('/api/workflow/parse', body),
+  workflowApply: (body: any) => j<any>('/api/workflow/apply', body),
   setParam: (key: string, value: any, opts: { scope?: string; batch?: number; ids?: number[] } = {}) =>
     j<{ layer: string; effective: any }>('/api/param', { key, value, ...opts }),
   configExport: () => j<any>('/api/config/export'),

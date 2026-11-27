@@ -168,6 +168,9 @@ class DBH:
               id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER, attempt_id TEXT UNIQUE,
               prompt_id TEXT, started_at INTEGER, finished_at INTEGER,
               status TEXT, error TEXT, seconds REAL, workflow TEXT, client_id TEXT);
+            CREATE TABLE IF NOT EXISTS image_trash(
+              id INTEGER PRIMARY KEY AUTOINCREMENT, image_id INTEGER, payload TEXT,
+              orig_path TEXT, trash_path TEXT, deleted_at INTEGER);
             CREATE TABLE IF NOT EXISTS matrices(
               id INTEGER PRIMARY KEY AUTOINCREMENT, batch_id INTEGER,
               axis_x TEXT, axis_y TEXT, cells TEXT, created_at INTEGER);
@@ -195,6 +198,8 @@ class DBH:
                 "ALTER TABLE tasks ADD COLUMN out_meta TEXT",
                 "ALTER TABLE tasks ADD COLUMN save_error TEXT",
                 "ALTER TABLE attempts ADD COLUMN workflow TEXT",
+                "ALTER TABLE images ADD COLUMN src_batch_id INTEGER",
+                "ALTER TABLE images ADD COLUMN src_batch_name TEXT",
                 "ALTER TABLE attempts ADD COLUMN client_id TEXT",
             ):
                 try:
@@ -500,14 +505,16 @@ def mulberry32(a: int):
 def resolve_loras(s: dict, seed: int, idx: int, lib: list[str], nt: dict) -> list[dict]:
     """返回 [{name, weight, clipWeight}]；随机逻辑与前端一致，保证可复现。"""
     mode = s.get("loraMode") or "random"
-    fixed = [l for l in (s.get("loraFixed") or []) if l.get("name")]
+    fixed = [l for l in (s.get("loraFixed") or [])
+             if l.get("name") and l.get("on") is not False]      # on=false 视为旁路
     if mode == "none":
         return []
     if mode == "fixed":
         return [{"name": l["name"], "weight": round(float(l.get("weight", 1.0)), 2),
                  "clipWeight": float(l.get("clipWeight") or 0)} for l in fixed]
 
-    core = [l for l in (s.get("loraCore") or []) if l.get("name")] if mode == "core_aux" else []
+    core = ([l for l in (s.get("loraCore") or []) if l.get("name") and l.get("on") is not False]
+            if mode == "core_aux" else [])
     pool = build_pool(s, lib, nt)
     if mode == "core_aux":
         pool = [n for n in (s.get("loraAux") or []) if n in lib] or pool
@@ -564,8 +571,8 @@ def build_workflow(snap: dict, prompt: str, neg: str, seed: int, w: int, h: int,
         "7": {"class_type": "KSampler", "inputs": {
             "model": ["1", 0], "positive": ["4", 0], "negative": ["5", 0], "latent_image": ["6", 0],
             "seed": seed, "steps": int(snap.get("steps", 8)), "cfg": float(snap.get("cfg", 1.0)),
-            "sampler_name": snap.get("upSampler") or snap.get("sampler", "euler"),
-            "scheduler": snap.get("upScheduler") or snap.get("scheduler", "simple"),
+            "sampler_name": snap.get("sampler", "euler"),
+            "scheduler": snap.get("scheduler", "simple"),
             "denoise": float(snap.get("denoise", 1.0))}},
         "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["3", 0]}},
         "9": {"class_type": "SaveImage", "inputs": {"images": ["8", 0], "filename_prefix": prefix}},
@@ -595,7 +602,8 @@ def build_workflow(snap: dict, prompt: str, neg: str, seed: int, w: int, h: int,
             "scale_by": max(fw / max(w, 1), fh / max(h, 1))}}
         g["13"] = {"class_type": "KSampler", "inputs": {
             "model": mo, "positive": ["4", 0], "negative": ["5", 0], "latent_image": ["12", 0],
-            "seed": seed + 11, "steps": int(snap.get("upSteps", 8)), "cfg": float(snap.get("cfg", 1.0)),
+            "seed": seed + 11, "steps": int(snap.get("upSteps", 8)),
+            "cfg": float(snap.get("upCfg", snap.get("cfg", 1.0))),
             "sampler_name": snap.get("upSampler") or snap.get("sampler", "euler"),
             "scheduler": snap.get("upScheduler") or snap.get("scheduler", "simple"),
             "denoise": float(snap.get("upDen", 0.42))}}
@@ -746,6 +754,7 @@ class Scheduler:
         self.running_batch = 0
         self.mode = "idle"          # idle | running | paused | draining
         self.cancel_pid = ""        # 用户要求取消的当前 prompt
+        self.scope_ids = None       # 仅执行这些任务（None=整批）
         self.current_task = 0
         self.current_prompt = ""
         self.t0 = 0
@@ -819,7 +828,17 @@ class Scheduler:
     def run_batch(self, batch_id: int, task_ids=None):
         with self.lock:
             if self.thread and self.thread.is_alive():
-                return {"ok": False, "error": "已有任务在跑，先暂停或停止"}
+                # 追加：把新任务并入当前 scope，继续派发（不打断正在跑的那张）
+                if task_ids:
+                    cur = set(self.scope_ids or [])
+                    self.scope_ids = sorted(cur | {int(x) for x in task_ids})
+                    if self.mode in ("paused", "draining"):
+                        self.paused_total += (time.time() - self.paused_at) if self.mode == "paused" else 0
+                        self.paused_at = 0
+                        self.mode = "running"
+                    return {"ok": True, "appended": len(task_ids),
+                            "note": "已追加到当前队列，不打断正在生成的任务"}
+                return {"ok": False, "error": "已有任务在跑；如需追加，请指定任务"}
             scope_ids = [int(x) for x in task_ids] if task_ids else None
             if task_ids:
                 qs = ",".join("?" * len(task_ids))
@@ -827,6 +846,7 @@ class Scheduler:
                      f"AND status IN ('draft','failed','interrupted','cancelled','save_failed')", tuple(task_ids))
             frozen = freeze_batch(batch_id, task_ids)
             self.running_batch = batch_id
+            self.scope_ids = sorted({int(x) for x in task_ids}) if task_ids else None
             self.mode = "running"
             self.cancel_pid = ""
             self.t0 = time.time()
@@ -925,10 +945,9 @@ class Scheduler:
 
     # ---- 主循环
     def _loop(self, batch_id: int, scope_ids=None):
-        """scope_ids 非空时只执行这些任务（选中生成），不再捞同批次其它任务。"""
+        """scope_ids 非空时只执行这些任务（选中生成），运行中可被 run_batch 追加扩展。"""
         lib = lora_lib()
         nt = notes()
-        scope = set(int(x) for x in scope_ids) if scope_ids else None
         try:
             while True:
                 with self.lock:
@@ -940,6 +959,7 @@ class Scheduler:
                     continue
                 max_retry = int(DB.get_settings().get("maxRetry", 2))
                 # 已耗尽重试的任务不参与自动派发（P0-1：避免死循环）
+                scope = set(self.scope_ids) if self.scope_ids else None
                 if scope:
                     qs = ",".join("?" * len(scope))
                     row = DB.q(

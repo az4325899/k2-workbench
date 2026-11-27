@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import shutil
 import json
 import os
 import re
@@ -416,6 +417,104 @@ def png_import(p: dict):
     return {"ok": True, "meta": meta, "patch": patch, "warn": warn, "applied": bool(apply_now and not warn)}
 
 
+TRASH_DIR = os.path.join(core.OUT_ROOT, "_trash")
+
+
+def _refcount(path: str, exclude_id: int = 0) -> int:
+    if not path:
+        return 0
+    return DB.q("SELECT COUNT(*) n FROM images WHERE (path=? OR thumb=?) AND id<>?",
+                (path, path, exclude_id), one=True)["n"]
+
+
+@app.post("/api/image/delete")
+def image_delete(p: dict):
+    """mode=trash（默认，可恢复）/ record（只删记录，保留文件）/ purge（永久删除）。
+
+    保存中的作品拒绝删除；多记录共用同一文件时不会误删。
+    """
+    ids = [int(x) for x in (p.get("ids") or [])]
+    mode = p.get("mode") or "trash"
+    if not ids:
+        raise HTTPException(400, "未选择作品")
+    qs = ",".join("?" * len(ids))
+    rows = DB.q(f"SELECT i.*, t.status AS tstatus FROM images i LEFT JOIN tasks t ON t.id=i.task_id "
+                f"WHERE i.id IN ({qs})", tuple(ids))
+    saving = [r["id"] for r in rows if r.get("tstatus") == "saving"]
+    if saving:
+        raise HTTPException(409, f"有 {len(saving)} 张作品正在保存，暂不能删除")
+    failed, trashed, purged = [], 0, 0
+    batch = int(p.get("batch") or 0)
+    for r in rows:
+        img_cols = {c["name"] for c in DB.q("PRAGMA table_info(images)")}
+        payload = json.dumps({k: r.get(k) for k in r.keys() if k in img_cols},
+                             ensure_ascii=False, default=str)
+        if mode == "trash":
+            os.makedirs(TRASH_DIR, exist_ok=True)
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            move = {}
+            for key in ("path", "thumb"):
+                src = r.get(key)
+                if src and os.path.isfile(src) and _refcount(src, r["id"]) == 0:
+                    try:
+                        fp = _safe(src)
+                        dst = os.path.join(TRASH_DIR, f"{stamp}_{r['id']}_{os.path.basename(fp)}")
+                        shutil.move(fp, dst)
+                        move[key] = dst
+                    except Exception as e:
+                        failed.append({"id": r["id"], "file": src, "error": str(e)})
+            DB.x("INSERT INTO image_trash(image_id,payload,orig_path,trash_path,deleted_at) VALUES(?,?,?,?,?)",
+                 (r["id"], payload, r.get("path"), json.dumps(move, ensure_ascii=False), now()))
+            trashed += 1
+        elif mode == "purge":
+            for key in ("path", "thumb"):
+                src = r.get(key)
+                if src and os.path.isfile(src) and _refcount(src, r["id"]) == 0:
+                    try:
+                        os.remove(_safe(src))
+                    except Exception as e:
+                        failed.append({"id": r["id"], "file": src, "error": str(e)})
+            purged += 1
+        DB.x("DELETE FROM images WHERE id=?", (r["id"],))
+    if batch:
+        DB.x("UPDATE batches SET updated_at=? WHERE id=?", (now(), batch))
+    return ok(deleted=len(rows), trashed=trashed, purged=purged, failed=failed)
+
+
+@app.get("/api/trash")
+def trash_list():
+    rows = DB.q("SELECT id, image_id, orig_path, trash_path, deleted_at FROM image_trash ORDER BY id DESC LIMIT 200")
+    return {"items": rows}
+
+
+@app.post("/api/image/restore")
+def image_restore(p: dict):
+    """从回收站恢复：文件移回原位并重建作品记录（星级/收藏/快照随 payload）。"""
+    tids = [int(x) for x in (p.get("ids") or [])]
+    if not tids:
+        raise HTTPException(400, "未选择回收站条目")
+    done, failed = 0, []
+    for tid in tids:
+        row = DB.q("SELECT * FROM image_trash WHERE id=?", (tid,), one=True)
+        if not row:
+            continue
+        payload = json.loads(row["payload"] or "{}")
+        move = json.loads(row["trash_path"] or "{}")
+        for key, dst in move.items():
+            try:
+                if dst and os.path.isfile(dst) and payload.get(key):
+                    os.makedirs(os.path.dirname(payload[key]), exist_ok=True)
+                    shutil.move(dst, payload[key])
+            except Exception as e:
+                failed.append({"trash": tid, "error": str(e)})
+        cols = [k for k in payload.keys()]
+        qs = ",".join("?" * len(cols))
+        DB.x(f"INSERT OR REPLACE INTO images({','.join(cols)}) VALUES({qs})", tuple(payload[c] for c in cols))
+        DB.x("DELETE FROM image_trash WHERE id=?", (tid,))
+        done += 1
+    return ok(restored=done, failed=failed)
+
+
 @app.get("/api/image/detail")
 def image_detail(id: int):
     """单张作品的可追溯详情：任务原始提示词 + 冻结快照 + 实际工作流 + 作品记录。"""
@@ -424,11 +523,13 @@ def image_detail(id: int):
               " FROM images i LEFT JOIN tasks t ON t.id=i.task_id WHERE i.id=?", (id,), one=True)
     if not im:
         raise HTTPException(404, "作品不存在")
-    snap = {}
-    try:
-        snap = json.loads(im.get("task_snapshot") or im.get("snapshot") or "{}")
-    except Exception:
-        snap = {}
+    snap, snap_src = {}, "none"
+    for key, label in (("snapshot", "image"), ("task_snapshot", "task")):
+        try:
+            if im.get(key):
+                snap = json.loads(im[key]); snap_src = label; break
+        except Exception:
+            continue
     # 元数据（以 PNG 内为准，缺失则回落到快照）
     file_meta = {}
     try:
@@ -480,6 +581,7 @@ def image_detail(id: int):
         "loras": snap.get("loras") or file_meta.get("loras") or [],
         "workflow": snap.get("workflow") or {},
         "meta_ok": im.get("meta_ok"),
+        "snapshot_source": snap_src,
         "missing": sorted([k for k, v in {
             "unet": snap.get("unet"), "steps": snap.get("steps"), "sampler": snap.get("sampler"),
             "seed": im.get("seed"), "final_prompt": final_prompt,
@@ -594,6 +696,89 @@ def config_import(p: dict):
         raise HTTPException(400, "配置为空")
     DB.set_settings(st)
     return ok(applied=len(st))
+
+
+WF_DIRS = [
+    r"E:/ai/ComfyUI/user/default/workflows",
+    r"E:/ai/ComfyUI/workflows",
+    os.path.join(core.WS, "workflows"),
+]
+
+
+@app.get("/api/workflows")
+def workflows():
+    import workflow as wfm
+    items = wfm.list_workflows(WF_DIRS)
+    return {"items": items, "dirs": [d for d in WF_DIRS if os.path.isdir(d)]}
+
+
+@app.post("/api/workflow/parse")
+def workflow_parse(p: dict):
+    """解析工作流：path（授权目录内）或 json（拖入/粘贴）。"""
+    import workflow as wfm
+    if p.get("path"):
+        fp = os.path.realpath(p["path"])
+        if not any(fp.startswith(os.path.realpath(d) + os.sep) for d in WF_DIRS if os.path.isdir(d)):
+            raise HTTPException(403, "工作流路径不在授权目录内")
+        with open(fp, encoding="utf-8") as f:
+            data = json.load(f)
+    elif p.get("json"):
+        data = p["json"] if isinstance(p["json"], dict) else json.loads(p["json"])
+    else:
+        raise HTTPException(400, "缺少 path 或 json")
+    cap = core.capabilities()
+    known = {"unet": core.comfy_models("unet", "unet_name", "UNETLoader"),
+             "loras": lora_lib(), "samplers": cap.get("samplers") or [],
+             "schedulers": cap.get("schedulers") or []}
+    try:
+        return wfm.parse_workflow(data, known)
+    except Exception as e:
+        raise HTTPException(400, f"解析失败：{e}")
+
+
+@app.post("/api/workflow/apply")
+def workflow_apply(p: dict):
+    """把解析结果按作用域写入（global/batch/task），不改已冻结任务。"""
+    params = p.get("params") or {}
+    loras = p.get("loras")
+    scope = p.get("scope") or "global"
+    miss = []
+    unets = core.comfy_models("unet", "unet_name", "UNETLoader")
+    if params.get("unet") and unets and params["unet"] not in unets:
+        miss.append(params["unet"])
+    lib = lora_lib()
+    for l in (loras or []):
+        if l.get("name") and l.get("name") not in lib:
+            miss.append(l["name"])
+    if miss:
+        raise HTTPException(409, "缺失模型/LoRA：" + "、".join(miss))
+    bid = int(p.get("batch") or 0)
+    ids = [int(x) for x in (p.get("ids") or [])]
+    apply_parts = set(p.get("parts") or ["model", "lora", "sampling", "upscale"])
+    patch = {}
+    if "model" in apply_parts:
+        for k in ("unet", "clip", "clipType", "vae"):
+            if params.get(k):
+                patch[k] = params[k]
+    if "sampling" in apply_parts:
+        for k in ("sampler", "scheduler", "steps", "cfg", "denoise"):
+            if params.get(k) is not None:
+                patch[k] = params[k]
+    if "upscale" in apply_parts:
+        for k in ("upSteps", "upCfg", "upDen", "upSampler", "upScheduler"):
+            if (p.get("stage2") or {}).get(k) is not None:
+                patch[k] = p["stage2"][k]
+        if params.get("pxScale") and float(params["pxScale"]) > 1:
+            patch["up"] = float(params["pxScale"])
+    if "lora" in apply_parts and loras is not None:
+        patch["loraMode"] = "fixed"
+        patch["loraFixed"] = loras
+    if not patch:
+        raise HTTPException(400, "没有可应用的参数")
+    for k, v in patch.items():
+        set_param({"key": k, "value": v, "scope": scope, "batch": bid, "ids": ids})
+    eff = core.effective_settings(bid, None)
+    return {"ok": True, "applied": list(patch.keys()), "effective": {k: eff.get(k) for k in patch}}
 
 
 @app.get("/api/capabilities")
@@ -1016,6 +1201,37 @@ def set_settings(p: SettingsPatch):
     return ok(settings=DB.get_settings())
 
 
+class ComposeReq(BaseModel):
+    batch: int
+    prompt: str
+    neg: str = ""
+    count: int = 1
+    ratio: str = ""
+    scope: str = "batch"
+    start: bool = True
+
+
+@app.post("/api/compose")
+def compose(r: ComposeReq):
+    """工作台常驻编辑器：直接建任务并入队（与批量导入共用同一套冻结/调度）。"""
+    text = (r.prompt or "").strip()
+    if not text:
+        raise HTTPException(400, "提示词为空")
+    n = max(1, min(32, int(r.count or 1)))
+    ratio = (r.ratio or "").strip() or (DB.get_settings().get("ratio") or "2:3")
+    idx0 = (DB.q("SELECT COALESCE(MAX(idx),-1) m FROM tasks WHERE batch_id=?", (r.batch,), one=True)["m"] or -1) + 1
+    rows = [(r.batch, idx0 + i, text[:40].replace(chr(10), " "), text, r.neg or "", ratio, "pending", now())
+            for i in range(n)]
+    DB.many("INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,status,created_at)"
+            " VALUES(?,?,?,?,?,?,?,?)", rows)
+    ids = [x["id"] for x in DB.q("SELECT id FROM tasks WHERE batch_id=? ORDER BY id DESC LIMIT ?", (r.batch, n))]
+    ids.reverse()
+    out = {"ok": True, "tasks": ids, "count": len(ids)}
+    if r.start:
+        out.update(SCH.run_batch(r.batch, ids))
+    return out
+
+
 @app.post("/api/run")
 def run(p: dict):
     """提交前校验采样器/调度器是否仍在 ComfyUI 可用列表中（禁止静默替换）。"""
@@ -1206,14 +1422,15 @@ def regen_batch(r: BatchRegenReq):
     return ok(tasks=created, count=len(created))
 
 
-SAFE_ROOTS = [os.path.realpath(core.OUT_ROOT)]
+def _safe_roots():
+    return [os.path.realpath(core.OUT_ROOT)]
 
 
 def _safe(p: str, must_exist=True) -> str:
     """所有本地文件操作统一白名单校验（输出根目录 / 配置的输出目录 / 样图目录）。"""
     if not p:
         raise HTTPException(400, "缺少路径")
-    roots = list(SAFE_ROOTS)
+    roots = _safe_roots()
     try:
         out = (core.DB.get_settings().get("outDir") or "").strip()
         if out:

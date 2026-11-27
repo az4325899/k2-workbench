@@ -1,14 +1,15 @@
 <script setup lang="ts">
 // LoRA 挂载栈：滑块 + 精确输入（双向）、恢复推荐权重、启停、拖拽排序、权重合计
-import { computed, ref } from 'vue'
-import { S, say, writeSetting } from '../stores/useApp'
+import { computed, ref, watch } from 'vue'
+import { S, say } from '../stores/useApp'
 
-const emit = defineEmits<{ (e: 'add'): void }>()
+const props = defineProps<{ list: any[] }>()
+const emit = defineEmits<{ (e: 'add'): void; (e: 'commit', v: any[]): void }>()
 const dragIdx = ref(-1)
 const advanced = ref(false)
 
-const list = computed(() => (S.settings.loraFixed || []) as any[])
-const sumOn = computed(() => list.value.filter((l: any) => l.on !== false)
+const list = computed(() => props.list || [])
+const sumOn = computed(() => local.value.filter((l: any) => l.on !== false)
   .reduce((s: number, l: any) => s + Number(l.weight || 0), 0))
 
 const imgOf = (n: string) => {
@@ -20,40 +21,37 @@ const recW = (n: string) => {
   return Number.isFinite(v) && v > 0 ? v : 0.8
 }
 
-async function commit(next: any[]) {
-  S.settings.loraFixed = next
-  await writeSetting('loraFixed', next)
+function commit(next: any[]) {
+  emit('commit', next)
 }
+const local = ref<any[]>([])
+watch(list, v => { local.value = (v || []).map((x: any) => ({ ...x })) }, { immediate: true, deep: true })
 function setW(i: number, v: number) {
-  const next = list.value.slice()
-  next[i] = { ...next[i], weight: Math.max(0, Math.min(3, +v.toFixed(3))) }
-  S.settings.loraFixed = next
+  local.value[i] = { ...local.value[i], weight: Math.max(0, Math.min(3, +v.toFixed(3))) }
 }
-function commitW() { commit(list.value.slice()) }
+function commitW() { commit(local.value.slice()) }
 function resetW(i: number) {
-  const next = list.value.slice()
+  const next = local.value.slice()
   next[i] = { ...next[i], weight: recW(next[i].name) }
   commit(next)
 }
 function setClip(i: number, v: number) {
-  const next = list.value.slice()
-  next[i] = { ...next[i], clipWeight: Math.max(0, Math.min(3, +v.toFixed(3))) }
-  S.settings.loraFixed = next
+  local.value[i] = { ...local.value[i], clipWeight: Math.max(0, Math.min(3, +v.toFixed(3))) }
 }
 function toggleOn(i: number) {
-  const next = list.value.slice()
+  const next = local.value.slice()
   next[i] = { ...next[i], on: next[i].on === false }
   commit(next)
 }
 function remove(i: number) {
-  const next = list.value.slice()
+  const next = local.value.slice()
   next.splice(i, 1)
   commit(next)
   say('已移除 LoRA')
 }
 function onDrop(i: number) {
   if (dragIdx.value < 0 || dragIdx.value === i) return
-  const next = list.value.slice()
+  const next = local.value.slice()
   const [m] = next.splice(dragIdx.value, 1)
   next.splice(i, 0, m)
   dragIdx.value = -1
@@ -69,7 +67,7 @@ function key(i: number, e: KeyboardEvent) {
 
 <template>
   <div class="stack">
-    <div v-for="(l, i) in list" :key="l.name" class="lrow"
+    <div v-for="(l, i) in local" :key="l.name" class="lrow"
          :class="{ off: l.on === false, drag: dragIdx === i }"
          draggable="true" @dragstart="dragIdx = i" @dragover.prevent @drop="onDrop(i)" @dragend="dragIdx = -1">
       <span class="grip" title="拖拽调整执行顺序">⋮⋮</span>
@@ -99,7 +97,7 @@ function key(i: number, e: KeyboardEvent) {
       </div>
     </div>
 
-    <div v-if="!list.length" class="none">还没有挂载 LoRA —— 点下面「添加 LoRA」从资产库挑选</div>
+    <div v-if="!local.length" class="none">还没有挂载 LoRA —— 点下面「添加 LoRA」从资产库挑选</div>
 
     <div class="foot">
       <button class="add" @click="emit('add')">+ 添加 LoRA</button>

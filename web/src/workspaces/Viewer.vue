@@ -17,6 +17,15 @@ const compare = ref(false)
 const split = ref(50)          // A/B 分割位置 %
 const dragging = ref(false)
 const showDiff = ref(false)
+async function delCur() {
+  const im = cur.value
+  if (!im) return
+  if (!confirm('把这张作品移入回收站？（可在画布工具栏「撤销删除」恢复）')) return
+  try {
+    await api.deleteImages([im.id], 'trash')
+    emit('close')
+  } catch (e: any) { alert('删除失败：' + e.message) }
+}
 const dA = ref<any>(null)
 const dB = ref<any>(null)
 
@@ -121,6 +130,7 @@ watch(() => props.start, v => { idx.value = v })
       <div class="grow"></div>
       <button class="ghost" :class="{ on: compare }" title="A/B 对比 (C)" @click="compare = !compare">A/B</button>
       <button class="ghost" :class="{ on: showDiff }" title="参数差异 (D)" @click="toggleDiff">差异</button>
+      <button class="ghost" title="移入回收站 (Delete)" @click="delCur">删除</button>
       <button class="ghost" title="背景亮度 (B)" @click="bg = bg === 'black' ? 'gray' : bg === 'gray' ? 'mid' : 'black'">亮度</button>
       <span class="mono">{{ Math.round(zoom * 100) }}%</span>
       <button class="ghost" @click="zoom = Math.max(0.4, zoom - 0.25)">−</button>

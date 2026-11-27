@@ -5,6 +5,7 @@ import { S, say, pullState, refresh, loadScope } from '../stores/useApp'
 import { api, type ImageRow } from '../api'
 import TaskTable from './TaskTable.vue'
 import Viewer from './Viewer.vue'
+import Composer from '../components/Composer.vue'
 import Viewfinder from '../components/Viewfinder.vue'
 import { P, onProgress } from '../stores/useProgress'
 import { onMounted as _onM } from 'vue'
@@ -84,6 +85,7 @@ _onM(() => {
   }, 400)
   window.addEventListener('keydown', onKey)
   window.addEventListener('keydown', ratingKey)
+  window.addEventListener('keydown', delKey)
   const selAll = () => { S.images.forEach(im => sel.value.add(im.id)); say(`已全选 ${sel.value.size} 张`) }
   window.addEventListener('ks:select-all', selAll)
   onUnmounted(() => window.removeEventListener('ks:select-all', selAll))
@@ -91,6 +93,7 @@ _onM(() => {
     ro.disconnect()
     window.removeEventListener('keydown', onKey)
     window.removeEventListener('keydown', ratingKey)
+    window.removeEventListener('keydown', delKey)
   })
 })
 const shown = computed(() => (S.view === 'grid' ? S.images : []))
@@ -145,6 +148,11 @@ function select(im: ImageRow) {
   localStorage.setItem('ks_lastDetail', String(im.id))
 }
 const hoverId = ref(0)
+const ctx = ref<{ x: number; y: number; id: number } | null>(null)
+function openCtx(im: ImageRow, e: MouseEvent) {
+  e.preventDefault()
+  ctx.value = { x: e.clientX, y: e.clientY, id: im.id }
+}
 async function setRating(im: ImageRow, n: number) {
   try {
     await api.rate(im.id, { rating: n })
@@ -160,6 +168,41 @@ async function bulkRate(n: number) {
   say(`已批量评为 ${n} 星（${sel.value.size} 张）`)
   await applyFilters()
 }
+const delBox = ref<{ ids: number[]; mode: 'trash' | 'record' | 'purge' } | null>(null)
+function askDelete(ids: number[]) {
+  if (!ids.length) return say('先选作品')
+  delBox.value = { ids, mode: 'trash' }
+}
+async function doDelete() {
+  const d = delBox.value
+  if (!d) return
+  try {
+    const r = await api.deleteImages(d.ids, d.mode)
+    delBox.value = null
+    sel.value.clear()
+    if (S.detailId && d.ids.includes(S.detailId)) { S.detailId = 0; S.inspMode = 'config' }
+    const label = d.mode === 'trash' ? `已移入回收站 ${r.trashed} 张` : d.mode === 'record' ? `已删除记录 ${r.deleted} 张（文件保留）` : `已永久删除 ${r.purged} 张`
+    say(r.failed.length ? `${label}，${r.failed.length} 个文件失败：${r.failed[0].error}` : label)
+    await applyFilters()
+  } catch (e: any) { say('删除失败：' + e.message) }
+}
+async function restoreLast() {
+  const t = await api.trashList()
+  if (!t.items.length) return say('回收站为空')
+  const r = await api.restoreImages([t.items[0].id])
+  say(`已恢复 ${r.restored} 张`)
+  await applyFilters()
+}
+function copyId(id: number) {
+  navigator.clipboard.writeText(String(id)).then(() => say('已复制任务号 ' + id)).catch(() => {})
+  ctx.value = null
+}
+function delKey(e: KeyboardEvent) {
+  const tag = (e.target as HTMLElement)?.tagName
+  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) return
+  if (e.key === 'Delete' && sel.value.size) { e.preventDefault(); askDelete([...sel.value]) }
+}
+
 async function bulkFav() {
   if (!sel.value.size) return
   await api.rateMany([...sel.value], { fav: true })
@@ -283,25 +326,32 @@ const masonryCols = computed(() => Math.max(2, Math.round((stageW.value - 40) / 
         <option value="fav">收藏优先</option>
       </select>
       <div class="grow"></div>
-      <span class="mono" v-if="sel.size">已选 {{ sel.size }}</span>
-      <template v-if="sel.size">
-        <span class="mono dim">评分</span>
-        <button v-for="n in 5" :key="'r' + n" class="ghost tiny" :title="`批量 ${n} 星`"
-                @click="bulkRate(n)">★{{ n }}</button>
-        <button class="ghost tiny" @click="bulkFav">♥</button>
-        <button @click="exportSelected">导出</button>
-        <button @click="sheetSelected">联系表</button>
-        <button @click="regenSelected(3)">同参裂变 ×3</button>
-        <button @click="reuseParams">复用参数</button>
-        <button class="ghost" @click="sel.clear()">取消选择</button>
-      </template>
+      <span class="mono dim">{{ S.images.length }} 张</span>
+    </div>
+
+    <div v-if="sel.size" class="ctx">
+      <b class="mono count">已选 {{ sel.size }}</b>
+      <span class="grp mono">评分</span>
+      <button v-for="n in 5" :key="'c' + n" class="ghost tiny" :title="`批量 ${n} 星`" @click="bulkRate(n)">★{{ n }}</button>
+      <button class="ghost tiny" title="收藏选中" @click="bulkFav">♥</button>
+      <span class="sepv"></span>
+      <button @click="exportSelected">导出</button>
+      <button @click="sheetSelected">联系表</button>
+      <button @click="regenSelected(3)">同参裂变 ×3</button>
+      <button :disabled="sel.size !== 1" :title="sel.size !== 1 ? '仅单张可用' : '复用当前作品参数'" @click="reuseParams">复用参数</button>
+      <span class="sepv"></span>
+      <button class="danger" title="移入回收站（可恢复）" @click="askDelete([...sel])">移到回收站</button>
+      <button class="danger ghost" title="永久删除记录与文件" @click="askDelete([...sel]); delBox && (delBox.mode = 'purge')">永久删除</button>
+      <span class="sepv"></span>
+      <button class="ghost" @click="restoreLast" title="恢复最近一次移入回收站的作品">撤销删除</button>
+      <button class="ghost" @click="sel.clear()">取消选择</button>
     </div>
 
     <div v-if="S.view === 'grid'" ref="stageEl" class="stage scroll">
       <!-- 智能适应：单张 / 两张 -->
       <div v-if="smart?.kind === 'single'" class="solo">
         <figure v-for="im in S.images" :key="im.id" @mouseenter="hoverId = im.id"
-                @click="select(im)" @dblclick="open(im)">
+                @click="select(im)" @dblclick="open(im)" @contextmenu="openCtx(im, $event)">
           <button class="pick" :class="{ on: sel.has(im.id) }" @click.stop="toggleSel(im.id)">{{ sel.has(im.id) ? '✓' : '' }}</button>
           <img :src="`/api/thumb?id=${im.id}`" alt="" />
           <figcaption class="mono">{{ im.w }}×{{ im.h }} · #{{ im.task_id }}</figcaption>
@@ -309,7 +359,7 @@ const masonryCols = computed(() => Math.max(2, Math.round((stageW.value - 40) / 
       </div>
       <div v-else-if="smart?.kind === 'pair'" class="pair">
         <figure v-for="im in S.images" :key="im.id" @mouseenter="hoverId = im.id"
-                @click="select(im)" @dblclick="open(im)">
+                @click="select(im)" @dblclick="open(im)" @contextmenu="openCtx(im, $event)">
           <button class="pick" :class="{ on: sel.has(im.id) }" @click.stop="toggleSel(im.id)">{{ sel.has(im.id) ? '✓' : '' }}</button>
           <img :src="`/api/thumb?id=${im.id}`" alt="" />
         </figure>
@@ -352,7 +402,8 @@ const masonryCols = computed(() => Math.max(2, Math.round((stageW.value - 40) / 
       <div v-if="layout === 'justified'" class="just">
         <div v-for="(row, ri) in justifiedRows" :key="ri" class="jrow" :style="{ height: row.h + 'px' }">
           <figure v-for="im in row.items" :key="im.id" :class="{ sel: sel.has(im.id) }"
-                  @mouseenter="hoverId = im.id" @click="select(im)" @dblclick="open(im)">
+                  @mouseenter="hoverId = im.id" @click="select(im)" @dblclick="open(im)"
+                  @contextmenu="openCtx(im, $event)">
             <button class="pick" :class="{ on: sel.has(im.id) }" @click.stop="toggleSel(im.id)">{{ sel.has(im.id) ? '✓' : '' }}</button>
             <img :src="`/api/thumb?id=${im.id}`" loading="lazy" alt="" />
           </figure>
@@ -375,6 +426,29 @@ const masonryCols = computed(() => Math.max(2, Math.round((stageW.value - 40) / 
 
     <div v-else class="stage list">
       <TaskTable :tasks="S.tasks" @retry="onRetry" @resave="onResave" />
+    </div>
+
+    <Composer />
+
+    <div v-if="ctx" class="ctxmenu" :style="{ left: ctx.x + 'px', top: ctx.y + 'px' }" @click.stop>
+      <button @click="copyId(ctx.id)">复制任务号</button>
+      <button @click="askDelete([ctx.id]); ctx = null">移到回收站</button>
+      <button class="danger" @click="askDelete([ctx.id]); if (delBox) delBox.mode = 'purge'; ctx = null">永久删除</button>
+    </div>
+
+    <div v-if="delBox" class="mask" @click.self="delBox = null">
+      <div class="dlg">
+        <h4>删除作品</h4>
+        <p class="mono">将处理 {{ delBox.ids.length }} 张作品</p>
+        <label class="opt"><input type="radio" value="trash" v-model="delBox.mode" /> 移入回收站（可恢复，默认）</label>
+        <label class="opt"><input type="radio" value="record" v-model="delBox.mode" /> 仅删除记录，保留本地文件</label>
+        <label class="opt"><input type="radio" value="purge" v-model="delBox.mode" /> 永久删除记录与文件</label>
+        <p class="warn">不删除生成任务与执行记录；同一文件被其他作品引用时不会误删。</p>
+        <div class="acts">
+          <button class="ghost" @click="delBox = null">取消</button>
+          <button class="primary" @click="doDelete">确认删除</button>
+        </div>
+      </div>
     </div>
 
     <Viewer v-if="viewerIdx >= 0 && S.images.length" :images="S.images" :start="viewerIdx" @close="closeViewer" />
@@ -412,7 +486,32 @@ const masonryCols = computed(() => Math.max(2, Math.round((stageW.value - 40) / 
 .mason figure{break-inside:avoid;margin:0 0 10px}
 .mason img{width:100%;display:block}
 .filters{display:flex;align-items:center;gap:10px;padding:6px 12px;background:var(--bg-canvas);
-  border-bottom:1px solid var(--border-subtle);font-size:11.5px;color:var(--text-group)}
+  border-bottom:1px solid var(--border-subtle);font-size:11.5px;color:var(--text-group);
+  flex-wrap:nowrap;overflow-x:auto;white-space:nowrap;flex:0 0 auto}
+.filters > *, .ctx > *{flex-shrink:0}
+.ctx{display:flex;align-items:center;gap:6px;padding:5px 12px;background:var(--bg-elevated);
+  border-bottom:1px solid var(--border-subtle);font-size:11.5px;flex-wrap:nowrap;
+  overflow-x:auto;white-space:nowrap;flex:0 0 auto}
+.ctx button{font-size:11.5px;padding:2px 8px;white-space:nowrap}
+.ctx .count{color:var(--accent);font-size:11.5px}
+.ctx .grp{font-size:10.5px;color:var(--text-group)}
+.sepv{width:1px;height:14px;background:var(--border-default);flex:0 0 auto}
+.ctx .danger{color:var(--danger);border-color:rgba(215,124,124,.45)}
+.ctxmenu{position:fixed;z-index:85;background:var(--bg-elevated);border:1px solid var(--border-default);
+  border-radius:var(--r-md);padding:4px;min-width:140px;box-shadow:0 16px 40px #000b}
+.ctxmenu button{display:block;width:100%;text-align:left;padding:5px 9px;font-size:12px;background:transparent;
+  border:0;box-shadow:none;border-radius:3px}
+.ctxmenu button:hover{background:var(--bg-selected)}
+.ctxmenu .danger{color:var(--danger)}
+.mask{position:fixed;inset:0;background:rgba(6,6,7,.6);z-index:92;display:flex;align-items:center;justify-content:center}
+.dlg{width:min(460px,92vw);background:var(--bg-surface);border:1px solid var(--border-default);
+  border-radius:var(--r-lg);padding:14px;display:flex;flex-direction:column;gap:8px}
+.dlg h4{margin:0;font-size:13px}
+.dlg p{margin:0;font-size:11.5px;color:var(--text-secondary)}
+.opt{display:flex;gap:8px;align-items:center;font-size:12px}
+.opt input{width:auto}
+.acts{display:flex;justify-content:flex-end;gap:8px;margin-top:6px}
+.warn{color:var(--warning)}
 .fseg{display:flex;gap:2px;background:var(--bg-input);border:1px solid var(--border-default);
   border-radius:var(--r-sm);padding:2px}
 .fseg button{border:0;background:transparent;padding:2px 8px;font-size:11px;color:var(--text-secondary);box-shadow:none}
