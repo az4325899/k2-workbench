@@ -25,6 +25,8 @@ export const S = reactive({
   wide: true,
   panel: false,
   settingsOpen: false,
+  imgTotal: 0,
+  imgLoaded: 0,
   inspMode: 'config' as 'config' | 'detail',
   detailId: 0,
   viewScope: 'batch' as 'batch' | 'all' | 'fav',

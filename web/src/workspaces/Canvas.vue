@@ -19,10 +19,36 @@ const focus = ref(0)
 const sel = ref<Set<number>>(new Set())
 const filters = ref({ rating: 0, fav: 0, lora: "", ratio: "", q: "" })
 
+const PAGE = 120
+const more = ref(false)
+const loadingMore = ref(false)
+
 async function applyFilters() {
-  const r = await api.images(S.batch, { ...filters.value, scope: S.viewScope, sort: sortBy.value })
+  const r = await api.images(S.batch, {
+    ...filters.value, scope: S.viewScope, sort: sortBy.value, limit: PAGE, offset: 0,
+  })
   S.images = r.items
+  S.imgTotal = r.total
+  S.imgLoaded = r.items.length
+  more.value = !!r.has_more
   sel.value.clear()
+}
+
+async function loadMore() {
+  if (!more.value || loadingMore.value) return
+  loadingMore.value = true
+  try {
+    const r = await api.images(S.batch, {
+      ...filters.value, scope: S.viewScope, sort: sortBy.value,
+      limit: PAGE, offset: S.imgLoaded,
+    })
+    const seen = new Set(S.images.map(x => x.id))
+    const add = r.items.filter(x => !seen.has(x.id))
+    S.images = S.images.concat(add)
+    S.imgLoaded = S.images.length
+    S.imgTotal = r.total
+    more.value = !!r.has_more
+  } finally { loadingMore.value = false }
 }
 function toggleSel(id: number) {
   sel.value.has(id) ? sel.value.delete(id) : sel.value.add(id)
@@ -418,6 +444,12 @@ const masonryCols = computed(() => Math.max(2, Math.round((stageW.value - 40) / 
           <figcaption class="mono">{{ im.w }}×{{ im.h }}</figcaption>
         </figure>
       </div>
+      <div v-if="more" class="morebar">
+        <button class="ghost" :disabled="loadingMore" @click="loadMore">
+          {{ loadingMore ? '加载中…' : `加载更多（已显示 ${S.imgLoaded} / ${S.imgTotal}）` }}
+        </button>
+      </div>
+
       <div v-if="!S.images.length && !runningTask" class="empty">
         <b>还没有作品</b>
         <span>导入提示词并点「生成」，结果会出现在这里</span>
@@ -547,6 +579,8 @@ figcaption{position:absolute;top:6px;left:8px;color:#fff;font-size:10.5px;opacit
 figure:hover figcaption{opacity:.85}
 figcaption em{color:var(--accent);font-style:normal;margin-left:6px}
 figcaption .favmark{color:#ff7d9c;font-style:normal;margin-left:6px}
+.morebar{display:flex;justify-content:center;padding:14px 0}
+.morebar button{font-size:11.5px}
 .empty{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;
   color:var(--text-group);padding:60px 0}
 .empty b{color:var(--text-secondary);font-size:14px;font-weight:600}

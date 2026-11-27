@@ -30,12 +30,19 @@ async function runSelected() {
   const ids = [...S.selTasks]
   if (!ids.length) return say('先勾选要生成的任务')
   try {
-    await api.pause().catch(() => {})
-    const r = await api.run(S.batch, ids)
-    say(r.ok ? `开始生成选中的 ${ids.length} 个任务（其余保持暂停）` : '无法开始：' + (r.error || ''))
-    await pullState()
+    // 运行中 → 切换派发范围（当前这张跑完并保存后，只跑选中的）
+    // 空闲   → 直接只跑选中的
+    const r = await api.run(S.batch, ids, 'switch')
+    if (r.ok) {
+      say(r.switching
+        ? `已切换：当前任务完成后只生成选中的 ${ids.length} 个任务`
+        : `开始生成选中的 ${ids.length} 个任务`)
+      S.selTasks.clear()
+      await pullState()
+    } else say('无法开始：' + (r.error || '未知错误'))
   } catch (e: any) { say('开始失败：' + e.message) }
 }
+
 async function editPrompt(t: Task) {
   const v = prompt('编辑提示词（会重建该任务的参数快照）', t.prompt || '')
   if (v === null || v === t.prompt) return

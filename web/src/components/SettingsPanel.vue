@@ -85,6 +85,16 @@ async function caps(force: number) {
         </section>
 
         <section>
+          <div class="grp">断点续跑</div>
+          <label class="lbl">
+            <input type="checkbox" :checked="s.skipExisting !== false"
+                   @change="w('skipExisting', ($event.target as HTMLInputElement).checked)" />
+            跳过输出目录里已出过的图
+          </label>
+          <div class="hint">同名同序号的成图已存在时不再重复生成，适合中断后继续。</div>
+        </section>
+
+        <section>
           <div class="grp">重试与并发</div>
           <label class="lbl">单任务最大尝试次数</label>
           <input type="number" min="1" max="5" :value="s.maxRetry" @change="w('maxRetry', +($event.target as HTMLInputElement).value)" />

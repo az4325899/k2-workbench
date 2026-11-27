@@ -92,6 +92,8 @@ async function refreshCaps() {
   say(c.stale ? '已读缓存（ComfyUI 离线）' : `已刷新能力：${c.samplers.length}/${c.schedulers.length}`)
 }
 
+const sharpenCfg = { min: 0, max: 200, step: 5, precision: 0, common: [0, 60] as [number, number], def: 30 }
+
 /* ---------------- 尺寸读数 ---------------- */
 const sizePlan = computed(() => {
   const ratio = (() => {
@@ -246,6 +248,16 @@ async function applyPreset(n: string) {
                       label="长边上限" unit="px" @update:model-value="(v: number) => put('upMax', v)" />
         </div>
         <div class="hint" v-if="sizePlan.capped" style="margin-top:4px">当前最终尺寸已被长边上限截断</div>
+      </div>
+    </section>
+
+    <section>
+      <div class="grp">后处理</div>
+      <div class="pad">
+        <ParamField :model-value="Number(eff('sharpen') ?? 30)"
+                    :cfg="sharpenCfg"
+                    label="锐化" unit="%" @update:model-value="(v: number) => put('sharpen', v)" />
+        <div class="hint" style="margin-top:4px">保存时对成图做 UnsharpMask 后处理，0 = 关闭</div>
       </div>
     </section>
 

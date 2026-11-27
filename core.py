@@ -85,6 +85,7 @@ DEFAULTS = {
     "sharpen": 30,
     "outDir": os.path.join(OUT_ROOT, "studio"),
     "maxRetry": 2,
+    "skipExisting": True,       # 断点续跑：输出目录已有同序号同名的成图则跳过
     "vramPolicy": "auto",   # auto | performance | lowvram
     "loraCombos": [],
 }
@@ -200,6 +201,8 @@ class DBH:
                 "ALTER TABLE attempts ADD COLUMN workflow TEXT",
                 "ALTER TABLE images ADD COLUMN src_batch_id INTEGER",
                 "ALTER TABLE images ADD COLUMN src_batch_name TEXT",
+                "ALTER TABLE images ADD COLUMN ratio TEXT",
+                "ALTER TABLE images ADD COLUMN aspect REAL",
                 "ALTER TABLE attempts ADD COLUMN client_id TEXT",
             ):
                 try:
@@ -209,6 +212,28 @@ class DBH:
             if not c.execute("SELECT 1 FROM batches LIMIT 1").fetchone():
                 c.execute("INSERT INTO batches(project_id,name,created_at,updated_at) VALUES(1,'批次 1',?,?)",
                           (now(), now()))
+            # 索引要在补列之后建
+            for sql in ("CREATE INDEX IF NOT EXISTS idx_images_rating ON images(rating, id)",
+                        "CREATE INDEX IF NOT EXISTS idx_images_scope ON images(batch_id, id DESC)"):
+                try:
+                    c.execute(sql)
+                except Exception:
+                    pass
+            # 回填：老作品补 ratio / aspect（否则比例筛选查不到历史数据）
+            try:
+                old_rows = c.execute("SELECT id, w, h, snapshot FROM images "
+                                     "WHERE (ratio IS NULL OR ratio='') AND w>0 AND h>0").fetchall()
+                for r in old_rows:
+                    ratio = ""
+                    try:
+                        snap = json.loads(r["snapshot"] or "{}")
+                        ratio = snap.get("ratio") or ""
+                    except Exception:
+                        ratio = ""
+                    c.execute("UPDATE images SET ratio=?, aspect=? WHERE id=?",
+                              (ratio, round(r["w"] / r["h"], 5), r["id"]))
+            except Exception:
+                pass
 
     def q(self, sql, args=(), one=False):
         with self.lock, self.conn() as c:
@@ -396,6 +421,52 @@ def parse_prompts(text: str) -> list[dict]:
 
 
 # ------------------------------------------------------------------ 尺寸
+def output_prefix(row: dict) -> str:
+    """任务对应的输出文件名前缀（不含扩展名），用于断点续跑判定。"""
+    return f"{int(row['idx'] or 0) + 1:03d}_{safe_name(row['name'])}"
+
+
+def already_rendered(row: dict, outdir: str, existing: set | None = None) -> bool:
+    """该任务是否已经在输出目录里出过图（断点续跑：跳过已出过的图）。"""
+    ex = existing if existing is not None else existing_outputs(outdir)
+    if not ex:
+        return False
+    pfx = output_prefix(row)
+    for f in ex:
+        if f.startswith(pfx + "_") or f == pfx + ".png":
+            return True
+    return False
+
+
+def existing_outputs(outdir: str) -> set:
+    """输出目录里已经存在的成图文件名集合（断点续跑用，跳过已出图）。"""
+    out = set()
+    try:
+        if outdir and os.path.isdir(outdir):
+            for f in os.listdir(outdir):
+                if f.lower().endswith(".png") and not f.startswith("_"):
+                    out.add(f)
+    except Exception:
+        pass
+    return out
+
+
+def sharpen_image(path: str, percent: int = 60) -> bool:
+    """锐化后处理（旧版 serve_ui.py 的 sharpen 能力，迁移到保存流程）。"""
+    if not percent or int(percent) <= 0:
+        return False
+    try:
+        from PIL import Image, ImageFilter
+        with Image.open(path) as im:
+            im.convert("RGB").filter(
+                ImageFilter.UnsharpMask(radius=1.6, percent=int(percent), threshold=2)
+            ).save(path, "PNG")
+        return True
+    except Exception as e:
+        print("[sharpen]", e, flush=True)
+        return False
+
+
 def ratio_size(ratio: str, scale: float) -> tuple[int, int]:
     try:
         a, b = [float(x) for x in str(ratio).replace("×", ":").replace("x", ":").replace("：", ":").split(":")[:2]]
@@ -749,12 +820,13 @@ def freeze_batch(batch_id: int, task_ids=None, force: bool = False) -> dict:
 
 class Scheduler:
     def __init__(self):
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()      # 可重入：run_batch → switch_scope 需嵌套加锁
         self.thread = None
         self.running_batch = 0
         self.mode = "idle"          # idle | running | paused | draining
         self.cancel_pid = ""        # 用户要求取消的当前 prompt
-        self.scope_ids = None       # 仅执行这些任务（None=整批）
+        self.scope_ids = None
+        self.switch_to = None       # 仅执行这些任务（None=整批）
         self.current_task = 0
         self.current_prompt = ""
         self.t0 = 0
@@ -816,6 +888,8 @@ class Scheduler:
         except Exception:
             pass
         return {"mode": self.mode, "batch": self.running_batch, "counts": cnt, "total": total,
+                "switch_pending": bool(self.switch_to), "switch_ids": list(self.switch_to or []),
+                "scope_ids": list(self.scope_ids or []),
                 "prompt_id": cur_pid,
                 "client_id": CLIENT_ID,
                 "done": done, "fail": fail, "pending": cnt.get("pending", 0) + cnt.get("draft", 0),
@@ -825,9 +899,27 @@ class Scheduler:
                 "comfy": comfy_alive()}
 
     # ---- 控制
-    def run_batch(self, batch_id: int, task_ids=None):
+    def switch_scope(self, task_ids):
+        """请求把派发范围切换为指定任务：当前这张跑完并保存后，只跑这些任务。"""
+        ids = sorted({int(x) for x in (task_ids or [])})
+        with self.lock:
+            if not ids:
+                return {"ok": False, "error": "未选择任务"}
+            self.switch_to = ids
+            self.scope_ids = ids
+            if self.mode == "paused":
+                self.paused_total += (time.time() - self.paused_at) if self.paused_at else 0
+                self.paused_at = 0
+                self.mode = "running"
+        self.broadcast({"type": "state"})
+        return {"ok": True, "switching": ids, "note": f"当前任务完成后切换到选中的 {len(ids)} 个任务"}
+
+    def run_batch(self, batch_id: int, task_ids=None, mode: str = "append"):
         with self.lock:
             if self.thread and self.thread.is_alive():
+                # switch：切换派发范围（当前任务照常跑完并保存，之后只跑选中任务）
+                if task_ids and mode == "switch":
+                    return self.switch_scope(task_ids)
                 # 追加：把新任务并入当前 scope，继续派发（不打断正在跑的那张）
                 if task_ids:
                     cur = set(self.scope_ids or [])
@@ -959,7 +1051,11 @@ class Scheduler:
                     continue
                 max_retry = int(DB.get_settings().get("maxRetry", 2))
                 # 已耗尽重试的任务不参与自动派发（P0-1：避免死循环）
-                scope = set(self.scope_ids) if self.scope_ids else None
+                with self.lock:
+                    if self.switch_to:
+                        self.scope_ids = sorted(self.switch_to)
+                        self.switch_to = None
+                    scope = set(self.scope_ids) if self.scope_ids else None
                 if scope:
                     qs = ",".join("?" * len(scope))
                     row = DB.q(
@@ -973,6 +1069,17 @@ class Scheduler:
                         (batch_id, max(1, max_retry)), one=True)
                 if not row:
                     break
+                # 断点续跑：输出目录已有同序号同名的成图 → 跳过，不重跑
+                try:
+                    st = DB.get_settings()
+                    if st.get("skipExisting"):
+                        outdir = st.get("outDir") or os.path.join(OUT_ROOT, "studio")
+                        if already_rendered(row, outdir):
+                            DB.x("UPDATE tasks SET status='completed', error=? WHERE id=?",
+                                 ("已存在成图，断点续跑跳过", row["id"]))
+                            continue
+                except Exception:
+                    pass
                 self._run_task(row, lib, nt)
         except Exception as e:
             self.last_error = f"{type(e).__name__}: {e}"
@@ -1251,6 +1358,13 @@ class Scheduler:
             DB.x("UPDATE images SET path=NULL WHERE task_id=?", (tid,))
             print("[save]", e, flush=True)
             return False
+        # 后处理：锐化（旧版能力，percent<=0 关闭）
+        try:
+            sharp_pct = int(s.get("sharpen") if s.get("sharpen") is not None else 0)
+        except Exception:
+            sharp_pct = 0
+        if sharp_pct > 0:
+            sharpen_image(dst, sharp_pct)
         thumb_dir = os.path.join(outdir, "_thumbs")
         os.makedirs(thumb_dir, exist_ok=True)
         tpath = os.path.join(thumb_dir, base + ".jpg")
@@ -1292,6 +1406,8 @@ class Scheduler:
                     "actual_size": [rw, rh],
                     "size_mismatch": size_mismatch,
                     "up": snap.get("up"), "up_steps": snap.get("upSteps"), "up_denoise": snap.get("upDen"),
+                    "up_cfg": snap.get("upCfg"), "up_sampler": snap.get("upSampler"),
+                    "up_scheduler": snap.get("upScheduler"), "sharpen": snap.get("sharpen"),
                     "ratio": snap.get("ratio"),
                     "cfg_hash": row.get("cfg_hash"),
                     "meta_version": 3,
@@ -1324,11 +1440,13 @@ class Scheduler:
                   json.dumps(snap, ensure_ascii=False), meta_ok, old["id"]))
             DB.x("UPDATE tasks SET out_path=? WHERE id=?", (dst, tid))
             return True
-        DB.x("INSERT INTO images(task_id,batch_id,path,thumb,w,h,seed,loras,seconds,prompt,neg,snapshot,meta_ok,created_at)"
-             " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        DB.x("INSERT INTO images(task_id,batch_id,path,thumb,w,h,seed,loras,seconds,prompt,neg,snapshot,meta_ok,ratio,aspect,created_at)"
+             " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
              (tid, row["batch_id"], dst, tpath, rw, rh, seed,
               json.dumps(loras, ensure_ascii=False), seconds, pos, neg,
-              json.dumps(snap, ensure_ascii=False), meta_ok, now()))
+              json.dumps(snap, ensure_ascii=False), meta_ok,
+              (snap or {}).get("ratio") or "", (round(rw / rh, 5) if (rw and rh) else 0),
+              now()))
         for l in loras:
             DB.x("INSERT INTO lora_usage(name, uses, last_used) VALUES(?,1,?) "
                  "ON CONFLICT(name) DO UPDATE SET uses=uses+1, last_used=excluded.last_used",

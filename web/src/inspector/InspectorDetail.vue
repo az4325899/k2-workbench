@@ -78,10 +78,19 @@ function exportWf() {
   a.href = URL.createObjectURL(blob); a.download = `workflow_${S.detailId}.json`; a.click()
   URL.revokeObjectURL(a.href)
 }
-async function savePreset() {
+async function savePreset(kind: 'lora' | 'full' = 'lora') {
   try {
-    await api.saveCombo(`作品${S.detailId} 参数`)
-    say('已保存为预设组合')
+    // 从作品自身快照取真实 LoRA 组合与参数，绝不用全局配置冒充
+    const name = kind === 'full'
+      ? `作品${S.detailId} 完整配置`
+      : `作品${S.detailId} LoRA组合`
+    const real = (loras.value || []).map((l: any) => ({
+      name: l.name, weight: l.weight, clipWeight: l.clipWeight ?? 0,
+    }))
+    if (!real.length && kind === 'lora') return say('该作品没有 LoRA 组合')
+    const params = kind === 'full' ? { ...pr.value } : {}
+    await api.saveCombo(name, real, params, kind)
+    say(kind === 'full' ? '已保存完整生成配置为预设' : '已保存真实 LoRA 组合为预设')
   } catch (e: any) { say('保存失败：' + e.message) }
 }
 function editPromptWith(t0: string) {
@@ -215,7 +224,8 @@ ${p.value.negative || ''}`)
         </div>
         <div class="acts" style="margin-top:6px">
           <button @click="editPrompt">编辑提示词生成</button>
-          <button @click="savePreset">存为预设</button>
+          <button @click="savePreset('lora')">存为 LoRA 预设</button>
+          <button @click="savePreset('full')">存为完整配置</button>
           <button @click="exportWf">导出工作流</button>
           <button @click="openFile">打开文件位置</button>
         </div>

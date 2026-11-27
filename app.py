@@ -93,6 +93,8 @@ class ComboReq(BaseModel):
     name: str
     loras: list[dict[str, Any]] = Field(default_factory=list)
     note: str = ""
+    params: dict[str, Any] = Field(default_factory=dict)   # 完整生成配置（可选）
+    kind: str = "lora"                                      # lora | full
 
 
 def ok(**kw):
@@ -131,33 +133,96 @@ def tasks(batch: int = 0, offset: int = 0, limit: int = 0):
 
 @app.get("/api/images")
 def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", ratio: str = "", q: str = "",
-           scope: str = "batch", sort: str = ""):
+           scope: str = "batch", sort: str = "", limit: int = 200, offset: int = 0,
+           unrated: int = 0, has_more: int = 0):
+    """作品查询：筛选/搜索/排序全部在数据库完成，支持分页与按需加载（不再有隐藏数量上限）。"""
+    where, args = [], []
     if scope == "all":
-        rows = DB.q("SELECT i.*, t.name FROM images i LEFT JOIN tasks t ON t.id=i.task_id"
-                    " ORDER BY i.id DESC LIMIT 1000")
+        pass
     elif scope == "fav":
-        rows = DB.q("SELECT i.*, t.name FROM images i LEFT JOIN tasks t ON t.id=i.task_id"
-                    " WHERE COALESCE(i.fav,0)=1 ORDER BY i.id DESC LIMIT 1000")
+        where.append("COALESCE(i.fav,0)=1")
     else:
-        rows = DB.q("SELECT i.*, t.name FROM images i LEFT JOIN tasks t ON t.id=i.task_id"
-                    " WHERE i.batch_id=? ORDER BY i.id DESC LIMIT 1000", (batch,))
+        where.append("i.batch_id=?")
+        args.append(batch)
     if rating > 0:
-        rows = [r for r in rows if (r.get("rating") or 0) >= rating]
+        where.append("COALESCE(i.rating,0) >= ?")
+        args.append(rating)
+    if unrated == 1:
+        where.append("COALESCE(i.rating,0) = 0")
     if fav == 1:
-        rows = [r for r in rows if (r.get("fav") or 0) == 1]
+        where.append("COALESCE(i.fav,0) = 1")
     if lora:
-        rows = [r for r in rows if lora.lower() in (r.get("loras") or "").lower()]
+        where.append("LOWER(i.loras) LIKE ?")
+        args.append("%" + lora.lower() + "%")
     if ratio:
-        rows = [r for r in rows if (r.get("w") or 0) and (r.get("h") or 0) and
-                f"{r['w']}:{r['h']}".startswith(ratio)]
+        try:
+            a, b = [float(x) for x in str(ratio).split(":")[:2]]
+        except Exception:
+            a = b = 0
+        if a > 0 and b > 0:
+            # 设定比例精确匹配；实际画幅按 4% 容差匹配（832x1216 这类整数尺寸也能落到 2:3）
+            where.append("(i.ratio = ? OR (i.aspect IS NOT NULL AND i.aspect > 0 AND "
+                         "ABS(i.aspect - ?) <= ?))")
+            args.extend([str(ratio), round(a / b, 5), round(a / b * 0.04 + 0.0001, 5)])
     if q:
-        ql = q.lower()
-        rows = [r for r in rows if ql in (r.get("prompt") or "").lower() or ql in (r.get("name") or "").lower()]
-    if sort == "rating":
-        rows.sort(key=lambda r: (-(r.get("rating") or 0), -(r.get("id") or 0)))
-    elif sort == "fav":
-        rows.sort(key=lambda r: (-(r.get("fav") or 0), -(r.get("rating") or 0), -(r.get("id") or 0)))
-    return {"items": rows}
+        ql = "%" + q.strip().lower() + "%"
+        where.append("(LOWER(COALESCE(i.prompt,'')) LIKE ? OR LOWER(COALESCE(t.name,'')) LIKE ?)")
+        args.extend([ql, ql])
+    w = (" WHERE " + " AND ".join(where)) if where else ""
+    order = {
+        "rating": "COALESCE(i.rating,0) DESC, i.id DESC",
+        "fav": "COALESCE(i.fav,0) DESC, COALESCE(i.rating,0) DESC, i.id DESC",
+        "old": "i.id ASC",
+    }.get(sort, "i.id DESC")
+    lim = max(1, min(int(limit or 200), 1000))
+    off = max(0, int(offset or 0))
+    total = DB.q(f"SELECT COUNT(*) n FROM images i LEFT JOIN tasks t ON t.id=i.task_id{w}",
+                 tuple(args), one=True)["n"]
+    rows = DB.q(f"SELECT i.*, t.name FROM images i LEFT JOIN tasks t ON t.id=i.task_id{w}"
+                f" ORDER BY {order} LIMIT ? OFFSET ?", tuple(args) + (lim, off))
+    more = 1 if (off + len(rows)) < total else 0
+    if has_more:
+        more = 1 if more else 0
+    return {"items": rows, "total": total, "limit": lim, "offset": off, "has_more": more}
+
+
+@app.get("/api/skip-existing")
+def skip_existing():
+    """断点续跑开关状态。"""
+    st = DB.get_settings()
+    return ok(enabled=bool(st.get("skipExisting", True)),
+              outdir=st.get("outDir") or os.path.join(core.OUT_ROOT, "studio"))
+
+
+@app.post("/api/outputs/list")
+def list_out(p: dict):
+    """输出目录里已存在的成图（断点续跑：跳过目录里已出过的图）。"""
+    outdir = (p.get("outdir") or "").strip()
+    if not outdir:
+        outdir = DB.get_settings().get("outDir") or os.path.join(core.OUT_ROOT, "studio")
+    files = sorted(core.existing_outputs(outdir))
+    return ok(files=files, outdir=outdir, count=len(files))
+
+
+@app.get("/api/log")
+def gen_log(limit: int = 200):
+    """生成日志（对应旧版页面内 log 区）：读取输出目录下的 _studio_log.jsonl。"""
+    outdir = DB.get_settings().get("outDir") or os.path.join(core.OUT_ROOT, "studio")
+    path = os.path.join(outdir, "_studio_log.jsonl")
+    lines = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for ln in f.readlines()[-int(limit or 200):]:
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    lines.append(json.loads(ln))
+                except Exception:
+                    lines.append({"raw": ln})
+    except Exception:
+        lines = []
+    return ok(items=lines, path=path)
 
 
 @app.get("/api/stats/summary")
@@ -607,25 +672,55 @@ def images_rate(p: dict):
 
 @app.post("/api/image/reuse")
 def image_reuse(p: dict):
-    """一键参数复用：把该图的快照写回批次（或全局）设置。"""
+    """一键参数复用：把该作品自身快照的真实参数写回目标作用域。
+
+    - 目标作用域由调用方指定（batch 传批次 id / global），不写回已删除的原批次
+    - 随机 LoRA 作品复用「实际抽取到的组合」，而不是原始随机配置
+    - 复用后提示词不含触发词，避免二次注入重复
+    """
     iid = int(p.get("id") or 0)
     scope = p.get("scope") or "batch"
-    im = DB.q("SELECT i.*, t.snapshot FROM images i LEFT JOIN tasks t ON t.id=i.task_id WHERE i.id=?", (iid,), one=True)
-    if not im or not im.get("snapshot"):
-        raise HTTPException(404, "该图没有参数快照")
-    snap = json.loads(im["snapshot"])
+    target_batch = int(p.get("batch") or 0)
+    im = DB.q("SELECT i.* FROM images i WHERE i.id=?", (iid,), one=True)
+    if not im:
+        raise HTTPException(404, "作品不存在")
+    raw = im.get("snapshot")
+    if not raw:
+        raise HTTPException(404, "该作品没有参数快照")
+    snap = json.loads(raw)
     keys = ["unet", "clip", "clipType", "vae", "steps", "cfg", "sampler", "scheduler", "denoise",
-            "up", "upSteps", "upDen", "pxScale", "loraMode", "loraFixed"]
+            "up", "upSteps", "upDen", "upCfg", "upSampler", "upScheduler", "upMax",
+            "pxScale", "ratio", "seed"]
     patch = {k: snap[k] for k in keys if k in snap}
-    if scope == "global":
-        DB.set_settings(patch)
-    else:
-        cur = DB.q("SELECT overrides FROM batches WHERE id=?", (im["batch_id"],), one=True)
-        data = json.loads(cur["overrides"]) if cur and cur.get("overrides") else {}
+    # LoRA：优先用实际抽取结果（snap['loras']），退回 loraFixed
+    actual = snap.get("loras") or snap.get("loraFixed") or []
+    if actual:
+        patch["loraMode"] = "fixed"
+        patch["loraFixed"] = actual
+    # 触发词：复用时带原始提示词（不含已注入的触发词），否则会二次注入
+    if snap.get("rawPrompt"):
+        patch["_rawPrompt"] = snap["rawPrompt"]
+    layer = "global"
+    if scope == "batch":
+        if not target_batch:
+            target_batch = int(im.get("batch_id") or 0)
+        if not target_batch:
+            raise HTTPException(400, "目标批次不存在或已删除，请先选择要写入的批次")
+        row = DB.q("SELECT id, overrides FROM batches WHERE id=?", (target_batch,), one=True)
+        if not row:
+            raise HTTPException(404, "目标批次已删除，请选择其他批次")
+        data = json.loads(row["overrides"]) if row.get("overrides") else {}
         data.update(patch)
         DB.x("UPDATE batches SET overrides=?, updated_at=? WHERE id=?",
-             (json.dumps(data, ensure_ascii=False), now(), im["batch_id"]))
-    return ok(applied=patch)
+             (json.dumps(data, ensure_ascii=False), now(), target_batch))
+        layer = "batch"
+    else:
+        cur = DB.get_settings()
+        merged = dict(cur)
+        merged.update(patch)
+        DB.set_settings(patch)
+        layer = "global"
+    return ok(applied=patch, layer=layer, batch=target_batch)
 
 
 @app.post("/api/param")
@@ -1252,7 +1347,7 @@ def run(p: dict):
             v = (merged.get(k) or "").strip()
             if v and v not in pool:
                 raise HTTPException(400, f"{k}={v} 不在当前 ComfyUI 可用列表中，请重新选择")
-    return SCH.run_batch(b, p.get("ids"))
+    return SCH.run_batch(b, p.get("ids"), (p.get("mode") or "append"))
 
 
 @app.post("/api/pause")
@@ -1501,12 +1596,15 @@ def combos():
 
 
 @app.post("/api/combo/save")
-def combo_save(r: ComboReq):
+def combo_save(r):
+    if isinstance(r, dict):
+        r = ComboReq(**r)
     s = DB.get_settings()
     items = s.get("loraCombos", [])
     cid = int(time.time() * 1000)
     items = [c for c in items if c.get("name") != r.name]
-    items.append({"id": cid, "name": r.name, "loras": r.loras, "note": r.note})
+    items.append({"id": cid, "name": r.name, "loras": r.loras, "note": r.note,
+                  "params": r.params or {}, "kind": r.kind or "lora"})
     DB.set_settings({"loraCombos": items})
     return ok(id=cid, items=items)
 
@@ -1521,12 +1619,31 @@ def combo_delete(p: dict):
 
 @app.post("/api/combo/apply")
 def combo_apply(p: dict):
+    """应用预设：可写全局或指定批次；kind=full 时同时恢复完整生成配置。"""
     s = DB.get_settings()
     c = next((x for x in s.get("loraCombos", []) if x.get("name") == p.get("name")), None)
     if not c:
         raise HTTPException(404, "组合不存在")
-    DB.set_settings({"loraMode": "fixed", "loraFixed": c["loras"]})
-    return ok(settings=DB.get_settings())
+    patch = {"loraMode": "fixed", "loraFixed": c.get("loras") or []}
+    params = c.get("params") or {}
+    for k, v in params.items():
+        if k in ("unet", "clip", "clipType", "vae", "steps", "cfg", "sampler", "scheduler",
+                 "denoise", "up", "upSteps", "upDen", "upCfg", "upSampler", "upScheduler",
+                 "upMax", "pxScale", "ratio", "pre", "post", "injectTrigger"):
+            patch[k] = v
+    scope = p.get("scope") or "global"
+    bid = int(p.get("batch") or 0)
+    if scope == "batch" and bid:
+        row = DB.q("SELECT id, overrides FROM batches WHERE id=?", (bid,), one=True)
+        if not row:
+            raise HTTPException(404, "批次不存在")
+        data = json.loads(row["overrides"]) if row.get("overrides") else {}
+        data.update(patch)
+        DB.x("UPDATE batches SET overrides=?, updated_at=? WHERE id=?",
+             (json.dumps(data, ensure_ascii=False), now(), bid))
+        return ok(layer="batch", batch=bid, applied=patch)
+    DB.set_settings(patch)
+    return ok(layer="global", applied=patch, settings=DB.get_settings())
 
 
 # ------------------------------------------------------------------ 预设 / 备注 / 打开目录

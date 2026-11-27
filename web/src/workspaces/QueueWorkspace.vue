@@ -9,6 +9,15 @@ const counts = ref<Record<string, number>>({})
 const total = ref(0)
 const filter = ref<'all' | 'failed' | 'interrupted' | 'save_failed'>('all')
 const busy = ref(false)
+const showLog = ref(false)
+const logs = ref<any[]>([])
+
+async function loadLog() {
+  try {
+    const r = await api.genLog(300)
+    logs.value = r.items
+  } catch (e: any) { logs.value = [] }
+}
 
 async function load() {
   const r = await api.summary(S.batch)
@@ -79,6 +88,7 @@ async function resaveOne(id: number) {
       <div class="grow"></div>
       <button :disabled="busy" @click="retryAll">仅重试失败项</button>
       <button :disabled="busy" @click="resaveAll">批量补存</button>
+      <button class="ghost" @click="showLog = !showLog; if (showLog) loadLog()">生成日志</button>
     </div>
 
     <div class="chips">
@@ -92,6 +102,17 @@ async function resaveOne(id: number) {
               :key="f.k" class="ghost" :class="{ on: filter === f.k }" @click="filter = f.k as any">{{ f.t }}</button>
       <div class="grow"></div>
       <span class="mono">{{ shown.length }} 条</span>
+    </div>
+
+    <div v-if="showLog" class="logpanel scroll">
+      <div class="mono dim" style="padding:6px 12px">
+        生成日志（输出目录 _studio_log.jsonl）· {{ logs.length }} 条
+      </div>
+      <div v-for="(l, i) in logs" :key="i" class="logline mono">
+        <span class="dim">{{ l.ts || l.time || '' }}</span>
+        <span>{{ l.msg || l.event || JSON.stringify(l) }}</span>
+      </div>
+      <div v-if="!logs.length" class="hint" style="padding:8px 12px">暂无日志</div>
     </div>
 
     <div class="body scroll">
@@ -119,6 +140,9 @@ async function resaveOne(id: number) {
 </template>
 
 <style scoped>
+.logpanel{max-height:220px;border-bottom:1px solid var(--border-subtle);background:var(--bg-input)}
+.logline{display:flex;gap:8px;padding:2px 12px;font-size:10.5px;color:var(--text-secondary)}
+.logline .dim{color:var(--text-group);min-width:64px}
 .queue{grid-row:2;grid-column:2/-1;background:var(--bg-canvas);display:flex;flex-direction:column;min-height:0}
 .bar{display:flex;align-items:center;gap:10px;padding:8px 12px;background:var(--bg-surface);
   border-bottom:1px solid var(--border-subtle)}

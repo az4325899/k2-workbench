@@ -38,15 +38,17 @@ async function j<T>(p: string, body?: any): Promise<T> {
 export const api = {
   boot: () => j<Boot>('/api/bootstrap'),
   tasks: (batch: number) => j<{ items: Task[]; total: number }>(`/api/tasks?batch=${batch}`),
-  images: (batch: number, f: { rating?: number; fav?: number; lora?: string; ratio?: string; q?: string; scope?: string; sort?: string } = {}) => {
-    const qs = Object.entries(f).filter(([, v]) => v !== '' && v !== undefined && v !== 0)
+  images: (batch: number, f: { rating?: number; fav?: number; lora?: string; ratio?: string; q?: string; scope?: string; sort?: string; limit?: number; offset?: number; unrated?: number } = {}) => {
+    const qs = Object.entries(f).filter(([, v]) => v !== '' && v !== undefined && v !== null)
       .map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join('&')
-    return j<{ items: ImageRow[] }>(`/api/images?batch=${batch}` + (qs ? '&' + qs : ''))
+    return j<{ items: ImageRow[]; total: number; limit: number; offset: number; has_more: number }>(
+      `/api/images?batch=${batch}` + (qs ? '&' + qs : ''))
   },
   imageDetail: (id: number) => j<any>('/api/image/detail?id=' + id),
   rateMany: (ids: number[], patch: { rating?: number; fav?: boolean }) =>
     j<{ count: number }>('/api/images/rate', { ids, ...patch }),
-  saveCombo: (name: string) => j('/api/combo/save', { name }),
+  saveCombo: (name: string, loras: any[] = [], params: any = {}, kind = 'lora') =>
+    j<{ items: any[] }>('/api/combo/save', { name, loras, params, kind }),
   compose: (batch: number, prompt: string, neg: string, count: number, ratio = '') =>
     j<{ ok: boolean; tasks: number[]; count: number; appended?: number; error?: string }>(
       '/api/compose', { batch, prompt, neg, count, ratio }),
@@ -54,6 +56,9 @@ export const api = {
     j<{ deleted: number; trashed: number; purged: number; failed: any[] }>('/api/image/delete', { ids, mode }),
   restoreImages: (ids: number[]) => j<{ restored: number; failed: any[] }>('/api/image/restore', { ids }),
   trashList: () => j<{ items: any[] }>('/api/trash'),
+  genLog: (limit = 200) => j<{ items: any[]; path: string }>(`/api/log?limit=${limit}`),
+  listOutputs: (outdir = '') => j<{ files: string[]; outdir: string; count: number }>(
+    '/api/outputs/list', { outdir }),
   workflows: () => j<{ items: any[]; dirs: string[] }>('/api/workflows'),
   workflowParse: (body: { path?: string; json?: any }) => j<any>('/api/workflow/parse', body),
   workflowApply: (body: any) => j<any>('/api/workflow/apply', body),
@@ -61,8 +66,8 @@ export const api = {
     j<{ layer: string; effective: any }>('/api/param', { key, value, ...opts }),
   configExport: () => j<any>('/api/config/export'),
   configImport: (settings: Settings) => j('/api/config/import', { settings }),
-  reuse: (id: number, scope: 'batch' | 'global' = 'batch') =>
-    j<{ applied: Settings }>('/api/image/reuse', { id, scope }),
+  reuse: (id: number, scope: 'batch' | 'global' = 'batch', batch?: number) =>
+    j<{ applied: Settings; layer: string }>('/api/image/reuse', { id, scope, batch }),
   summary: (batch: number) =>
     j<{ counts: Record<string, number>; total: number; issues: Task[] }>(`/api/stats/summary?batch=${batch}`),
   regenBatch: (ids: number[], batch: number, variants: number, seedMode: 'same' | 'new', loraJitter: boolean) =>
@@ -78,7 +83,8 @@ export const api = {
   renameBatch: (id: number, name: string) => j('/api/batch/rename', { id, name }),
   delBatch: (id: number) => j('/api/batch/delete', { id }),
   settings: (patch: Settings) => j('/api/settings', patch),
-  run: (batch: number, ids?: number[]) => j<{ ok: boolean; error?: string }>('/api/run', { batch, ids }),
+  run: (batch: number, ids?: number[], mode: 'append' | 'switch' = 'append') =>
+    j<{ ok: boolean; error?: string; switching?: number[]; note?: string }>('/api/run', { batch, ids, mode }),
   pause: () => j('/api/pause', {}),
   resume: () => j('/api/resume', {}),
   stop: (interrupt = false) => j<{ note?: string }>('/api/stop', { interrupt }),
@@ -106,7 +112,8 @@ export const api = {
   sheet: (batch: number) => j<{ ok: boolean; path: string; count: number }>('/api/sheet', { batch }),
   preset: (name: string) => j<{ settings: Settings }>('/api/preset', { name }),
   loraStats: () => j<{ items: { name: string; uses: number }[] }>('/api/lora/stats'),
-  comboApply: (name: string) => j<{ settings: Settings }>('/api/combo/apply', { name }),
+  comboApply: (name: string, scope = 'global', batch?: number) =>
+    j<{ layer: string; applied: Settings }>('/api/combo/apply', { name, scope, batch }),
   scope: (batch: number, ids: number[]) =>
     j<ScopeView>(`/api/scope?batch=${batch}&ids=${ids.join(',')}`),
   batchOverrides: (id: number, patch: Settings) => j('/api/batch/overrides', { id, patch }),
