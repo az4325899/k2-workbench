@@ -56,6 +56,43 @@ export const api = {
     j<{ deleted: number; trashed: number; purged: number; failed: any[] }>('/api/image/delete', { ids, mode }),
   restoreImages: (ids: number[]) => j<{ restored: number; failed: any[] }>('/api/image/restore', { ids }),
   trashList: () => j<{ items: any[] }>('/api/trash'),
+  // ---------------- 模型资源中心（Civitai）
+  civSearch: (f: Record<string, any>) => {
+    const qs = Object.entries(f).filter(([, v]) => v !== '' && v !== undefined && v !== null)
+      .map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join('&')
+    return j<{ items: any[]; nextCursor?: string; nextPage?: string; stale: boolean; count: number }>(
+      '/api/civitai/search' + (qs ? '?' + qs : ''))
+  },
+  civModel: (id: number) => j<{ model: any }>('/api/civitai/model/' + id),
+  civVersion: (id: number) => j<{ version: any }>('/api/civitai/version/' + id),
+  civImages: (q: Record<string, any>) => {
+    const qs = Object.entries(q).filter(([, v]) => v !== '' && v !== undefined && v !== 0)
+      .map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join('&')
+    return j<{ items: any[] }>('/api/civitai/images' + (qs ? '?' + qs : ''))
+  },
+  civBaseModels: () => j<{ items: string[]; discovered: boolean }>('/api/civitai/base-models'),
+  civSettings: () => j<any>('/api/civitai/settings'),
+  civSave: (p: Record<string, any>) => j<any>('/api/civitai/settings', p),
+  civTest: () => j<any>('/api/civitai/test', {}),
+  downloads: () => j<{ items: any[] }>('/api/downloads'),
+  downloadAdd: (versionId: number, destDir = '') =>
+    j<{ ok: boolean; id: number; dest?: string; existing?: boolean }>('/api/downloads', { versionId, destDir }),
+  downloadAct: (id: number, action: 'pause' | 'resume' | 'cancel' | 'retry') =>
+    j<{ item: any }>(`/api/downloads/${id}/${action}`, {}),
+  assets: () => j<{ items: any[] }>('/api/assets'),
+  assetsScan: (deep = true, lookup = true) => j<any>('/api/assets/scan', { deep, lookup }),
+  assetGet: (id: number) => j<{ asset: any }>('/api/assets/' + id),
+  assetSave: (id: number, patch: Record<string, any>) => j<{ asset: any }>('/api/assets/' + id, patch),
+  assetLink: (id: number, body: { modelId?: number; versionId?: number }) =>
+    j<{ asset: any }>(`/api/assets/${id}/link`, body),
+  assetAddImage: (id: number, body: Record<string, any>) => j<any>(`/api/assets/${id}/images`, body),
+  assetCover: (id: number, imageId: number) => j<{ asset: any }>(`/api/assets/${id}/cover`, { imageId }),
+  assetDelImage: (id: number, imageId: number) =>
+    j<{ asset: any }>(`/api/assets/${id}/images/delete`, { imageId }),
+  assetPull: (id: number) => j<{ added: number; asset: any }>(`/api/assets/${id}/samples/pull`, {}),
+  assetDelete: (id: number, keepFile = true) => j<any>(`/api/assets/${id}/delete`, { keepFile }),
+  workSamples: (imageId: number, assetIds: number[], cover = true) =>
+    j<any>(`/api/work/${imageId}/samples`, { assetIds, cover }),
   genLog: (limit = 200) => j<{ items: any[]; path: string }>(`/api/log?limit=${limit}`),
   listOutputs: (outdir = '') => j<{ files: string[]; outdir: string; count: number }>(
     '/api/outputs/list', { outdir }),

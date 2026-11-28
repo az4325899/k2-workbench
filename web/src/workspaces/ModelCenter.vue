@@ -1,0 +1,590 @@
+<script setup lang="ts">
+// 模型资源中心：在线探索 / 本地资产 / 下载管理 / 模型收藏（同一个一级页面）
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import Icon from '../components/Icon.vue'
+import { S, say, loadScope } from '../stores/useApp'
+import { api } from '../api'
+
+type Tab = 'online' | 'local' | 'downloads' | 'fav'
+const tab = ref<Tab>('online')
+
+/* ---------------- 在线探索 ---------------- */
+const q = ref('')
+const tagQ = ref('')
+const userQ = ref('')
+const sort = ref('Most Downloaded')
+const period = ref('')
+const baseModel = ref('Krea 2')
+const types = ref('LORA')
+const nsfw = ref('')
+const online = ref<any[]>([])
+const cursor = ref('')
+const loading = ref(false)
+const stale = ref(false)
+const baseModels = ref<string[]>([])
+const onlyInstalled = ref(false)
+const onlyFavOnline = ref(false)
+const favOnline = ref<Set<number>>(new Set(JSON.parse(localStorage.getItem('ks_civFav') || '[]')))
+
+const sel = ref<any>(null)
+const selVer = ref(0)
+const detailLoading = ref(false)
+
+const openUrl = (u: string) => { if (u) window.open(u, '_blank') }
+const broken = ref<Set<string>>(new Set())
+function imgErr(u: string) { broken.value.add(u) }
+const showImg = (u: string) => !!u && !broken.value.has(u)
+const img = (u: string, w = 512) => (u ? `/api/civitai/img?w=${w}&u=${encodeURIComponent(u)}` : '')
+const num = (n: number) => (n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n || 0))
+const mb = (kb: number) => (kb ? (kb / 1024).toFixed(0) + ' MB' : '—')
+
+async function search(reset = true) {
+  if (loading.value) return
+  loading.value = true
+  try {
+    const r = await api.civSearch({
+      query: q.value, tag: tagQ.value, username: userQ.value, types: types.value,
+      sort: sort.value, period: period.value, baseModels: baseModel.value, nsfw: nsfw.value,
+      limit: 24, cursor: reset ? '' : cursor.value,
+    })
+    online.value = reset ? r.items : online.value.concat(r.items)
+    cursor.value = r.nextCursor || ''
+    stale.value = r.stale
+  } catch (e: any) { say('搜索失败：' + e.message) } finally { loading.value = false }
+}
+
+const shownOnline = computed(() => online.value.filter(m => {
+  if (onlyInstalled.value && !m.installed) return false
+  if (onlyFavOnline.value && !favOnline.value.has(m.id)) return false
+  return true
+}))
+
+function toggleFavOnline(id: number) {
+  favOnline.value.has(id) ? favOnline.value.delete(id) : favOnline.value.add(id)
+  localStorage.setItem('ks_civFav', JSON.stringify([...favOnline.value]))
+}
+
+async function openModel(m: any) {
+  sel.value = m
+  selVer.value = 0
+  detailLoading.value = true
+  try {
+    const r = await api.civModel(m.id)
+    sel.value = r.model
+    selVer.value = 0
+  } catch (e: any) { say('读取详情失败：' + e.message) } finally { detailLoading.value = false }
+}
+
+const cv = computed(() => sel.value?.versions?.[selVer.value] || null)
+const selInstalledId = computed(() => {
+  const v = cv.value
+  if (!v) return 0
+  const hit = (sel.value?.versions || []).find((x: any) =>
+    (S.assets || []).some((a: any) => Number(a.version_id) === Number(x.id)))
+  return hit ? Number(hit.id) : 0
+})
+
+async function download(v: any) {
+  if (!v?.id) return
+  try {
+    const r = await api.downloadAdd(v.id, '')
+    say(r.existing ? '该版本已在下载队列中' : `已加入下载：${v.filename || v.name}`)
+    await loadDls()
+    tab.value = 'downloads'
+  } catch (e: any) { say('下载失败：' + e.message) }
+}
+
+/* ---------------- 下载管理 ---------------- */
+const dls = ref<any[]>([])
+let timer: any = null
+
+async function loadDls() {
+  try { dls.value = (await api.downloads()).items } catch { /* 忽略 */ }
+}
+function pct(d: any) { return d.size ? Math.min(100, Math.round((d.downloaded / d.size) * 100)) : 0 }
+function eta(d: any) {
+  if (!d.speed || !d.size || d.status !== 'downloading') return ''
+  const left = (d.size - d.downloaded) / (d.speed * 1024)
+  if (left <= 0) return ''
+  return left > 60 ? `${Math.round(left / 60)} 分` : `${Math.round(left)} 秒`
+}
+async function act(d: any, a: 'pause' | 'resume' | 'cancel' | 'retry') {
+  try { await api.downloadAct(d.id, a); await loadDls() } catch (e: any) { say('操作失败：' + e.message) }
+}
+
+/* ---------------- 本地资产 ---------------- */
+const assets = ref<any[]>([])
+const aKw = ref('')
+const aCompat = ref('all')
+const aSel = ref<any>(null)
+const edit = ref<any>({})
+const scanning = ref(false)
+
+const ASSET_LBL: Record<string, string> = {
+  verified: '已验证', preliminary: '初步匹配', partial: '部分匹配',
+  incompatible: '不兼容', unverified: '未验证', compatible: '初步匹配',
+}
+const KIND_LBL: Record<string, string> = { author: '作者', user: '我的', combo: '组合', test: '实验' }
+const DL_LBL: Record<string, string> = {
+  queued: '等待中', downloading: '下载中', paused: '已暂停', installing: '安装中',
+  done: '已安装', failed: '失败', cancelled: '已取消',
+}
+const assetStatus = (a: any) => a?.compat?.status || 'unverified'
+const assetLabel = (a: any) => ASSET_LBL[assetStatus(a)] || '未验证'
+
+const shownAssets = computed(() => assets.value.filter(a => {
+  const hay = [a.file, a.name, a.zh, a.author, a.effect, a.trigger, a.tags].filter(Boolean).join(' ').toLowerCase()
+  if (aKw.value && !hay.includes(aKw.value.toLowerCase())) return false
+  if (aCompat.value === 'usable' && !['verified', 'preliminary'].includes(assetStatus(a))) return false
+  if (aCompat.value === 'bad' && !['incompatible', 'partial'].includes(assetStatus(a))) return false
+  if (aCompat.value === 'unverified' && assetStatus(a) !== 'unverified') return false
+  return true
+}))
+
+async function loadAssets() {
+  try {
+    const r = await api.assets()
+    assets.value = r.items
+    S.assets = r.items
+    if (aSel.value) {
+      const again = r.items.find((x: any) => x.id === aSel.value.id)
+      if (again) { aSel.value = again; syncEdit(again) }
+    }
+  } catch (e: any) { say('读取资产失败：' + e.message) }
+}
+
+function syncEdit(a: any) {
+  edit.value = {
+    zh: a.zh || '', name: a.name || '', effect: a.effect || '', trigger: a.trigger || '',
+    weight: a.weight ?? '', clip_weight: a.clip_weight ?? '',
+    weight_min: a.weight_min ?? '', weight_max: a.weight_max ?? '',
+    tags: a.tags || '', source_url: a.source_url || '',
+  }
+}
+function pickAsset(a: any) { aSel.value = a; syncEdit(a); tab.value = 'local' }
+
+async function saveAsset() {
+  if (!aSel.value) return
+  try {
+    const r = await api.assetSave(aSel.value.id, edit.value)
+    aSel.value = r.asset
+    await loadAssets()
+    say('资料已保存')
+  } catch (e: any) { say('保存失败：' + e.message) }
+}
+
+async function scan() {
+  scanning.value = true
+  say('正在扫描本地 LoRA 并反查 Civitai…')
+  try {
+    const r = await api.assetsScan(true, true)
+    await loadAssets()
+    say(`扫描完成：${r.files} 个文件，哈希 ${r.hashed}，反查命中 ${r.matched}，资料迁移 ${r.notes_migrated}`)
+  } catch (e: any) { say('扫描失败：' + e.message) } finally { scanning.value = false }
+}
+
+async function setCover(imgId: number) {
+  if (!aSel.value) return
+  const r = await api.assetCover(aSel.value.id, imgId)
+  aSel.value = r.asset
+  await loadAssets()
+  say('已设为封面')
+}
+async function delSample(imgId: number) {
+  if (!aSel.value) return
+  const r = await api.assetDelImage(aSel.value.id, imgId)
+  aSel.value = r.asset
+  await loadAssets()
+}
+async function pullSamples() {
+  if (!aSel.value) return
+  try {
+    const r = await api.assetPull(aSel.value.id)
+    aSel.value = r.asset
+    await loadAssets()
+    say(`已拉取 ${r.added} 张作者样图`)
+  } catch (e: any) { say('拉取失败：' + e.message) }
+}
+async function uploadSample(ev: Event) {
+  const f = (ev.target as HTMLInputElement).files?.[0]
+  if (!f || !aSel.value) return
+  const fd = new FormData()
+  fd.append('file', f)
+  try {
+    const up = await fetch('/api/upload/sample', { method: 'POST', body: fd }).then(r => r.json())
+    await api.assetAddImage(aSel.value.id, { path: up.path, kind: 'user' })
+    await loadAssets()
+    aSel.value = (await api.assetGet(aSel.value.id)).asset
+    say('已加入样图')
+  } catch (e: any) { say('上传失败：' + e.message) }
+}
+
+async function mountToWork(a: any, useAuthorWeight = false) {
+  const w = (useAuthorWeight && a.weight) ? Number(a.weight) : 0.6
+  const sc = (useAuthorWeight && a.clip_weight) ? Number(a.clip_weight) : 0
+  const body = { loraMode: 'fixed', loraFixed: [{ name: a.file, weight: w, clipWeight: sc }] }
+  try {
+    await api.setParam('loraMode', 'fixed', { scope: S.scope, batch: S.batch })
+    await api.setParam('loraFixed', body.loraFixed, { scope: S.scope, batch: S.batch })
+    await loadScope()
+    say(`已挂载 ${a.file}（权重 ${w}${sc ? ' / CLIP ' + sc : ''}）`)
+  } catch (e: any) { say('挂载失败：' + e.message) }
+}
+
+/* ---------------- 生命周期 ---------------- */
+onMounted(async () => {
+  await Promise.all([search(true), loadAssets(), loadDls()])
+  try { baseModels.value = (await api.civBaseModels()).items } catch { baseModels.value = [] }
+  timer = setInterval(() => { if (tab.value === 'downloads') loadDls() }, 1200)
+})
+onUnmounted(() => clearInterval(timer))
+watch(baseModel, () => search(true))
+watch(sort, () => search(true))
+watch(period, () => search(true))
+</script>
+
+<template>
+  <main class="mc">
+    <div class="tabs">
+      <button :class="{ on: tab === 'online' }" @click="tab = 'online'">在线探索</button>
+      <button :class="{ on: tab === 'local' }" @click="tab = 'local'; loadAssets()">本地资产</button>
+      <button :class="{ on: tab === 'downloads' }" @click="tab = 'downloads'; loadDls()">
+        下载管理 <b v-if="dls.filter(d => ['downloading', 'queued'].includes(d.status)).length">
+          {{ dls.filter(d => ['downloading', 'queued'].includes(d.status)).length }}</b>
+      </button>
+      <button :class="{ on: tab === 'fav' }" @click="tab = 'fav'">模型收藏</button>
+      <div class="grow"></div>
+      <span v-if="stale" class="badge warn" title="网络请求失败，显示的是本地缓存">离线缓存</span>
+    </div>
+
+    <!-- ================= 在线探索 ================= -->
+    <div v-if="tab === 'online'" class="body">
+      <div class="explore">
+        <div class="filters">
+          <input v-model="q" placeholder="关键词（模型名/描述）" @keyup.enter="search(true)" />
+          <input v-model="tagQ" placeholder="标签" style="width:110px" @keyup.enter="search(true)" />
+          <input v-model="userQ" placeholder="作者" style="width:110px" @keyup.enter="search(true)" />
+          <select v-model="types">
+            <option value="LORA">LoRA</option>
+            <option value="">全部类型</option>
+            <option value="Checkpoint">Checkpoint</option>
+            <option value="TextualInversion">Embedding</option>
+          </select>
+          <select v-model="baseModel">
+            <option value="">全部底模</option>
+            <option v-for="b in baseModels" :key="b" :value="b">{{ b }}</option>
+            <option v-if="!baseModels.includes('Krea 2')" value="Krea 2">Krea 2</option>
+          </select>
+          <select v-model="sort">
+            <option>Most Downloaded</option>
+            <option>Newest</option>
+            <option>Highest Rated</option>
+          </select>
+          <select v-model="period">
+            <option value="">全部时间</option>
+            <option value="Day">近 24 小时</option>
+            <option value="Week">近一周</option>
+            <option value="Month">近一月</option>
+            <option value="Year">近一年</option>
+          </select>
+          <select v-model="nsfw">
+            <option value="">默认分级</option>
+            <option value="None">仅安全</option>
+            <option value="Soft">含轻度</option>
+            <option value="Mature">含成人</option>
+          </select>
+          <button class="primary" :disabled="loading" @click="search(true)">{{ loading ? '搜索中…' : '搜索' }}</button>
+          <button class="ghost" :class="{ on: onlyInstalled }" @click="onlyInstalled = !onlyInstalled">已安装</button>
+          <button class="ghost" :class="{ on: onlyFavOnline }" @click="onlyFavOnline = !onlyFavOnline">收藏</button>
+        </div>
+
+        <div class="grid scroll">
+          <figure v-for="m in shownOnline" :key="m.id" class="civcard" @click="openModel(m)">
+            <div class="cover">
+              <img v-if="showImg(m.cover)" :src="img(m.cover, 400)" loading="lazy" alt="" @error="imgErr(m.cover)" />
+              <div v-else class="noimg">封面加载失败</div>
+              <span v-if="m.installed" class="tag ok">已安装</span>
+              <button class="favstar" :class="{ on: favOnline.has(m.id) }" @click.stop="toggleFavOnline(m.id)">
+                <Icon n="star" :s="13" />
+              </button>
+            </div>
+            <figcaption>
+              <b>{{ m.name }}</b>
+              <i class="mono">{{ m.creator || '未提供' }} · {{ m.versions[0]?.baseModel || '—' }}</i>
+              <i class="mono dim">↓{{ num(m.stats?.downloadCount) }} · ♥{{ num(m.stats?.thumbsUpCount) }} · {{ mb(m.versions[0]?.sizeKB) }}</i>
+            </figcaption>
+          </figure>
+          <div v-if="!shownOnline.length && !loading" class="empty">没有匹配的模型（试试切换底模或清空关键词）</div>
+        </div>
+
+        <div v-if="cursor" class="morebar">
+          <button class="ghost" :disabled="loading" @click="search(false)">加载更多</button>
+        </div>
+      </div>
+
+      <!-- 详情检查器 -->
+      <aside v-if="sel" class="detail scroll">
+        <header>
+          <b>{{ sel.name }}</b>
+          <button class="ghost tiny" @click="sel = null">关闭</button>
+        </header>
+        <div v-if="detailLoading" class="hint">读取中…</div>
+        <div class="chips">
+          <span class="chip">{{ sel.type }}</span>
+          <span class="chip" :class="{ bad: sel.nsfw }">{{ sel.nsfw ? '含成人内容' : '安全' }}</span>
+          <span class="chip">作者 {{ sel.creator || '未提供' }}</span>
+        </div>
+        <div class="ver">
+          <select v-model.number="selVer">
+            <option v-for="(v, i) in sel.versions" :key="v.id" :value="i">
+              {{ v.name }} · {{ v.baseModel }} · {{ mb(v.sizeKB) }}
+            </option>
+          </select>
+          <span v-if="selInstalledId === cv?.id" class="badge ok">已安装</span>
+        </div>
+        <div v-if="cv" class="kv">
+          <div><span>文件</span><b class="mono">{{ cv.filename || '未提供' }}</b></div>
+          <div><span>格式</span><b>{{ cv.format || '未提供' }}{{ cv.precision ? ' · ' + cv.precision : '' }}</b></div>
+          <div><span>SHA256</span><b class="mono small">{{ cv.sha256 ? cv.sha256.slice(0, 16) + '…' : '未提供' }}</b></div>
+          <div><span>触发词</span><b>{{ cv.trainedWords?.length ? cv.trainedWords.join(', ') : '作者未标注' }}</b></div>
+          <div><span>发布</span><b>{{ (cv.publishedAt || '').slice(0, 10) || '未提供' }}</b></div>
+          <div><span>许可</span><b>{{ sel.license?.length ? sel.license.join('；') : '未提供' }}</b></div>
+          <div><span>样图</span><b>{{ cv.images?.length || 0 }} 张（作者发布）</b></div>
+        </div>
+        <div class="acts">
+          <button class="primary" :disabled="selInstalledId === cv?.id" @click="download(cv)">
+            {{ selInstalledId === cv?.id ? '已安装' : '下载并安装' }}
+          </button>
+          <button class="ghost" @click="openUrl(sel.url)">在浏览器打开</button>
+        </div>
+        <div class="samples">
+          <figure v-for="(im, i) in (cv?.images || [])" :key="i">
+            <img v-if="showImg(im.url)" :src="img(im.url, 420)" loading="lazy" alt="" @error="imgErr(im.url)" />
+            <div v-else class="noimg small">样图不可用</div>
+          </figure>
+        </div>
+        <div class="note">
+          作者样图可能使用了多个模型组合，不能当作「单个 LoRA 的效果」；本页不展示无法获取的生成参数。
+        </div>
+        <details class="desc">
+          <summary>作者原始介绍</summary>
+          <div class="html" v-html="sel.description || '未提供'"></div>
+        </details>
+      </aside>
+    </div>
+
+    <!-- ================= 本地资产 ================= -->
+    <div v-else-if="tab === 'local'" class="body">
+      <div class="explore">
+        <div class="filters">
+          <input v-model="aKw" placeholder="搜索文件名 / 中文名 / 作者 / 触发词" style="flex:1" />
+          <select v-model="aCompat">
+            <option value="all">全部兼容状态</option>
+            <option value="usable">可用（已验证/初步匹配）</option>
+            <option value="bad">有问题（部分/不兼容）</option>
+            <option value="unverified">未验证</option>
+          </select>
+          <button :disabled="scanning" @click="scan">{{ scanning ? '扫描中…' : '扫描并反查' }}</button>
+        </div>
+        <div class="grid scroll">
+          <figure v-for="a in shownAssets" :key="a.id" class="asset" :class="{ cur: aSel?.id === a.id }"
+                  @click="pickAsset(a)">
+            <div class="cover">
+              <img v-if="a.cover" :src="'/api/asset/image?path=' + encodeURIComponent(a.cover)" loading="lazy" alt="" />
+              <div v-else class="noimg">无样图</div>
+              <span class="tag" :class="assetStatus(a)">{{ assetLabel(a) }}</span>
+              <span v-if="a.images?.length" class="cnt mono">{{ a.images.length }}</span>
+            </div>
+            <figcaption>
+              <b>{{ a.zh || a.name || a.file }}</b>
+              <i class="mono">{{ a.author || '未知作者' }} · {{ a.base_model || '—' }}</i>
+              <i class="mono dim">{{ a.file }}</i>
+            </figcaption>
+          </figure>
+          <div v-if="!shownAssets.length" class="empty">还没有本地资产 —— 点「扫描并反查」</div>
+        </div>
+      </div>
+
+      <aside v-if="aSel" class="detail scroll">
+        <header>
+          <b>{{ aSel.zh || aSel.name || aSel.file }}</b>
+          <button class="ghost tiny" @click="aSel = null">关闭</button>
+        </header>
+        <div class="chips">
+          <span class="chip" :class="assetStatus(aSel)">{{ assetLabel(aSel) }}</span>
+          <span class="chip">{{ aSel.base_model || '底模未知' }}</span>
+          <span class="chip mono">{{ (aSel.size / 1024 / 1024).toFixed(0) }} MB</span>
+        </div>
+        <div class="hint">{{ aSel.compat?.evidence || '' }}</div>
+
+        <div class="samples">
+          <figure v-for="im in aSel.images" :key="im.id" class="sa">
+            <img :src="'/api/asset/image?path=' + encodeURIComponent(im.path)" loading="lazy" alt="" />
+            <div class="ops">
+              <button class="mini" :class="{ on: im.is_cover }" @click="setCover(im.id)">封面</button>
+              <button class="mini danger" @click="delSample(im.id)">删</button>
+            </div>
+            <span class="kind mono">{{ KIND_LBL[im.kind] || im.kind }}</span>
+          </figure>
+          <div v-if="!aSel.images?.length" class="empty small">无样图</div>
+        </div>
+        <div class="acts">
+          <label class="ghost tiny filebtn">上传样图<input type="file" accept="image/*" hidden @change="uploadSample" /></label>
+          <button class="ghost tiny" @click="pullSamples">拉作者样图</button>
+          <button v-if="aSel.version_id" class="ghost tiny" @click="openUrl(aSel.source_url)">来源页</button>
+        </div>
+
+        <div class="edit">
+          <label>中文名<input v-model="edit.zh" /></label>
+          <label>原始名<input v-model="edit.name" /></label>
+          <label>效果说明<textarea v-model="edit.effect" rows="2"></textarea></label>
+          <label>触发词<input v-model="edit.trigger" /></label>
+          <div class="two">
+            <label>推荐权重<input v-model.number="edit.weight" type="number" step="0.05" min="0" max="3" /></label>
+            <label>CLIP<input v-model.number="edit.clip_weight" type="number" step="0.05" min="-1" max="3" /></label>
+          </div>
+          <div class="two">
+            <label>权重下限<input v-model.number="edit.weight_min" type="number" step="0.05" /></label>
+            <label>权重上限<input v-model.number="edit.weight_max" type="number" step="0.05" /></label>
+          </div>
+          <label>标签<input v-model="edit.tags" placeholder="逗号分隔" /></label>
+          <button @click="saveAsset">保存资料</button>
+        </div>
+
+        <div class="acts">
+          <button class="primary" @click="mountToWork(aSel, true)">按推荐权重挂载</button>
+          <button class="ghost" @click="mountToWork(aSel, false)">用默认权重挂载</button>
+        </div>
+      </aside>
+    </div>
+
+    <!-- ================= 下载管理 ================= -->
+    <div v-else-if="tab === 'downloads'" class="dlwrap scroll">
+      <div class="empty" v-if="!dls.length">下载队列是空的</div>
+      <div v-for="d in dls" :key="d.id" class="dlrow">
+        <div class="dtop">
+          <b>{{ d.name || d.filename }}</b>
+          <span class="mono dim">{{ d.version_name }} · {{ d.base_model || '—' }}</span>
+          <div class="grow"></div>
+          <span class="chip" :class="d.status">{{ DL_LBL[d.status] || d.status }}</span>
+        </div>
+        <div class="bar2"><i :style="{ width: pct(d) + '%' }"></i></div>
+        <div class="dmeta mono">
+          {{ (d.downloaded / 1024 / 1024).toFixed(1) }} / {{ (d.size / 1024 / 1024).toFixed(1) }} MB
+          · {{ d.speed ? d.speed.toFixed(1) + ' MB/s' : '—' }}
+          <template v-if="eta(d)"> · 剩余 {{ eta(d) }}</template>
+          <span v-if="d.error" class="err"> · {{ d.error }}</span>
+        </div>
+        <div class="dacts">
+          <button v-if="d.status === 'downloading'" class="ghost tiny" @click="act(d, 'pause')">暂停</button>
+          <button v-if="['paused', 'failed', 'cancelled'].includes(d.status)" class="ghost tiny"
+                  @click="act(d, d.status === 'failed' ? 'retry' : 'resume')">
+            {{ d.status === 'failed' ? '重试' : '继续' }}
+          </button>
+          <button v-if="!['done', 'cancelled'].includes(d.status)" class="ghost tiny danger"
+                  @click="act(d, 'cancel')">取消</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ================= 模型收藏 ================= -->
+    <div v-else class="body">
+      <div class="explore">
+        <div class="filters"><b>在线收藏（{{ favOnline.size }}）</b>
+          <span class="hint">在「在线探索」点卡片右上角星标即可收藏</span></div>
+        <div class="grid scroll">
+          <figure v-for="m in online.filter(x => favOnline.has(x.id))" :key="m.id" class="civcard" @click="openModel(m)">
+            <div class="cover">
+              <img v-if="showImg(m.cover)" :src="img(m.cover, 400)" loading="lazy" alt="" @error="imgErr(m.cover)" />
+              <div v-else class="noimg">封面加载失败</div>
+            </div>
+            <figcaption><b>{{ m.name }}</b><i class="mono">{{ m.creator }}</i></figcaption>
+          </figure>
+          <div v-if="!favOnline.size" class="empty">还没有收藏</div>
+        </div>
+      </div>
+    </div>
+  </main>
+</template>
+
+<style scoped>
+.mc{grid-row:2;display:flex;flex-direction:column;background:var(--bg-canvas);min-width:0;height:100%;overflow:hidden}
+.tabs{display:flex;gap:4px;padding:6px 12px;border-bottom:1px solid var(--border-subtle);background:var(--bg-surface)}
+.tabs button{border:0;background:transparent;padding:5px 12px;border-radius:var(--r-sm);color:var(--text-secondary);font-size:12.5px}
+.tabs button.on{background:var(--bg-selected);color:var(--text-primary)}
+.tabs b{color:var(--accent);margin-left:4px}
+.body{flex:1;display:grid;grid-template-columns:minmax(0,1fr) 380px;min-height:0}
+.explore{display:flex;flex-direction:column;min-width:0;min-height:0}
+.filters{display:flex;gap:6px;align-items:center;padding:8px 12px;flex-wrap:nowrap;overflow-x:auto;
+  border-bottom:1px solid var(--border-subtle);font-size:11.5px}
+.filters input,.filters select{height:26px;font-size:11.5px;min-width:0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(178px,1fr));gap:10px;padding:10px 12px;align-content:start}
+.civcard{padding:0;overflow:hidden;border-radius:5px;background:var(--bg-surface);cursor:pointer;
+  box-shadow:inset 0 0 0 1px var(--border-subtle)}
+.civcard:hover{box-shadow:inset 0 0 0 1px var(--accent)}
+.cover{position:relative;aspect-ratio:3/4;overflow:hidden;background:#111}
+.cover img{width:100%;height:100%;object-fit:cover;display:block}
+.noimg{display:grid;place-items:center;height:100%;color:var(--text-group);font-size:11px}
+.noimg.small{aspect-ratio:3/4}
+.tag{position:absolute;left:6px;top:6px;font-size:9.5px;padding:1px 5px;border-radius:2px;background:#000000b0;color:#ddd}
+.tag.verified,.tag.ok,.tag.compatible{color:#A8E05F;border:1px solid rgba(168,224,95,.5)}
+.tag.incompatible{color:#E9A5A5;border:1px solid rgba(233,165,165,.5)}
+.tag.partial,.tag.unverified,.tag.preliminary{color:#E3C77A;border:1px solid rgba(227,199,122,.45)}
+.favstar{position:absolute;right:6px;top:6px;width:22px;height:22px;border-radius:3px;border:0;
+  background:#000000a0;color:#888;display:grid;place-items:center;padding:0}
+.favstar.on{color:var(--accent)}
+.cnt{position:absolute;right:6px;bottom:6px;font-size:9.5px;color:#ddd;background:#000000a0;padding:0 4px;border-radius:2px}
+figcaption{display:flex;flex-direction:column;gap:2px;padding:6px 8px}
+figcaption b{font-size:11.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+figcaption i{font-size:10px;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-style:normal}
+figcaption i.dim{color:var(--text-group)}
+.morebar{display:flex;justify-content:center;padding:10px}
+.detail{border-left:1px solid var(--border-subtle);padding:10px 12px;display:flex;flex-direction:column;gap:8px;min-height:0}
+.detail header{display:flex;align-items:center;gap:8px}
+.detail header b{font-size:12.5px;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.chips{display:flex;gap:4px;flex-wrap:wrap}
+.chip{font-size:10px;padding:1px 6px;border-radius:2px;background:var(--bg-input);color:var(--text-secondary)}
+.chip.verified,.chip.compatible{color:#A8E05F}
+.chip.incompatible{color:#E9A5A5}
+.chip.partial,.chip.unverified,.chip.preliminary{color:#E3C77A}
+.chip.downloading{color:var(--accent)}
+.chip.failed{color:#E9A5A5}
+.chip.done{color:#A8E05F}
+.ver{display:flex;gap:6px;align-items:center}
+.ver select{flex:1;height:26px;font-size:11.5px}
+.kv{display:flex;flex-direction:column;gap:4px;font-size:11px}
+.kv div{display:flex;gap:8px}
+.kv span{color:var(--text-group);min-width:56px}
+.kv b{font-weight:500;color:var(--text-primary);word-break:break-all}
+.kv b.small{font-size:10px}
+.acts{display:flex;gap:6px;flex-wrap:wrap}
+.samples{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+.samples figure{position:relative;aspect-ratio:3/4;overflow:hidden;border-radius:3px;background:#111;margin:0}
+.samples img{width:100%;height:100%;object-fit:cover;display:block}
+.samples .ops{position:absolute;left:0;right:0;bottom:0;display:flex;gap:2px;padding:2px;background:#000000a0}
+.mini{font-size:9px;padding:1px 4px;border-radius:2px;border:1px solid rgba(255,255,255,.2);background:#000000c0;color:#ddd}
+.mini.on{border-color:var(--accent);color:var(--accent)}
+.mini.danger{color:#E9A5A5}
+.samples .kind{position:absolute;left:4px;top:4px;font-size:9px;background:#000000a0;padding:0 3px;border-radius:2px;color:#ccc}
+.note{font-size:10px;color:var(--text-group);line-height:1.5}
+.desc summary{font-size:11px;cursor:pointer;color:var(--text-secondary)}
+.html{font-size:11px;line-height:1.55;color:var(--text-secondary);max-height:220px;overflow:auto}
+.html :deep(img){max-width:100%}
+.edit{display:flex;flex-direction:column;gap:5px;border-top:1px solid var(--border-subtle);padding-top:8px}
+.edit label{display:flex;flex-direction:column;gap:2px;font-size:10.5px;color:var(--text-group)}
+.edit input,.edit textarea{font-size:11.5px}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.badge{font-size:10px;padding:1px 6px;border-radius:2px;background:var(--bg-input);color:var(--text-secondary)}
+.badge.warn{color:#E3C77A}
+.badge.ok{color:#A8E05F}
+.dlwrap{padding:10px 12px;display:flex;flex-direction:column;gap:8px}
+.dlrow{border:1px solid var(--border-subtle);border-radius:4px;padding:8px 10px;display:flex;flex-direction:column;gap:5px}
+.dtop{display:flex;gap:8px;align-items:center;font-size:11.5px}
+.bar2{height:4px;background:var(--bg-input);border-radius:2px;overflow:hidden}
+.bar2 i{display:block;height:100%;background:var(--accent);transition:width .3s}
+.dmeta{font-size:10.5px;color:var(--text-secondary)}
+.dmeta .err{color:#E9A5A5}
+.dacts{display:flex;gap:6px}
+.empty.small{padding:10px;font-size:11px}
+.filebtn{cursor:pointer}
+</style>

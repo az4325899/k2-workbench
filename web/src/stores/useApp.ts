@@ -25,6 +25,7 @@ export const S = reactive({
   wide: true,
   panel: false,
   settingsOpen: false,
+  assets: [] as any[],
   imgTotal: 0,
   imgLoaded: 0,
   inspMode: 'config' as 'config' | 'detail',

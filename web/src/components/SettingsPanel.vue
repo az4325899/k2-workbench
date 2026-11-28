@@ -1,17 +1,50 @@
 <script setup lang="ts">
 // 系统设置（底部独立入口）：全局参数与显存策略
-import { computed } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { S, say, writeSetting, loadScope, refresh } from '../stores/useApp'
 import { api } from '../api'
 import Seg from './Seg.vue'
 
 const s = computed(() => S.settings)
+onMounted(() => { loadCiv() })
 const w = (k: string, v: any) => writeSetting(k, v)
 
 async function freeVram() {
   const r = await api.freeVram(true)
   say(r.ok ? '已释放显存' : '未释放：' + r.error)
 }
+// ---------------- Civitai 模型中心
+const civ = ref<any>({ configured: false })
+const civForm = ref<any>({ apiKey: '', civitaiProxyMode: 'system', civitaiProxy: '',
+  civitaiTimeout: 25, downloadConcurrency: 1, downloadSpeedLimit: 0, loraInstallDir: '', civitaiNsfw: 'None' })
+const civTest = ref<any>(null)
+const civBusy = ref(false)
+
+async function loadCiv() {
+  try {
+    const r = await api.civSettings()
+    civ.value = r.key
+    civForm.value = { ...civForm.value, ...r, apiKey: '' }
+  } catch { /* 忽略 */ }
+}
+async function saveCiv() {
+  civBusy.value = true
+  try {
+    const body: any = { ...civForm.value }
+    if (!body.apiKey) delete body.apiKey
+    const r = await api.civSave(body)
+    civ.value = r.key
+    civForm.value.apiKey = ''
+    say(body.apiKey ? '已保存 API Key（DPAPI 加密）' : '已保存网络设置')
+  } catch (e: any) { say('保存失败：' + e.message) } finally { civBusy.value = false }
+}
+async function testCiv() {
+  civBusy.value = true
+  civTest.value = null
+  try { civTest.value = await api.civTest() } catch (e: any) { civTest.value = { ok: false, error: e.message } }
+  finally { civBusy.value = false }
+}
+
 async function resetAll() {
   if (!confirm('将清空全局设置与所有批次覆盖（历史任务快照不受影响），继续？')) return
   await api.resetConfig(true)
@@ -99,6 +132,57 @@ async function caps(force: number) {
           <label class="lbl">单任务最大尝试次数</label>
           <input type="number" min="1" max="5" :value="s.maxRetry" @change="w('maxRetry', +($event.target as HTMLInputElement).value)" />
           <div class="hint">达到上限后任务不再自动派发，避免死循环。</div>
+        </section>
+
+        <section>
+          <div class="grp">Civitai 模型中心</div>
+          <label class="lbl">API Key（留空则匿名浏览公开资源）</label>
+          <input v-model="civForm.apiKey" type="password" :placeholder="civ.configured ? '已配置 ' + (civ.hint || '') + '（重新填写可替换）' : '粘贴 API Key'" />
+          <div class="row" style="margin-top:6px">
+            <button :disabled="civBusy" @click="saveCiv">保存</button>
+            <button class="ghost" :disabled="civBusy" @click="testCiv">测试连接</button>
+            <button v-if="civ.configured" class="ghost" @click="civForm.apiKey = ' '; saveCiv()">清除 Key</button>
+          </div>
+          <div class="hint" v-if="civ.configured">状态：已配置（{{ civ.mode }}）{{ civ.hint }}</div>
+          <div class="hint" v-else>状态：未配置（匿名）</div>
+
+          <label class="lbl" style="margin-top:8px">代理</label>
+          <Seg :model-value="civForm.civitaiProxyMode || 'system'"
+               :options="[{ v: 'system', t: '跟随系统' }, { v: 'custom', t: '自定义' }, { v: 'none', t: '直连' }]"
+               @update:model-value="(v: string) => civForm.civitaiProxyMode = v" />
+          <input v-if="civForm.civitaiProxyMode === 'custom'" v-model="civForm.civitaiProxy"
+                 placeholder="http://127.0.0.1:7897" style="margin-top:4px" />
+          <div class="hint">当前生效：{{ civForm.effectiveProxy || civForm.proxy || '（直连）' }}</div>
+
+          <div class="two" style="margin-top:8px">
+            <div>
+              <label class="lbl">超时（秒）</label>
+              <input type="number" min="5" max="120" v-model.number="civForm.civitaiTimeout" />
+            </div>
+            <div>
+              <label class="lbl">下载并发</label>
+              <input type="number" min="1" max="3" v-model.number="civForm.downloadConcurrency" />
+            </div>
+          </div>
+          <div class="two" style="margin-top:6px">
+            <div>
+              <label class="lbl">下载限速（MB/s，0 不限）</label>
+              <input type="number" min="0" max="200" step="1" v-model.number="civForm.downloadSpeedLimit" />
+            </div>
+            <div>
+              <label class="lbl">内容分级</label>
+              <select v-model="civForm.civitaiNsfw">
+                <option value="None">仅安全</option>
+                <option value="Soft">含轻度</option>
+                <option value="Mature">含成人</option>
+              </select>
+            </div>
+          </div>
+          <label class="lbl" style="margin-top:6px">模型安装目录（留空＝ComfyUI models/loras）</label>
+          <input v-model="civForm.loraInstallDir" :placeholder="civForm.installDir || 'E:/ai/ComfyUI/models/loras'" />
+          <div class="hint" v-if="civTest">
+            {{ civTest.ok ? '连接正常 · ' + civTest.ms + 'ms · 代理 ' + civTest.proxy : '失败：' + (civTest.kind || '') + ' ' + (civTest.error || '') }}
+          </div>
         </section>
 
         <section>

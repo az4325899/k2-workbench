@@ -87,9 +87,10 @@ def test_lora_match_uses_weight_keys(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "DB", None)
 
     bad = core.lora_compat("krea2_fake.safetensors", None, "u.safetensors")
-    assert bad["status"] == "incompatible" and bad["ratio"] == 0.0, "文件名带 krea 也不能算兼容"
+    assert bad["status"] in ("unverified", "incompatible") and bad["ratio"] == 0.0, "文件名带 krea 也不能算兼容"
     good = core.lora_compat("whatever_name.safetensors", None, "u.safetensors")
-    assert good["status"] == "compatible" and good["ratio"] == 1.0, "键对得上就该判兼容"
+    # 键匹配只给「初步匹配」，是否真兼容要实测（RC1.6 起）
+    assert good["status"] in ("preliminary", "verified") and good["ratio"] == 1.0
 
 
 # ---------------------------------------------------------------- 04 全模式启停

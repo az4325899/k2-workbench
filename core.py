@@ -88,6 +88,15 @@ DEFAULTS = {
     "skipExisting": False,      # 断点续跑：仅在证据链确认「同任务同参数已出图」时跳过
     "vramPolicy": "auto",   # auto | performance | lowvram
     "loraCombos": [],
+    # ---- 模型资源中心（Civitai）
+    "civitaiProxyMode": "system",      # system | custom | none
+    "civitaiProxy": "",
+    "civitaiTimeout": 25,
+    "downloadConcurrency": 1,
+    "downloadSpeedLimit": 0,           # MB/s，0=不限
+    "loraInstallDir": "",              # 空=ComfyUI models/loras
+    "civitaiNsfw": "None",             # None | Soft | Mature
+    "autoPullSamples": True,
 }
 
 
@@ -114,6 +123,18 @@ def effective_settings(batch_id: int, task: dict | None = None) -> dict:
 
 def now() -> int:
     return int(time.time())
+
+
+def jdump(path: str, obj) -> None:
+    """原子写 JSON（先写 .tmp 再替换）。"""
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    except Exception as e:
+        print("[jdump]", e, flush=True)
 
 
 def jload(p, default=None):
@@ -797,21 +818,37 @@ def lora_match(name: str, unet_name: str | None = None) -> dict:
     return out
 
 
+_COMPAT_RESOLVER = None
+
+
+def set_compat_resolver(fn) -> None:
+    """由 library 注册：用「实测加载记录」覆盖纯键匹配判断（避免误杀）。"""
+    global _COMPAT_RESOLVER
+    _COMPAT_RESOLVER = fn
+
+
 def lora_compat(name: str, nt: dict | None = None, unet_name: str | None = None) -> dict:
     """兼容性结论：compatible / partial / incompatible / unverified。
 
     依据权重键与当前 UNET 的实际匹配率；文件名与备注只作辅助，不参与判定。
     """
+    if _COMPAT_RESOLVER and not unet_name:
+        try:
+            got = _COMPAT_RESOLVER(name)
+            if got:
+                return got
+        except Exception:
+            pass
     m = lora_match(name, unet_name)
     r = m["ratio"]
     if m["total"] == 0:
         status = "unverified"
     elif r >= 0.8:
-        status = "compatible"
+        status = "preliminary"      # 键匹配高＝初步匹配，不等于已验证
     elif r >= 0.2:
         status = "partial"
     else:
-        status = "incompatible"
+        status = "unverified"      # 键名匹配对 diffusers 命名会误判，低匹配不能直接判死
     return dict(m, status=status, name=name)
 
 
@@ -821,7 +858,7 @@ def compatible_loras(lib: list[str], nt: dict | None = None,
     ok, bad = [], []
     for n in lib:
         c = lora_compat(n, nt, unet_name)
-        if c["status"] == "compatible":
+        if c["status"] in ("verified", "preliminary", "compatible"):
             ok.append(n)
         else:
             bad.append(c)

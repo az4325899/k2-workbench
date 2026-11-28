@@ -16,7 +16,8 @@ import queue
 import time
 from typing import Any, Optional
 
-from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import (FastAPI, File, HTTPException, Query, Request, UploadFile,
+                     WebSocket, WebSocketDisconnect)
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -184,6 +185,367 @@ def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", rati
     if has_more:
         more = 1 if more else 0
     return {"items": rows, "total": total, "limit": lim, "offset": off, "has_more": more}
+
+
+
+# ================================================================== Civitai 模型中心
+import civitai as civ          # noqa: E402
+import library as lib          # noqa: E402
+
+
+def _civ_err(e):
+    kind = getattr(e, "kind", "network")
+    msg = getattr(e, "msg", str(e))
+    tip = {
+        "auth": "API Key 无效或未配置（在 设置 → Civitai 里填写，或匿名浏览公开资源）",
+        "forbidden": "该资源需要更高权限（可能为 Early Access / 付费资源）",
+        "paywall": "该资源为付费内容，本工具不会自动消耗余额",
+        "rate": "请求过于频繁（已触发平台限流），请稍后重试",
+        "timeout": "连接超时，可在设置里调整超时/代理",
+        "network": "网络不可达，请检查代理设置",
+    }.get(kind, "")
+    detail = f"{tip}｜{msg}" if tip else msg
+    code = 401 if kind == "auth" else 403 if kind in ("forbidden", "paywall") else 429 if kind == "rate" else 502
+    return HTTPException(code, detail)
+
+
+@app.get("/api/civitai/search")
+def civitai_search(query: str = "", tag: str = "", username: str = "", types: str = "LORA",
+                   sort: str = "Most Downloaded", period: str = "", baseModels: str = "",
+                   nsfw: str = "", cursor: str = "", limit: int = 24):
+    cfg = DB.get_settings()
+    try:
+        r = civ.search_models(cfg, query=query, tag=tag, username=username, types=types,
+                              sort=sort, period=period, baseModels=baseModels,
+                              nsfw=nsfw or cfg.get("civitaiNsfw") or "", cursor=cursor,
+                              limit=max(1, min(int(limit or 24), 48)))
+    except Exception as e:
+        raise _civ_err(e)
+    # 标出本地安装状态
+    installed = {}
+    try:
+        for a in lib.asset_list(with_images=False):
+            if a.get("version_id"):
+                installed[int(a["version_id"])] = a
+    except Exception:
+        pass
+    for it in r["items"]:
+        loc = None
+        for v in it["versions"]:
+            if int(v["id"]) in installed:
+                loc = {"version_id": v["id"], "file": installed[int(v["id"])]["file"]}
+                break
+        it["local"] = loc
+        it["installed"] = bool(loc)
+    return ok(**r)
+
+
+@app.get("/api/civitai/model/{model_id}")
+def civitai_model(model_id: int):
+    try:
+        return ok(model=civ.model(model_id, DB.get_settings()))
+    except Exception as e:
+        raise _civ_err(e)
+
+
+@app.get("/api/civitai/version/{version_id}")
+def civitai_version(version_id: int):
+    try:
+        return ok(version=civ.version(version_id, DB.get_settings()))
+    except Exception as e:
+        raise _civ_err(e)
+
+
+@app.get("/api/civitai/img")
+def civitai_img(u: str, w: int = 512):
+    """封面/样图代理：后端取图 + 落盘缓存 + 缩略（浏览器无需能直连 Civitai）。"""
+    url = (u or "").strip()
+    if not civ.url_allowed(url):
+        raise HTTPException(403, "只允许 Civitai 官方图片域名")
+    import hashlib as _h
+    import urllib.request as _rq
+    cache = os.path.join(civ.CACHE_DIR, "img")
+    os.makedirs(cache, exist_ok=True)
+    key = _h.sha1((url + "|" + str(w)).encode()).hexdigest()
+    ext = ".jpg"
+    fp = os.path.join(cache, key + ext)
+    if not os.path.isfile(fp):
+        try:
+            req = _rq.Request(url, headers={"User-Agent": civ.UA})
+            with civ.opener(DB.get_settings()).open(req, timeout=30) as r:
+                data = r.read()
+            tmp = fp + ".part"
+            with open(tmp, "wb") as f:
+                f.write(data)
+            try:
+                from PIL import Image as _I
+                with _I.open(tmp) as im:
+                    im = im.convert("RGB")
+                    if max(im.size) > int(w or 512) * 2:
+                        im.thumbnail((int(w or 512) * 2, int(w or 512) * 2))
+                    im.save(fp, quality=86)
+                os.remove(tmp)
+            except Exception:
+                os.replace(tmp, os.path.join(cache, key + ".bin"))
+                fp = os.path.join(cache, key + ".bin")
+        except Exception as e:
+            raise HTTPException(502, f"取图失败：{e}")
+    return FileResponse(fp)
+
+
+@app.get("/api/civitai/images")
+def civitai_images(modelVersionId: int = 0, modelId: int = 0, limit: int = 12, nsfw: str = ""):
+    cfg = DB.get_settings()
+    kw = {"limit": max(1, min(int(limit or 12), 24)), "nsfw": nsfw or cfg.get("civitaiNsfw") or ""}
+    if modelVersionId:
+        kw["modelVersionId"] = modelVersionId
+    if modelId:
+        kw["modelId"] = modelId
+    try:
+        return ok(**civ.images(cfg, **kw))
+    except Exception as e:
+        raise _civ_err(e)
+
+
+@app.get("/api/civitai/base-models")
+def civitai_base_models():
+    r = civ.base_models(DB.get_settings())
+    return ok(items=r, discovered=bool(r))
+
+
+@app.get("/api/civitai/settings")
+def civitai_settings_get():
+    st = DB.get_settings()
+    return ok(key=civ.key_state(), proxyMode=st.get("civitaiProxyMode"),
+              proxy=st.get("civitaiProxy"), timeout=st.get("civitaiTimeout"),
+              effectiveProxy=civ.resolve_proxy(st), nsfw=st.get("civitaiNsfw"),
+              concurrency=st.get("downloadConcurrency"), speedLimit=st.get("downloadSpeedLimit"),
+              installDir=st.get("loraInstallDir") or core.LORA_DIR)
+
+
+@app.post("/api/civitai/settings")
+def civitai_settings_set(p: dict):
+    if "apiKey" in p:
+        civ.save_key(str(p.get("apiKey") or ""))
+    patch = {}
+    for k in ("civitaiProxyMode", "civitaiProxy", "civitaiTimeout", "downloadConcurrency",
+              "downloadSpeedLimit", "loraInstallDir", "civitaiNsfw"):
+        if k in p:
+            patch[k] = p[k]
+    if patch:
+        DB.set_settings(patch)
+    return ok(key=civ.key_state(), effectiveProxy=civ.resolve_proxy(DB.get_settings()))
+
+
+@app.post("/api/civitai/test")
+def civitai_test(p: dict | None = None):
+    return ok(**civ.test_key(DB.get_settings()))
+
+
+# ================================================================== 下载队列
+@app.get("/api/downloads")
+def downloads_list():
+    return ok(items=lib.DL.list())
+
+
+@app.post("/api/downloads")
+def downloads_add(p: dict):
+    vid = int(p.get("versionId") or 0)
+    if not vid:
+        raise HTTPException(400, "缺少 versionId")
+    try:
+        return ok(**lib.DL.enqueue(vid, DB.get_settings(), (p.get("destDir") or "").strip()))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        raise _civ_err(e)
+
+
+@app.post("/api/downloads/{did}/{action}")
+def downloads_action(did: int, action: str):
+    try:
+        if action == "pause":
+            return ok(item=lib.DL.pause(did))
+        if action == "resume":
+            return ok(item=lib.DL.resume(did))
+        if action == "cancel":
+            return ok(item=lib.DL.cancel(did))
+        if action == "retry":
+            return ok(item=lib.DL.retry(did))
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+    raise HTTPException(400, "未知操作")
+
+
+@app.get("/api/downloads/{did}")
+def downloads_get(did: int):
+    d = lib.DL.get(did)
+    if not d:
+        raise HTTPException(404, "记录不存在")
+    return ok(item=d)
+
+
+# ================================================================== 本地资产
+@app.get("/api/assets")
+def assets_list():
+    return ok(items=lib.asset_list())
+
+
+@app.post("/api/assets/scan")
+def assets_scan(p: dict | None = None):
+    p = p or {}
+    return ok(**lib.scan_local(deep=bool(p.get("deep", True)), lookup=bool(p.get("lookup", True))))
+
+
+@app.get("/api/assets/{aid}")
+def assets_get(aid: int):
+    a = lib.asset_get(aid)
+    if not a:
+        raise HTTPException(404, "资产不存在")
+    return ok(asset=a)
+
+
+@app.post("/api/assets/{aid}")
+def assets_update(aid: int, p: dict):
+    if not lib.asset_get(aid):
+        raise HTTPException(404, "资产不存在")
+    return ok(asset=lib.asset_update(aid, p))
+
+
+@app.post("/api/assets/{aid}/link")
+def assets_link(aid: int, p: dict):
+    """手动关联 Civitai 模型/版本（自动查不到时的兜底）。"""
+    a = lib.asset_get(aid)
+    if not a:
+        raise HTTPException(404, "资产不存在")
+    mid = int(p.get("modelId") or 0)
+    vid = int(p.get("versionId") or 0)
+    try:
+        if vid:
+            v = civ.version(vid, DB.get_settings())
+            m = civ.model(int(v.get("modelId") or mid), DB.get_settings()) if (v.get("modelId") or mid) else None
+            lib._apply_remote(aid, {"version": v, "model": m})
+        elif mid:
+            m = civ.model(mid, DB.get_settings())
+            v = (m.get("versions") or [None])[0]
+            lib._apply_remote(aid, {"version": v or {}, "model": m})
+    except Exception as e:
+        raise _civ_err(e)
+    return ok(asset=lib.asset_get(aid))
+
+
+@app.post("/api/upload/sample")
+async def upload_sample(file: UploadFile = File(...)):
+    """上传本地样图（仅图片，落到 data/uploads，供资产库引用）。"""
+    import uuid
+    ext = os.path.splitext(file.filename or "")[1].lower()
+    if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+        raise HTTPException(400, "只支持 png/jpg/webp")
+    d = os.path.join(HERE, "data", "uploads")
+    os.makedirs(d, exist_ok=True)
+    p2 = os.path.join(d, uuid.uuid4().hex + ext)
+    with open(p2, "wb") as f:
+        shutil.copyfileobj(file.file, f)
+    if os.path.getsize(p2) > 40 * 1024 * 1024:
+        os.remove(p2)
+        raise HTTPException(400, "图片过大（>40MB）")
+    return ok(path=p2, name=os.path.basename(p2))
+
+
+@app.get("/api/asset/image")
+def asset_image(path: str):
+    """样图读取（仅允许 data/assets 下的文件）。"""
+    root = os.path.realpath(lib.ASSET_DIR)
+    p = os.path.realpath(path or "")
+    if not p.startswith(root) or not os.path.isfile(p):
+        raise HTTPException(403, "不允许访问该路径")
+    return FileResponse(p)
+
+
+@app.post("/api/assets/{aid}/images")
+def asset_add_image(aid: int, p: dict):
+    """加入样图：来自作品（imageId）或本地文件（path）。"""
+    if not lib.asset_get(aid):
+        raise HTTPException(404, "资产不存在")
+    cover = bool(p.get("cover"))
+    try:
+        if p.get("imageId"):
+            r = lib.samples_from_work(int(p["imageId"]), [aid], cover=cover)
+            return ok(**r)
+        src = (p.get("path") or "").strip()
+        if not src:
+            raise HTTPException(400, "缺少图片来源")
+        if not os.path.isfile(src):
+            raise HTTPException(404, "源文件不存在")
+        return ok(item=lib.add_sample(aid, src, p.get("kind") or "user",
+                                      p.get("note") or "", cover))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/assets/{aid}/cover")
+def asset_set_cover(aid: int, p: dict):
+    try:
+        return ok(asset=lib.set_cover(aid, int(p.get("imageId") or 0)))
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+
+@app.post("/api/assets/{aid}/images/delete")
+def asset_del_image(aid: int, p: dict):
+    try:
+        return ok(asset=lib.delete_sample(aid, int(p.get("imageId") or 0)))
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+
+@app.post("/api/assets/{aid}/samples/pull")
+def asset_pull_samples(aid: int):
+    a = lib.asset_get(aid)
+    if not a or not a.get("version_id"):
+        raise HTTPException(400, "该资产没有关联 Civitai 版本")
+    try:
+        n = lib._pull_samples(aid, int(a["version_id"]), [])
+    except Exception as e:
+        raise _civ_err(e)
+    return ok(added=n, asset=lib.asset_get(aid))
+
+
+@app.post("/api/work/{image_id}/samples")
+def work_as_samples(image_id: int, p: dict):
+    """作品详情/右键：设为 LoRA 样图（多 LoRA 自动标记组合效果）。"""
+    ids = [int(x) for x in (p.get("assetIds") or [])]
+    if not ids:
+        raise HTTPException(400, "未选择目标 LoRA")
+    try:
+        return ok(**lib.samples_from_work(image_id, ids, bool(p.get("cover", True))))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/assets/{aid}/delete")
+def asset_delete(aid: int, p: dict):
+    """移除资产：keep_file=True 仅删记录；否则校验是否被任务引用后删文件。"""
+    a = lib.asset_get(aid)
+    if not a:
+        raise HTTPException(404, "资产不存在")
+    keep = bool(p.get("keepFile", True))
+    if not keep:
+        name = a["file"]
+        used = DB.q("SELECT COUNT(*) n FROM tasks WHERE status IN "
+                    "('submitting','submitted','running','saving') AND COALESCE(snapshot,'') LIKE ?",
+                    ("%" + name + "%",), one=True)["n"]
+        if used:
+            raise HTTPException(409, f"有 {used} 个任务正在使用该模型，先取消后再删除")
+        try:
+            if a.get("path") and os.path.isfile(a["path"]):
+                os.remove(a["path"])
+        except Exception as e:
+            raise HTTPException(500, f"删除文件失败：{e}")
+    DB.x("DELETE FROM asset_images WHERE asset_id=?", (aid,))
+    DB.x("DELETE FROM assets WHERE id=?", (aid,))
+    core.lora_lib(force=True)
+    return ok(deleted=aid, file_kept=keep)
 
 
 @app.get("/api/skip-existing")

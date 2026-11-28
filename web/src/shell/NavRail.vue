@@ -6,7 +6,7 @@ import { S, say } from '../stores/useApp'
 
 const items = [
   { k: 'work', n: 'image', t: '创作工作台' },
-  { k: 'lora', n: 'layers', t: 'LoRA 资产库' },
+  { k: 'lora', n: 'layers', t: '模型资源中心' },
   { k: 'matrix', n: 'matrix', t: '风格实验室' },
   { k: 'queue', n: 'queue', t: '任务中心' },
 ]

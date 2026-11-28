@@ -9,7 +9,7 @@ import Inspector from './inspector/Inspector.vue'
 import InspectorDetail from './inspector/InspectorDetail.vue'
 import ImportDrawer from './components/ImportDrawer.vue'
 import LoraPicker from './components/LoraPicker.vue'
-import LoraWorkspace from './workspaces/LoraWorkspace.vue'
+import ModelCenter from './workspaces/ModelCenter.vue'
 import QueueWorkspace from './workspaces/QueueWorkspace.vue'
 import SettingsPanel from './components/SettingsPanel.vue'
 import MatrixWorkspace from './workspaces/MatrixWorkspace.vue'
@@ -172,7 +172,7 @@ function startDrag(which: 'left' | 'right', e: PointerEvent) {
     <ProjectPanel v-if="wide && S.ws === 'work'" />
     <div v-if="wide && S.ws === 'work'" class="rz rz-l" @pointerdown="startDrag('left', $event)"></div>
     <Canvas v-if="S.ws === 'work'" />
-    <LoraWorkspace v-else-if="S.ws === 'lora'" />
+    <ModelCenter v-else-if="S.ws === 'lora'" />
     <QueueWorkspace v-else-if="S.ws === 'queue'" />
     <MatrixWorkspace v-else />
     <template v-if="S.ws === 'work'">

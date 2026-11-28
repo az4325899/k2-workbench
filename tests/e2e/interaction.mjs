@@ -18,37 +18,37 @@ page.on('response', r => { if (r.status() >= 500) errors.push('HTTP500 ' + r.url
 await page.goto(BASE + '/', { waitUntil: 'networkidle' })
 await page.waitForTimeout(2600)
 
-// 1) LoRA 资产库：兼容性徽标
+// 1) 模型资源中心 → 本地资产：实测兼容徽标（RC1.6 起取代旧 LoRA 资产库）
 await page.evaluate(() => {
-  const b = Array.from(document.querySelectorAll('nav.rail button')).find(x => (x.title || '').includes('LoRA'))
+  const b = Array.from(document.querySelectorAll('nav.rail button')).find(x => (x.title || '').includes('模型资源中心'))
   b?.click()
 })
-await page.waitForTimeout(2200)
+await page.waitForTimeout(3000)
+await page.evaluate(() => {
+  const t = Array.from(document.querySelectorAll('.tabs button')).find(x => x.textContent.includes('本地资产'))
+  t?.click()
+})
+await page.waitForTimeout(2500)
 const badges = await page.evaluate(() => {
-  const all = Array.from(document.querySelectorAll('.cflag'))
+  const all = Array.from(document.querySelectorAll('.asset .tag'))
   const tally = {}
   all.forEach(e => { const t = e.textContent.trim(); tally[t] = (tally[t] || 0) + 1 })
-  return { total: all.length, tally, filters: Array.from(document.querySelectorAll('.bar button, .tools button')).map(b => b.textContent.trim()).filter(Boolean) }
+  return { total: all.length, tally }
 })
-rec('LoRA 资产库显示兼容性徽标', badges.total > 0, JSON.stringify(badges.tally))
+rec('本地资产显示实测兼容徽标', badges.total > 0, JSON.stringify(badges.tally))
 
-// 2) 「只看兼容」筛选
-const onlyCompat = await page.evaluate(() => {
-  const b = Array.from(document.querySelectorAll('button')).find(x => x.textContent.trim() === '只看兼容')
-  if (!b) return null
-  b.click()
-  return true
+// 2) 兼容筛选
+const onlyCompat = await page.evaluate(async () => {
+  const sel = document.querySelector('.filters select')
+  if (!sel) return null
+  sel.value = 'usable'
+  sel.dispatchEvent(new Event('change', { bubbles: true }))
+  await new Promise(r => setTimeout(r, 700))
+  return { cards: document.querySelectorAll('.asset').length,
+           nonCompat: Array.from(document.querySelectorAll('.asset .tag')).filter(t => /不兼容|部分/.test(t.textContent)).length }
 })
-await page.waitForTimeout(900)
-if (onlyCompat) {
-  const after = await page.evaluate(() => {
-    const cards = document.querySelectorAll('figure')
-    const bad = Array.from(document.querySelectorAll('.cflag')).filter(e => e.textContent.trim() !== '兼容').length
-    return { cards: cards.length, nonCompat: bad }
-  })
-  rec('只看兼容过滤生效', after.nonCompat === 0 && after.cards > 0, JSON.stringify(after))
-}
-await page.screenshot({ path: 'F:/workbuddy/2026-11-22-01-14-23/docs/shots/r15_lora_compat.png' })
+if (onlyCompat) rec('只看可用兼容过滤生效', onlyCompat.nonCompat === 0 && onlyCompat.cards > 0, JSON.stringify(onlyCompat))
+await page.screenshot({ path: 'F:/workbuddy/2026-11-22-01-14-23/docs/shots/r16_local_assets.png' })
 
 // 3) 回到工作台：二段步数 < 4 出现警告
 await page.evaluate(() => {
