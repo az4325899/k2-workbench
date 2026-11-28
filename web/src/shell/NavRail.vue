@@ -5,8 +5,10 @@ import Icon from '../components/Icon.vue'
 import { S, say } from '../stores/useApp'
 
 const items = [
-  { k: 'work', n: 'image', t: '创作工作台' },
+  { k: 'work', n: 'edit', t: '创作工作台' },
+  { k: 'gallery', n: 'image', t: '作品画廊' },
   { k: 'lora', n: 'layers', t: '模型资源中心' },
+  { k: 'library', n: 'tag', t: '标签与提示词库' },
   { k: 'matrix', n: 'matrix', t: '风格实验室' },
   { k: 'queue', n: 'queue', t: '任务中心' },
 ]
@@ -39,7 +41,7 @@ function drag(e: PointerEvent) {
   window.addEventListener('pointerup', up)
 }
 function go(k: string) {
-  if (['work', 'lora', 'matrix', 'queue'].includes(k)) S.ws = k as any
+  if (['work', 'gallery', 'lora', 'library', 'matrix', 'queue'].includes(k)) S.ws = k as any
   else say('该工作区后续交付')
 }
 </script>

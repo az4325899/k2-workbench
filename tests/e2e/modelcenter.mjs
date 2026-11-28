@@ -95,7 +95,7 @@ rec('本地资产与实测兼容徽标', local.n > 0 && Object.keys(local.badges
 
 // 8) 兼容筛选
 const filt = await page.evaluate(async () => {
-  const sel = document.querySelector('.filters select')
+  const sel = document.querySelector('.filters select[aria-label="兼容状态"]')
   sel.value = 'usable'
   sel.dispatchEvent(new Event('change', { bubbles: true }))
   await new Promise(r => setTimeout(r, 800))

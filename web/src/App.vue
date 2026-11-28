@@ -4,7 +4,9 @@ import TopBar from './shell/TopBar.vue'
 import NavRail from './shell/NavRail.vue'
 import StatusBar from './shell/StatusBar.vue'
 import ProjectPanel from './workspaces/ProjectPanel.vue'
-import Canvas from './workspaces/Canvas.vue'
+import Workbench from './workspaces/Workbench.vue'
+import Gallery from './workspaces/Gallery.vue'
+import LibraryWorkspace from './workspaces/LibraryWorkspace.vue'
 import Inspector from './inspector/Inspector.vue'
 import InspectorDetail from './inspector/InspectorDetail.vue'
 import ImportDrawer from './components/ImportDrawer.vue'
@@ -21,6 +23,7 @@ import { ref } from 'vue'
 const wide = ref(true)
 const pal = ref(false)
 watch(() => S.ws, (v: string) => localStorage.setItem('ks_lastWs', v))
+watch(() => S.batch, v => { if (v) localStorage.setItem('ks_batch', String(v)) })
 
 let timer: number | undefined
 
@@ -29,7 +32,7 @@ onMounted(async () => {
   timer = window.setInterval(pullState, 3000)
   try { S.caps = await api.caps() as any } catch { /* 离线也继续 */ }
   const lastWs = localStorage.getItem('ks_lastWs')
-  if (lastWs && ['work', 'lora', 'matrix', 'queue'].includes(lastWs)) S.ws = lastWs as any
+  if (lastWs && ['work', 'gallery', 'lora', 'library', 'matrix', 'queue'].includes(lastWs)) S.ws = lastWs as any
   if (S.stat.client_id) setClientId(S.stat.client_id)
   connectWS()
   // 窄视口自动折叠左侧项目栏（方案 §2.2）
@@ -57,7 +60,7 @@ function hotkey(e: KeyboardEvent) {
   if (meta && e.key.toLowerCase() === 'i') { e.preventDefault(); S.drawer = 'import'; return }
   if (meta && e.key.toLowerCase() === 'f' && !typing) {
     e.preventDefault()
-    const inp = document.querySelector('.filters input') as HTMLInputElement | null
+    const inp = (document.querySelector('.gfilter input') || document.querySelector('.filters input')) as HTMLInputElement | null
     inp?.focus()
     return
   }
@@ -171,10 +174,12 @@ function startDrag(which: 'left' | 'right', e: PointerEvent) {
     <NavRail />
     <ProjectPanel v-if="wide && S.ws === 'work'" />
     <div v-if="wide && S.ws === 'work'" class="rz rz-l" @pointerdown="startDrag('left', $event)"></div>
-    <Canvas v-if="S.ws === 'work'" />
+    <Workbench v-if="S.ws === 'work'" />
+    <Gallery v-else-if="S.ws === 'gallery'" />
+    <LibraryWorkspace v-else-if="S.ws === 'library'" />
     <ModelCenter v-else-if="S.ws === 'lora'" />
     <QueueWorkspace v-else-if="S.ws === 'queue'" />
-    <MatrixWorkspace v-else />
+    <MatrixWorkspace v-else-if="S.ws === 'matrix'" />
     <template v-if="S.ws === 'work'">
       <div class="rz rz-r" @pointerdown="startDrag('right', $event)"></div>
       <InspectorDetail v-if="S.inspMode === 'detail' && S.detailId" />
@@ -200,7 +205,7 @@ function startDrag(which: 'left' | 'right', e: PointerEvent) {
 .shell{height:100vh;display:grid;
   grid-template-columns:var(--nav-w,176px) var(--left-w,240px) minmax(0,1fr) var(--right-w,320px);
   grid-template-rows:44px minmax(0,1fr) 30px}
-.shell.lora,.shell.queue,.shell.matrix{grid-template-columns:var(--nav-w,176px) minmax(0,1fr)}
+.shell.lora,.shell.queue,.shell.matrix,.shell.gallery,.shell.library{grid-template-columns:var(--nav-w,176px) minmax(0,1fr)}
 @media (max-width:1439px){
   .shell{grid-template-columns:var(--nav-w,176px) minmax(0,1fr) var(--right-w,320px)}
 }

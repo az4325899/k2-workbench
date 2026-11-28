@@ -6,6 +6,7 @@ import { S, say, refresh } from '../stores/useApp'
 import { api } from '../api'
 import PromptModal from '../components/PromptModal.vue'
 
+const props = defineProps<{ embedded?: boolean }>()
 const d = ref<any>(null)
 const showRaw = ref(false)
 const msg = ref('')
@@ -129,7 +130,7 @@ ${p.value.negative || ''}`)
       <button class="ghost tiny" :class="{ on: d?.image?.fav }" title="收藏" @click="toggleFav">
         <Icon n="heart" :s="13" />
       </button>
-      <button class="ghost tiny" @click="S.inspMode = 'config'">返回配置</button>
+      <button class="ghost tiny" v-if="!props.embedded" @click="S.inspMode = 'config'">返回配置</button>
     </div>
 
     <div v-if="msg" class="warn mono">{{ msg }}</div>

@@ -141,10 +141,44 @@ def tasks(batch: int = 0, offset: int = 0, limit: int = 0):
     return {"items": rows, "total": total}
 
 
+@app.get("/api/gallery/facets")
+def gallery_facets(batch: int = 0, scope: str = "batch"):
+    """画廊筛选可选项：只列出库里真实出现过的模型/来源/比例/标签，避免选了永远 0 条。"""
+    where, args = [], []
+    if scope == "batch" and batch:
+        where.append("i.batch_id=?")
+        args.append(batch)
+    base = (" WHERE " + " AND ".join(where)) if where else ""
+
+    def facet(expr: str, table: str = "images i", join: str = "", extra: str = ""):
+        sql = ("SELECT " + expr + " AS v FROM " + table + join + base +
+               (" AND " if base else " WHERE ") + "1=1" + extra)
+        rows = DB.q("SELECT v, COUNT(*) n FROM (" + sql + ") GROUP BY v ORDER BY n DESC LIMIT 60", tuple(args))
+        return [{"v": r["v"], "n": r["n"]} for r in rows if r["v"] not in (None, "")]
+
+    models = facet("json_extract(i.snapshot,'$.unet')", extra=" AND json_valid(i.snapshot)")
+    sources = facet("json_extract(t.creation_source,'$.origin')", table="tasks t JOIN images i ON i.task_id=t.id",
+                    extra=" AND json_valid(t.creation_source)")
+    ratios = facet("i.ratio")
+    # 标签：把创作来源里的 JSON 数组展开（json_each），统计真实出现次数
+    tags = []
+    try:
+        sql = ("SELECT j.value AS v FROM images i JOIN tasks t ON t.id=i.task_id, json_each("
+               "CASE WHEN json_valid(t.creation_source) THEN json_extract(t.creation_source,'$.tags') ELSE '[]' END) j" +
+               base + " GROUP BY v ORDER BY COUNT(*) DESC LIMIT 40")
+        tags = [{"v": r["v"], "n": r["n"]} for r in DB.q(
+            "SELECT v, COUNT(*) n FROM (" + sql + ") GROUP BY v ORDER BY n DESC", tuple(args)) if r["v"]]
+        tags = sorted(tags, key=lambda x: -x["n"])[:40]
+    except Exception:
+        tags = []
+    return ok(models=models, sources=sources, ratios=ratios, tags=tags)
+
+
 @app.get("/api/images")
 def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", ratio: str = "", q: str = "",
            scope: str = "batch", sort: str = "", limit: int = 200, offset: int = 0,
-           unrated: int = 0, has_more: int = 0):
+           unrated: int = 0, has_more: int = 0, name: str = "", unet: str = "",
+           source: str = "", tag: str = "", date_from: int = 0, date_to: int = 0):
     """作品查询：筛选/搜索/排序全部在数据库完成，支持分页与按需加载（不再有隐藏数量上限）。"""
     where, args = [], []
     if scope == "all":
@@ -164,6 +198,28 @@ def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", rati
     if lora:
         where.append("LOWER(i.loras) LIKE ?")
         args.append("%" + lora.lower() + "%")
+    # 模型：按作品快照里真实使用的 UNET 精确匹配（不是当前工作台配置）
+    if unet:
+        where.append("(json_valid(i.snapshot) AND json_extract(i.snapshot,'$.unet') = ?)")
+        args.append(unet)
+    # 生成来源：manual / tags / ai ...
+    if source:
+        where.append("(json_valid(t.creation_source) AND json_extract(t.creation_source,'$.origin') = ?)")
+        args.append(source)
+    # 标签：创作来源里记录的标签名（数组文本包含即可）
+    if tag:
+        where.append("(json_valid(t.creation_source) AND LOWER(COALESCE(json_extract("
+                     "t.creation_source,'$.tags'),'')) LIKE ?)")
+        args.append("%" + tag.strip().lower() + "%")
+    if date_from:
+        where.append("i.created_at >= ?")
+        args.append(int(date_from))
+    if date_to:
+        where.append("i.created_at <= ?")
+        args.append(int(date_to))
+    if name:
+        where.append("LOWER(COALESCE(t.name,'')) LIKE ?")
+        args.append("%" + name.strip().lower() + "%")
     if ratio:
         try:
             a, b = [float(x) for x in str(ratio).split(":")[:2]]
@@ -1081,6 +1137,9 @@ def image_reuse(p: dict):
     iid = int(p.get("id") or 0)
     scope = p.get("scope") or "batch"
     target_batch = int(p.get("batch") or 0)
+    # 复用范围：params（采样/尺寸/Seed 等）、loras（实际挂载）、prompt（原始提示词）
+    parts = p.get("parts") or ["params", "loras", "prompt"]
+    parts = [x for x in parts if x in ("params", "loras", "prompt")] or ["params", "loras", "prompt"]
     im = DB.q("SELECT i.* FROM images i WHERE i.id=?", (iid,), one=True)
     if not im:
         raise HTTPException(404, "作品不存在")
@@ -1091,14 +1150,14 @@ def image_reuse(p: dict):
     keys = ["unet", "clip", "clipType", "vae", "steps", "cfg", "sampler", "scheduler", "denoise",
             "up", "upSteps", "upDen", "upCfg", "upSampler", "upScheduler", "upMax",
             "pxScale", "ratio", "seed"]
-    patch = {k: snap[k] for k in keys if k in snap}
+    patch = {k: snap[k] for k in keys if k in snap} if "params" in parts else {}
     # LoRA：优先用实际抽取结果（snap['loras']），退回 loraFixed
     actual = snap.get("loras") or snap.get("loraFixed") or []
-    if actual:
+    if actual and "loras" in parts:
         patch["loraMode"] = "fixed"
         patch["loraFixed"] = actual
     # 触发词：复用时带原始提示词（不含已注入的触发词），否则会二次注入
-    if snap.get("rawPrompt"):
+    if snap.get("rawPrompt") and "prompt" in parts:
         patch["_rawPrompt"] = snap["rawPrompt"]
     layer = "global"
     if scope == "batch":
@@ -1120,7 +1179,8 @@ def image_reuse(p: dict):
         merged.update(patch)
         DB.set_settings(patch)
         layer = "global"
-    return ok(applied=patch, layer=layer, batch=target_batch)
+    return ok(applied=patch, layer=layer, batch=target_batch, parts=parts,
+              prompt=(snap.get("rawPrompt") or ""), seed=snap.get("seed"))
 
 
 @app.post("/api/param")
@@ -2039,7 +2099,7 @@ def _add_regen_task(img: dict, batch: int, seed: int, loras: Optional[list[dict]
 
 
 @app.post("/api/image/regen")
-def regen(r):
+def regen(r: dict):
     if isinstance(r, dict):
         r = RegenReq(**r)
     img = DB.q("SELECT i.*, t.name FROM images i LEFT JOIN tasks t ON t.id=i.task_id WHERE i.id=?", (r.id,), one=True)
@@ -2158,9 +2218,10 @@ def combos():
 
 
 @app.post("/api/combo/save")
-def combo_save(r):
-    if isinstance(r, dict):
-        r = ComboReq(**r)
+def combo_save(r: dict):
+    if not isinstance(r, dict):
+        r = r.model_dump() if hasattr(r, "model_dump") else dict(r)
+    r = ComboReq(**r)
     s = DB.get_settings()
     items = s.get("loraCombos", [])
     cid = int(time.time() * 1000)

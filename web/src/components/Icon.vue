@@ -18,6 +18,10 @@ const paths: Record<string, string> = {
   gear: 'M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM19 12l2-1-2-4-2 1-2-1-1-2H10l-1 2-2 1-2-1-2 4 2 1v2l-2 1 2 4 2-1 2 1 1 2h4l1-2 2-1 2 1 2-4-2-1z',
   queue: 'M4 6h16M4 12h10M4 18h7',
   matrix: 'M4 4h16v16H4zM4 9.3h16M4 14.6h16M9.3 4v16M14.6 4v16',
+  edit: 'M4 20h4l10-10-4-4L4 16zM14 6l4 4',
+  tag: 'M4 4h9l7 7-7 7H4zM8 9h.01',
+  library: 'M4 4h5v16H4zM11 4h4v16h-4zM17 6l3 12',
+  filter: 'M3 5h18l-7 8v6l-4 2v-8z',
 }
 defineProps<{ n: string; s?: number }>()
 </script>

@@ -38,7 +38,7 @@ async function j<T>(p: string, body?: any): Promise<T> {
 export const api = {
   boot: () => j<Boot>('/api/bootstrap'),
   tasks: (batch: number) => j<{ items: Task[]; total: number }>(`/api/tasks?batch=${batch}`),
-  images: (batch: number, f: { rating?: number; fav?: number; lora?: string; ratio?: string; q?: string; scope?: string; sort?: string; limit?: number; offset?: number; unrated?: number } = {}) => {
+  images: (batch: number, f: { rating?: number; fav?: number; lora?: string; ratio?: string; q?: string; scope?: string; sort?: string; limit?: number; offset?: number; unrated?: number; name?: string; unet?: string; source?: string; tag?: string; date_from?: number; date_to?: number } = {}) => {
     const qs = Object.entries(f).filter(([, v]) => v !== '' && v !== undefined && v !== null)
       .map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join('&')
     return j<{ items: ImageRow[]; total: number; limit: number; offset: number; has_more: number }>(
@@ -106,8 +106,13 @@ export const api = {
     j<{ layer: string; effective: any }>('/api/param', { key, value, ...opts }),
   configExport: () => j<any>('/api/config/export'),
   configImport: (settings: Settings) => j('/api/config/import', { settings }),
-  reuse: (id: number, scope: 'batch' | 'global' = 'batch', batch?: number) =>
-    j<{ applied: Settings; layer: string }>('/api/image/reuse', { id, scope, batch }),
+  galleryFacets: (batch: number, scope = 'batch') =>
+    j<{ models: { v: string; n: number }[]; sources: { v: string; n: number }[];
+        ratios: { v: string; n: number }[]; tags: { v: string; n: number }[] }>(
+      `/api/gallery/facets?batch=${batch}&scope=${scope}`),
+  reuse: (id: number, scope: 'batch' | 'global' = 'batch', batch?: number, parts?: string[]) =>
+    j<{ applied: Settings; layer: string; batch: number; prompt?: string; seed?: number }>(
+      '/api/image/reuse', { id, scope, batch, parts }),
   summary: (batch: number) =>
     j<{ counts: Record<string, number>; total: number; issues: Task[] }>(`/api/stats/summary?batch=${batch}`),
   regenBatch: (ids: number[], batch: number, variants: number, seedMode: 'same' | 'new', loraJitter: boolean) =>

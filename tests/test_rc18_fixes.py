@@ -180,3 +180,52 @@ def test_bulk_author_cover_route_not_shadowed(env, monkeypatch):
     r = c.post("/api/assets/bulk/author_cover", json={"ids": [1], "cover": True})
     assert r.status_code == 200, r.text
     assert r.json()["ok"] is True
+
+
+# ---------------------------------------------------------------- 画廊拆分（RC1.7）
+def test_images_supports_gallery_filters(env):
+    """画廊筛选：模型 / 来源 / 标签 / 日期 / 名称都在数据库层完成。"""
+    db, out, _tmp = env
+    bid = db.x("INSERT INTO batches(project_id,name,created_at,updated_at) VALUES(1,'g',0,0)")
+    snap = json.dumps({"unet": "krea2_turbo_nvfp4.safetensors", "loras": []}, ensure_ascii=False)
+    src = json.dumps({"origin": "tags", "tags": ["巨大尺度对比"]}, ensure_ascii=False)
+    t1 = db.x("INSERT INTO tasks(batch_id,idx,name,prompt,status,creation_source,created_at)"
+              " VALUES(?,0,'夜间私密','p','completed',?,100)", (bid, src))
+    t2 = db.x("INSERT INTO tasks(batch_id,idx,name,prompt,status,created_at)"
+              " VALUES(?,1,'街拍','p','completed',200)", (bid,))
+    for tid, snap2, created in ((t1, snap, 100), (t2, json.dumps({"unet": "other.safetensors"}), 200)):
+        db.x("INSERT INTO images(task_id,batch_id,path,w,h,seed,loras,snapshot,created_at)"
+             " VALUES(?,?,?,64,96,1,'[]',?,?)", (tid, bid, "x.png", snap2, created))
+    c = TestClient(app_mod.app)
+    q = f"batch={bid}&scope=batch"
+    assert c.get(f"/api/images?{q}&unet=krea2_turbo_nvfp4.safetensors").json()["total"] == 1
+    assert c.get(f"/api/images?{q}&source=tags").json()["total"] == 1
+    assert c.get(f"/api/images?{q}&tag=巨大尺度").json()["total"] == 1
+    assert c.get(f"/api/images?{q}&name=街拍").json()["total"] == 1
+    assert c.get(f"/api/images?{q}&date_from=150").json()["total"] == 1
+    assert c.get(f"/api/images?{q}&date_to=150").json()["total"] == 1
+    assert c.get(f"/api/images?{q}").json()["total"] == 2
+
+
+def test_reuse_parts_limits_written_keys(env):
+    """复用范围可控：只复用 LoRA 时不得把采样参数一并写进批次。"""
+    db, out, _tmp = env
+    bid = db.x("INSERT INTO batches(project_id,name,created_at,updated_at) VALUES(1,'r',0,0)")
+    tid = db.x("INSERT INTO tasks(batch_id,idx,name,prompt,status,created_at) VALUES(?,0,'t','p','completed',0)", (bid,))
+    snap = json.dumps({"steps": 9, "cfg": 2.5, "seed": 7,
+                       "loras": [{"name": "A.safetensors", "weight": 0.5, "clipWeight": 0}],
+                       "rawPrompt": "a girl"}, ensure_ascii=False)
+    iid = db.x("INSERT INTO images(task_id,batch_id,path,w,h,seed,loras,snapshot,created_at)"
+               " VALUES(?,?,?,64,96,7,'[]',?,0)", (tid, bid, "x.png", snap))
+    r = app_mod.image_reuse({"id": iid, "scope": "batch", "batch": bid, "parts": ["loras"]})
+    assert "loraFixed" in r["applied"] and "steps" not in r["applied"] and "_rawPrompt" not in r["applied"]
+    ov = json.loads(db.q("SELECT overrides FROM batches WHERE id=?", (bid,), one=True)["overrides"])
+    assert ov["loraFixed"][0]["name"] == "A.safetensors" and "steps" not in ov
+
+
+def test_regen_route_accepts_json_body():
+    """/api/image/regen 必须是 JSON 请求体，不能被当成必填查询参数（旧 422 的回归）。"""
+    schema = TestClient(app_mod.app).get("/openapi.json").json()
+    post = schema["paths"]["/api/image/regen"]["post"]
+    assert "requestBody" in post
+    assert not [p for p in post.get("parameters", []) if p.get("in") == "query" and p.get("required")]

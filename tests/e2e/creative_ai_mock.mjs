@@ -85,10 +85,12 @@ const pv = await p.evaluate(() => ({
 rec('入队前冻结预览含 seed 与尺寸', pv.rows >= 5 && /seed \d+/.test(pv.text[0] || ''), pv.text[0]?.slice(0, 90) + (pv.err ? ' ERR:' + pv.err : ''))
 await p.screenshot({ path: SHOT + '/r18_queue_preview.png' })
 
-const before = await p.evaluate(async () => (await (await fetch('/api/tasks?batch=1')).json()).total)
+// 目标批次以服务端当前批次为准（工作台会记住上次批次）
+const curBatch = await p.evaluate(async () => (await (await fetch('/api/bootstrap')).json()).batches[0].id)
+const before = await p.evaluate(async (b) => (await (await fetch('/api/tasks?batch=' + b)).json()).total, curBatch)
 await p.getByRole('button', { name: '加入批次', exact: true }).click()
 await p.waitForTimeout(1800)
-const after = await p.evaluate(async () => (await (await fetch('/api/tasks?batch=1')).json()).total)
+const after = await p.evaluate(async (b) => (await (await fetch('/api/tasks?batch=' + b)).json()).total, curBatch)
 rec('确认入队写入真实任务（不重抽）', after - before === pv.rows, `${before} → ${after}`)
 
 rec('无 JS 错误 / 5xx', errs.length === 0, errs.slice(0, 3).join(' | '))

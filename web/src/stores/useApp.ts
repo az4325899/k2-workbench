@@ -2,6 +2,8 @@ import { reactive } from 'vue'
 import { api, type Batch, type ImageRow, type ScopeView, type Settings, type Stat, type Task } from '../api'
 
 const LAST_WS = localStorage.getItem('ks_lastWs')
+const WS_LIST = ['work', 'gallery', 'lora', 'library', 'matrix', 'queue']
+export type Ws = 'work' | 'gallery' | 'lora' | 'library' | 'matrix' | 'queue'
 export const S = reactive({
   ready: false,
   comfy: false,
@@ -21,7 +23,7 @@ export const S = reactive({
   log: [] as string[],
   drawer: '' as '' | 'import' | 'log',
   picker: false,
-  ws: (['work','lora','matrix','queue'].includes(LAST_WS || '') ? LAST_WS : 'work') as 'work' | 'lora' | 'queue' | 'matrix',
+  ws: (WS_LIST.includes(LAST_WS || '') ? LAST_WS : 'work') as Ws,
   wide: true,
   panel: false,
   settingsOpen: false,
@@ -30,6 +32,10 @@ export const S = reactive({
   imgLoaded: 0,
   inspMode: 'config' as 'config' | 'detail',
   detailId: 0,
+  // 画廊 → 创作工作台的交接（复用后等用户确认再生成，不静默提交）
+  handoff: null as null | { prompt?: string; neg?: string; seed?: number | null; label: string },
+  // 画廊定位：从工作台当前结果点进来时要聚焦的作品
+  galleryFocus: 0,
   viewScope: 'batch' as 'batch' | 'all' | 'fav',
   caps: { samplers: [] as string[], schedulers: [] as string[], samplers_advanced: [] as string[],
           schedulers_advanced: [] as string[], stale: true, fetched_at: 0 },
@@ -48,7 +54,10 @@ export async function boot() {
   const d = await api.boot()
   S.batches = d.batches; S.settings = d.settings; S.notes = d.notes; S.lib = d.lib
   S.models = d.models; S.combos = d.combos || []; S.comfy = d.comfy
-  S.batch = d.batches[0]?.id || 0
+  // 当前批次属于创作工作台状态：记住上次选择，刷新/重启后不跳走
+  const savedBatch = Number(localStorage.getItem('ks_batch') || 0)
+  const keep = d.batches.some(b => b.id === savedBatch) ? savedBatch : 0
+  S.batch = keep || d.batches[0]?.id || 0
   S.stat = d.state
   S.ready = true
   await refresh()

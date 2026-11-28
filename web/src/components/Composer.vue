@@ -6,7 +6,7 @@ import { api } from '../api'
 
 const open = ref(localStorage.getItem('ks_composerOpen') !== '0')
 const negOpen = ref(false)
-const height = ref(Number(localStorage.getItem('ks_composerH') || 132))
+const height = ref(Number(localStorage.getItem('ks_composerH') || 300))
 const prompt = ref('')
 const neg = ref('')
 const count = ref(1)
@@ -15,9 +15,12 @@ const busy = ref(false)
 const modal = ref(false)
 
 const emit = defineEmits<{ inspire: [tab: string, text: string] }>()
+defineProps<{ hideTools?: boolean }>()
 const source = ref<any>(null)
 function fill(text: string, negative: string, origin: any) {
-  if ((prompt.value.trim() || neg.value.trim()) && !confirm('替换当前编辑器草稿？')) return false
+  // 内容完全相同就不必确认（画廊复用同一张作品时不该弹窗）
+  const same = prompt.value === text && neg.value === (negative || '')
+  if (!same && (prompt.value.trim() || neg.value.trim()) && !confirm('替换当前编辑器草稿？')) return false
   open.value = true
   prompt.value = text
   neg.value = negative
@@ -46,7 +49,7 @@ function dragHeight(e: PointerEvent) {
   const y0 = e.clientY
   const h0 = height.value
   const move = (ev: PointerEvent) => {
-    height.value = Math.min(420, Math.max(76, h0 - (ev.clientY - y0)))
+    height.value = Math.min(760, Math.max(120, h0 - (ev.clientY - y0)))
     localStorage.setItem('ks_composerH', String(height.value))
   }
   const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up) }
@@ -95,12 +98,14 @@ function useHistory() {
         {{ open ? '▾' : '▸' }}
       </button>
       <button class="ghost tiny" @click="open = true">直接输入</button>
-      <button class="tiny" @click="emit('inspire', 'create', prompt)">AI 灵感抽卡</button>
-      <button class="ghost tiny" @click="emit('inspire', 'recipes', prompt)">提示词配方</button>
+      <template v-if="!hideTools">
+        <button class="tiny" @click="emit('inspire', 'create', prompt)">AI 灵感抽卡</button>
+        <button class="ghost tiny" @click="emit('inspire', 'recipes', prompt)">提示词配方</button>
+      </template>
       <span class="mono dim">{{ S.scope === 'global' ? '全局' : S.scope === 'batch' ? '批次' : '任务' }} · {{ S.batches.find(b => b.id === S.batch)?.name || '—' }}</span>
       <div class="grow"></div>
       <button class="ghost tiny" title="从选中作品填入原始提示词" @click="useHistory">用历史</button>
-      <button class="ghost tiny" title="批量导入" @click="S.drawer = 'import'">批量导入</button>
+      <button v-if="!hideTools" class="ghost tiny" title="批量导入" @click="S.drawer = 'import'">批量导入</button>
       <button class="ghost tiny" @click="copyPrompt">复制</button>
       <button class="ghost tiny" @click="clearAll">清空</button>
       <button class="ghost tiny" @click="modal = true">长文本</button>

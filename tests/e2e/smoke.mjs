@@ -16,7 +16,7 @@ await page.goto(BASE + '/', { waitUntil: 'networkidle' })
 await page.waitForTimeout(2500)
 log('boot', await page.evaluate(() => ({
   title: document.title,
-  zones: !!document.querySelector('header.top') && !!document.querySelector('main.canvas')
+  zones: !!document.querySelector('header.top') && !!document.querySelector('main.wb')
     && !!document.querySelector('aside.insp') && !!document.querySelector('footer.foot'),
   batches: document.querySelectorAll('.proj .item').length,
 })))
@@ -27,9 +27,9 @@ await page.waitForTimeout(600)
 log('palette', await page.evaluate(() => ({ open: !!document.querySelector('.pal'), n: document.querySelectorAll('.pal .item').length })))
 await page.keyboard.press('Escape')
 
-// 工作区切换
+// 工作区切换（RC1.7：创作工作台与作品画廊彻底分开）
 const ws = []
-for (const title of ['LoRA 资产库', '作品画廊', 'X/Y 矩阵实验室', '任务中心', '创作工作台']) {
+for (const title of ['作品画廊', '模型资源中心', '标签与提示词库', '风格实验室', '任务中心', '创作工作台']) {
   await page.evaluate(t => {
     const btn = Array.from(document.querySelectorAll('nav.rail button')).find(b => (b.title || '').includes(t))
     if (btn) btn.click()
@@ -38,7 +38,10 @@ for (const title of ['LoRA 资产库', '作品画廊', 'X/Y 矩阵实验室', '�
   ws.push(await page.evaluate(() => document.querySelector('main')?.className || ''))
 }
 log('workspaces', ws)
+const want = ['gal', 'mc', 'lib', 'mx', 'queue', 'wb']
+log('workspaces_ok', ws.every((c, i) => c.includes(want[i])))
 log('errors', errs)
 await b.close()
 const failed = errs.length > 0 || !out.find(x => x.startsWith('boot: {"title'))
+  || !out.find(x => x.startsWith('workspaces_ok: true'))
 process.exit(failed ? 1 : 0)

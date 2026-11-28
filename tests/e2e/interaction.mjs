@@ -39,7 +39,7 @@ rec('本地资产显示实测兼容徽标', badges.total > 0, JSON.stringify(bad
 
 // 2) 兼容筛选
 const onlyCompat = await page.evaluate(async () => {
-  const sel = document.querySelector('.filters select')
+  const sel = document.querySelector('.filters select[aria-label="兼容状态"]')
   if (!sel) return null
   sel.value = 'usable'
   sel.dispatchEvent(new Event('change', { bubbles: true }))
