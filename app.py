@@ -27,6 +27,15 @@ from core import DB, SCH, notes, lora_lib, parse_prompts, now, jload, LORA_NOTES
 
 app = FastAPI(title="Krea Studio", version="2.1.0")
 
+# RC1.6 创作链路（标签 / AI / 抽卡入队）。模块缺失时服务仍可启动，
+# 保证 ComfyUI 生图主链路不被新功能拖垮。
+for _mod in ("creative_queue", "inspiration", "creative_ai"):
+    try:
+        _m = __import__(_mod)
+        app.include_router(_m.router)
+    except Exception as _e:                  # pragma: no cover - 缺模块时的降级
+        print(f"[router] {_mod} 未挂载：{_e}", flush=True)
+
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 OUT_ROOT = core.OUT_ROOT
 
@@ -946,7 +955,8 @@ def image_restore(p: dict):
 def image_detail(id: int):
     """单张作品的可追溯详情：任务原始提示词 + 冻结快照 + 实际工作流 + 作品记录。"""
     im = DB.q("SELECT i.*, t.name AS task_name, t.prompt AS task_prompt, t.neg AS task_neg,"
-              " t.snapshot AS task_snapshot, t.attempt_id, t.idx AS task_idx, t.batch_id AS tb"
+              " t.snapshot AS task_snapshot, t.attempt_id, t.idx AS task_idx, t.batch_id AS tb,"
+              " t.creation_source AS task_source"
               " FROM images i LEFT JOIN tasks t ON t.id=i.task_id WHERE i.id=?", (id,), one=True)
     if not im:
         raise HTTPException(404, "作品不存在")
@@ -986,6 +996,13 @@ def image_detail(id: int):
         if core_part != raw_prompt and core_part.endswith(raw_prompt):
             trigger_added = core_part[: -len(raw_prompt)].strip(", ")
 
+    # 创作来源（RC1.6）：AI 抽卡 / 标签 / 手写；老作品没有该字段时明确返回 none
+    created_from = {"origin": "manual"}
+    try:
+        if im.get("task_source"):
+            created_from = json.loads(im["task_source"])
+    except Exception:
+        created_from = {"origin": "unknown", "raw_error": True}
     detail = {
         "image": {k: im.get(k) for k in ("id", "task_id", "batch_id", "w", "h", "seed", "path", "thumb",
                                          "rating", "fav", "seconds", "created_at", "meta_ok")},
@@ -1014,6 +1031,7 @@ def image_detail(id: int):
         },
         "loras": snap.get("loras") or file_meta.get("loras") or [],
         "workflow": snap.get("workflow") or {},
+        "created_from": created_from,
         "meta_ok": im.get("meta_ok"),
         "snapshot_source": snap_src,
         "missing": sorted([k for k, v in {
@@ -1772,6 +1790,7 @@ class ComposeReq(BaseModel):
     scope: str = "batch"          # global | batch | task
     start: bool = True
     taskIds: list[int] = Field(default_factory=list)   # scope=task 时的目标任务
+    source: dict = Field(default_factory=dict)         # RC1.6 创作来源（AI/标签/资产）
 
 
 @app.post("/api/compose")
@@ -1792,6 +1811,16 @@ def compose(r: ComposeReq):
     ids = [x["id"] for x in DB.q("SELECT id FROM tasks WHERE batch_id=? ORDER BY id DESC LIMIT ?",
                                  (r.batch, n))]
     ids.reverse()
+
+    # 创作来源（只记录，不影响生成参数）
+    if r.source:
+        try:
+            src_json = json.dumps({**r.source, "origin": r.source.get("origin") or "manual"},
+                                  ensure_ascii=False)
+            DB.many("UPDATE tasks SET creation_source=? WHERE id=?",
+                    [(src_json, tid) for tid in ids])
+        except Exception:
+            pass
 
     # 作用域：global/batch 直接写目标批次覆盖；task 写选中任务的 overrides
     if r.scope == "task" and r.taskIds:

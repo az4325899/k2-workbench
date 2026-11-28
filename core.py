@@ -190,6 +190,10 @@ class DBH:
               id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER, attempt_id TEXT UNIQUE,
               prompt_id TEXT, started_at INTEGER, finished_at INTEGER,
               status TEXT, error TEXT, seconds REAL, workflow TEXT, client_id TEXT);
+            CREATE TABLE IF NOT EXISTS draw_previews(
+              token TEXT PRIMARY KEY, batch_id INTEGER NOT NULL, title TEXT NOT NULL,
+              snapshot TEXT NOT NULL, cfg_hash TEXT NOT NULL, created_at INTEGER NOT NULL, task_id INTEGER);
+            CREATE INDEX IF NOT EXISTS idx_draw_preview_time ON draw_previews(created_at);
             CREATE TABLE IF NOT EXISTS image_trash(
               id INTEGER PRIMARY KEY AUTOINCREMENT, image_id INTEGER, payload TEXT,
               orig_path TEXT, trash_path TEXT, deleted_at INTEGER);
@@ -217,6 +221,7 @@ class DBH:
                 "ALTER TABLE batches ADD COLUMN archived INTEGER DEFAULT 0",
                 "ALTER TABLE tasks ADD COLUMN overrides TEXT",
                 "ALTER TABLE tasks ADD COLUMN locked TEXT",
+                "ALTER TABLE tasks ADD COLUMN creation_source TEXT",
                 "ALTER TABLE tasks ADD COLUMN out_meta TEXT",
                 "ALTER TABLE tasks ADD COLUMN save_error TEXT",
                 "ALTER TABLE attempts ADD COLUMN workflow TEXT",
@@ -1124,6 +1129,55 @@ def validate_upscale(s: dict) -> list[str]:
     return errs
 
 
+def freeze_plan(row: dict, eff: dict, lib: list, nt: dict) -> tuple[dict, str]:
+    """为单条任务生成不可变快照（不落库）。
+
+    抽卡预览 / 入队 / 批量冻结共用同一实现，保证「预览看到的参数」与
+    「真正提交给 ComfyUI 的工作流」逐字段一致。
+    """
+    verr = validate_upscale(eff)
+    if verr:
+        raise ValueError("；".join(verr))
+    seed = int(row.get("seed") or 0) or (int(time.time() * 1000) % 2_000_000_000)
+    loras = resolve_loras(eff, seed, int(row.get("idx") or 0), lib, nt)
+    ratio = row.get("ratio") or "2:3"
+    bw, bh = ratio_size(ratio, float(eff.get("pxScale") or 1))
+    fw, fh = final_size(bw, bh, float(eff.get("up") or 1), int(eff.get("upMax") or 2816))
+
+    # 提示词分字段保存：原始 → 注入触发词 → 加前后缀 → 最终提交
+    raw_prompt = row.get("prompt") or ""
+    raw_neg = row.get("neg") or ""
+    prefix_s = eff.get("pre") or ""
+    suffix_s = eff.get("post") or ""
+    triggers = []
+    injected = raw_prompt
+    if eff.get("injectTrigger"):
+        triggers = [str((nt.get(l["name"]) or {}).get("trigger", "")) for l in loras]
+        triggers = [t for t in triggers if t and t not in ("待补", "无", "无（自动生效）")]
+        if triggers:
+            injected = ", ".join(triggers) + ", " + raw_prompt
+    pos = ", ".join([x for x in [prefix_s, injected, suffix_s] if x])
+    neg = raw_neg or DEFAULT_NEG
+
+    snap = dict(eff)
+    snap.update({
+        "loras": loras, "seed": seed,
+        "bw": bw, "bh": bh, "fw": fw, "fh": fh,
+        "ratio": ratio,
+        "rawPrompt": raw_prompt, "rawNegative": raw_neg,
+        "prefix": prefix_s, "suffix": suffix_s, "injectedTriggers": triggers,
+        "finalPrompt": pos, "finalNegative": neg, "negative": neg,
+        "frozen_at": now(), "snapshot_version": 3,
+    })
+    wf = build_workflow(snap, pos, neg, seed, bw, bh, fw, fh, loras,
+                        f"studio/{safe_name(row.get('name') or 'task')}")
+    snap["workflow"] = wf
+    cfg_hash = sha(json.dumps([pos, neg, seed, bw, bh, fw, fh, loras, eff.get("unet"),
+                               eff.get("steps"), eff.get("cfg"), eff.get("sampler"),
+                               eff.get("scheduler"), eff.get("denoise")], sort_keys=True))
+    return snap, cfg_hash
+
+
 def freeze_batch(batch_id: int, task_ids=None, force: bool = False) -> dict:
     """入队冻结：一次性为待执行任务生成不可变参数快照（含工作流、LoRA 抽取结果、Seed、尺寸）。
 
@@ -1147,47 +1201,8 @@ def freeze_batch(batch_id: int, task_ids=None, force: bool = False) -> dict:
             skipped += 1
             continue
         eff = effective_settings(batch_id, r)
-        verr = validate_upscale(eff)
-        if verr:
-            raise ValueError("；".join(verr))
-        seed = int(r["seed"] or 0) or (int(time.time() * 1000) % 2_000_000_000)
-        loras = resolve_loras(eff, seed, int(r["idx"] or 0), lib, nt)
-        ratio = r["ratio"] or "2:3"
-        bw, bh = ratio_size(ratio, float(eff.get("pxScale") or 1))
-        fw, fh = final_size(bw, bh, float(eff.get("up") or 1), int(eff.get("upMax") or 2816))
-
-        # 提示词分字段保存：原始 → 注入触发词 → 加前后缀 → 最终提交
-        raw_prompt = r["prompt"] or ""              # 真正的原始正向
-        raw_neg = r["neg"] or ""                    # 真正的原始反向
-        prefix_s = eff.get("pre") or ""
-        suffix_s = eff.get("post") or ""
-        triggers = []
-        injected = raw_prompt
-        if eff.get("injectTrigger"):
-            triggers = [str((nt.get(l["name"]) or {}).get("trigger", "")) for l in loras]
-            triggers = [t for t in triggers if t and t not in ("待补", "无", "无（自动生效）")]
-            if triggers:
-                injected = ", ".join(triggers) + ", " + raw_prompt
-        pos = ", ".join([x for x in [prefix_s, injected, suffix_s] if x])
-        neg = raw_neg or DEFAULT_NEG
-
-        snap = dict(eff)
-        snap.update({
-            "loras": loras, "seed": seed,
-            "bw": bw, "bh": bh, "fw": fw, "fh": fh,
-            "ratio": ratio,
-            "rawPrompt": raw_prompt, "rawNegative": raw_neg,
-            "prefix": prefix_s, "suffix": suffix_s, "injectedTriggers": triggers,
-            "finalPrompt": pos, "finalNegative": neg, "negative": neg,
-            "frozen_at": now(), "snapshot_version": 3,
-        })
-        wf = build_workflow(snap, pos, neg, seed, bw, bh, fw, fh, loras,
-                            f"studio/{safe_name(r['name'])}")
-        snap["workflow"] = wf
-        cfg_hash = sha(json.dumps([pos, neg, seed, bw, bh, fw, fh, loras, eff.get("unet"),
-                                   eff.get("steps"), eff.get("cfg"), eff.get("sampler"),
-                                   eff.get("scheduler"), eff.get("denoise")], sort_keys=True))
-        updates.append((json.dumps(snap, ensure_ascii=False), cfg_hash, seed, fw, fh, r["id"]))
+        snap, cfg_hash = freeze_plan(r, eff, lib, nt)
+        updates.append((json.dumps(snap, ensure_ascii=False), cfg_hash, snap['seed'], snap['fw'], snap['fh'], r['id']))
 
     if updates:
         DB.many("UPDATE tasks SET snapshot=?, cfg_hash=?, seed=?, w=?, h=? WHERE id=?", updates)

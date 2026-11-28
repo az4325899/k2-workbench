@@ -14,17 +14,29 @@ const ratio = ref('')
 const busy = ref(false)
 const modal = ref(false)
 
+const emit = defineEmits<{ inspire: [tab: string, text: string] }>()
+const source = ref<any>(null)
+function fill(text: string, negative: string, origin: any) {
+  if ((prompt.value.trim() || neg.value.trim()) && !confirm('替换当前编辑器草稿？')) return false
+  open.value = true
+  prompt.value = text
+  neg.value = negative
+  source.value = origin
+  return true
+}
+defineExpose({ fill })
+
 const draftKey = () => 'ks_draft_' + S.batch
 function loadDraft() {
   try {
     const d = JSON.parse(localStorage.getItem(draftKey()) || 'null')
-    if (d) { prompt.value = d.prompt || ''; neg.value = d.neg || ''; count.value = d.count || 1 }
+    prompt.value = d?.prompt || ''; neg.value = d?.neg || ''; count.value = d?.count || 1; source.value = d?.source || null
   } catch { /* ignore */ }
 }
 onMounted(loadDraft)
 watch(() => S.batch, loadDraft)
-watch([prompt, neg, count], () => {
-  localStorage.setItem(draftKey(), JSON.stringify({ prompt: prompt.value, neg: neg.value, count: count.value }))
+watch([prompt, neg, count, source], () => {
+  localStorage.setItem(draftKey(), JSON.stringify({ prompt: prompt.value, neg: neg.value, count: count.value, source: source.value }))
 })
 watch(open, v => localStorage.setItem('ks_composerOpen', v ? '1' : '0'))
 
@@ -46,7 +58,7 @@ async function generate() {
   if (!prompt.value.trim()) return say('先写提示词')
   busy.value = true
   try {
-    const r = await api.compose(S.batch, prompt.value, neg.value, count.value, ratio.value)
+    const r = await api.compose(S.batch, prompt.value, neg.value, count.value, ratio.value, 'batch', source.value)
     say(r.appended ? `已追加 ${r.count} 个任务（当前生成不中断）` : `已创建 ${r.count} 个任务并开始生成`)
     await refresh()
     await pullState()
@@ -57,6 +69,7 @@ async function copyPrompt() {
   try { await navigator.clipboard.writeText(prompt.value); say('已复制提示词') } catch { say('复制失败') }
 }
 function clearAll() {
+  source.value = null
   prompt.value = ''
   neg.value = ''
   say('已清空草稿')
@@ -65,6 +78,7 @@ function useHistory() {
   if (!S.detailId) return say('先在画布点选一张作品')
   api.imageDetail(S.detailId).then(d => {
     if ((prompt.value.trim() || neg.value.trim()) && !confirm('会覆盖当前草稿，继续？')) return
+    source.value = d.created_from || null
     prompt.value = d.prompts?.raw || d.prompts?.final || ''
     neg.value = d.prompts?.negative || ''
     say('已填入该作品的原始提示词')
@@ -79,7 +93,9 @@ function useHistory() {
       <button class="ghost tiny" :title="open ? '折叠' : '展开'" @click="open = !open">
         {{ open ? '▾' : '▸' }}
       </button>
-      <b class="ttl">提示词</b>
+      <button class="ghost tiny" @click="open = true">直接输入</button>
+      <button class="tiny" @click="emit('inspire', 'create', prompt)">AI 灵感抽卡</button>
+      <button class="ghost tiny" @click="emit('inspire', 'recipes', prompt)">提示词配方</button>
       <span class="mono dim">{{ S.scope === 'global' ? '全局' : S.scope === 'batch' ? '批次' : '任务' }} · {{ S.batches.find(b => b.id === S.batch)?.name || '—' }}</span>
       <div class="grow"></div>
       <button class="ghost tiny" title="从选中作品填入原始提示词" @click="useHistory">用历史</button>

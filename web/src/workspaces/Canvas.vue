@@ -6,10 +6,46 @@ import { api, type ImageRow } from '../api'
 import TaskTable from './TaskTable.vue'
 import Viewer from './Viewer.vue'
 import Composer from '../components/Composer.vue'
+import InspirationDrawer from '../components/InspirationDrawer.vue'
 import Viewfinder from '../components/Viewfinder.vue'
 import { P, onProgress } from '../stores/useProgress'
 import { onMounted as _onM } from 'vue'
 
+const composer = ref<InstanceType<typeof Composer> | null>(null)
+const creation = ref<InstanceType<typeof InspirationDrawer> | null>(null)
+function onInspire(tab: string, text: string) {
+  const map: Record<string, string> = { create: 'ai', recipes: 'recipe', tags: 'draw', assets: 'asset' }
+  creation.value?.show(map[tab] || tab, text)
+}
+function onFill(prompt: string, neg: string, origin: any) {
+  composer.value?.fill(prompt, neg, origin)
+  S.drawer = ''
+}
+function restoreCreation(event: Event) {
+  creation.value?.show('create', '', (event as CustomEvent).detail)
+}
+_onM(() => window.addEventListener('ks:restore-creation', restoreCreation))
+onUnmounted(() => window.removeEventListener('ks:restore-creation', restoreCreation))
+const sample = ref<{ id: number, assets: any[], ids: number[], cover: boolean } | null>(null)
+async function chooseSample(id: number) {
+  ctx.value = null
+  try {
+    const [detail, library] = await Promise.all([api.imageDetail(id), api.assets()])
+    const names = new Set((detail.loras || []).map((row: any) => row.name))
+    const assets = library.items.filter(a => names.has(a.file))
+    if (!assets.length) return say('此作品未挂载已入库的 LoRA')
+    sample.value = { id, assets, ids: assets.map(a => a.id), cover: false }
+  } catch (e: any) { say(e.message) }
+}
+async function saveSample() {
+  const s = sample.value
+  if (!s?.ids.length) return
+  try {
+    await api.workSamples(s.id, s.ids, s.cover)
+    sample.value = null
+    say('作品已加入所选 LoRA 样图库')
+  } catch (e: any) { say(e.message) }
+}
 const viewerIdx = ref(-1)
 const layout = ref<'auto' | 'grid' | 'justified' | 'masonry'>(
   (localStorage.getItem('ks_layout') as any) || 'auto')
@@ -178,6 +214,17 @@ const ctx = ref<{ x: number; y: number; id: number } | null>(null)
 function openCtx(im: ImageRow, e: MouseEvent) {
   e.preventDefault()
   ctx.value = { x: e.clientX, y: e.clientY, id: im.id }
+}
+/** 沿用这张作品的创作来源：恢复标签组合，直接重新抽卡（不是复制提示词） */
+async function reuseCreation(id: number) {
+  ctx.value = null
+  try {
+    const d = await api.imageDetail(id)
+    const src = d.created_from || { origin: 'manual' }
+    if (src.origin === 'manual') return say('这张是手动输入的，没有标签组合可恢复')
+    creation.value?.show('draw', '', src)
+    say('已恢复创作来源，可继续抽卡或微调')
+  } catch (e: any) { say(e.message) }
 }
 async function setRating(im: ImageRow, n: number) {
   try {
@@ -401,7 +448,8 @@ const masonryCols = computed(() => Math.max(2, Math.round((stageW.value - 40) / 
                     :step="P.step" :total="P.total" :preview="P.preview"
                     :label="`${runningTask.name}`" />
         <figure v-for="im in shown" :key="im.id" :class="{ sel: sel.has(im.id) }"
-                @mouseenter="hoverId = im.id" @click="select(im)" @dblclick="open(im)">
+                @mouseenter="hoverId = im.id" @click="select(im)" @dblclick="open(im)"
+                @contextmenu="openCtx(im, $event)">
           <button class="pick" :class="{ on: sel.has(im.id) }" @click.stop="toggleSel(im.id)">{{ sel.has(im.id) ? '✓' : '' }}</button>
           <img :src="`/api/thumb?id=${im.id}`" loading="lazy" alt="" />
           <div class="ov">
@@ -438,7 +486,8 @@ const masonryCols = computed(() => Math.max(2, Math.round((stageW.value - 40) / 
       <!-- 瀑布流 -->
       <div v-if="layout === 'masonry'" class="mason" :style="{ columnCount: masonryCols }">
         <figure v-for="im in shown" :key="im.id" :class="{ sel: sel.has(im.id) }"
-                @mouseenter="hoverId = im.id" @click="select(im)" @dblclick="open(im)">
+                @mouseenter="hoverId = im.id" @click="select(im)" @dblclick="open(im)"
+                @contextmenu="openCtx(im, $event)">
           <button class="pick" :class="{ on: sel.has(im.id) }" @click.stop="toggleSel(im.id)">{{ sel.has(im.id) ? '✓' : '' }}</button>
           <img :src="`/api/thumb?id=${im.id}`" loading="lazy" alt="" />
           <figcaption class="mono">{{ im.w }}×{{ im.h }}</figcaption>
@@ -460,12 +509,31 @@ const masonryCols = computed(() => Math.max(2, Math.round((stageW.value - 40) / 
       <TaskTable :tasks="S.tasks" @retry="onRetry" @resave="onResave" />
     </div>
 
-    <Composer />
+    <Composer ref="composer" @inspire="onInspire" />
+    <InspirationDrawer ref="creation" @fill="onFill" />
 
     <div v-if="ctx" class="ctxmenu" :style="{ left: ctx.x + 'px', top: ctx.y + 'px' }" @click.stop>
       <button @click="copyId(ctx.id)">复制任务号</button>
+      <button @click="chooseSample(ctx.id)">设为 LoRA 样图…</button>
+      <button @click="reuseCreation(ctx.id)">沿用此创作（标签抽卡）</button>
       <button @click="askDelete([ctx.id]); ctx = null">移到回收站</button>
       <button class="danger" @click="askDelete([ctx.id]); if (delBox) delBox.mode = 'purge'; ctx = null">永久删除</button>
+    </div>
+
+    <div v-if="sample" class="mask" @click.self="sample = null">
+      <div class="dlg">
+        <h4>设为 LoRA 样图</h4>
+        <p class="mono">作品 #{{ sample.id }} 实际挂载的已入库 LoRA</p>
+        <label v-for="a in sample.assets" :key="a.id" class="opt">
+          <input type="checkbox" :value="a.id" v-model="sample.ids" /> {{ a.name_cn || a.file }}
+        </label>
+        <label class="opt"><input type="checkbox" v-model="sample.cover" /> 同时设为封面</label>
+        <p class="warn">记录真实提示词 / 模型 / Seed / LoRA 组合；多 LoRA 作品会标记为组合效果。</p>
+        <div class="acts">
+          <button class="ghost" @click="sample = null">取消</button>
+          <button class="primary" :disabled="!sample.ids.length" @click="saveSample">加入样图库</button>
+        </div>
+      </div>
     </div>
 
     <div v-if="delBox" class="mask" @click.self="delBox = null">
