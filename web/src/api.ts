@@ -106,8 +106,13 @@ export const api = {
     j<{ layer: string; effective: any }>('/api/param', { key, value, ...opts }),
   configExport: () => j<any>('/api/config/export'),
   configImport: (settings: Settings) => j('/api/config/import', { settings }),
-  galleryFacets: (batch: number, scope = 'batch') =>
-    j<{ models: { v: string; n: number }[]; sources: { v: string; n: number }[];
+  comfyLaunchStatus: () => j<{
+    alive: boolean; launching: boolean; dir: string; python: string; args: string
+    has_main: boolean; has_python: boolean; launched_pid: number; log: string; log_tail: string[]
+  }>('/api/comfy/launch'),
+  comfyStart: () => j<{ ok: boolean; already: boolean; pid: number; message: string; log?: string }>(
+    '/api/comfy/start', {}),
+  galleryFacets: (batch: number, scope = 'batch') =>    j<{ models: { v: string; n: number }[]; sources: { v: string; n: number }[];
         ratios: { v: string; n: number }[]; tags: { v: string; n: number }[] }>(
       `/api/gallery/facets?batch=${batch}&scope=${scope}`),
   reuse: (id: number, scope: 'batch' | 'global' = 'batch', batch?: number, parts?: string[]) =>

@@ -229,3 +229,65 @@ def test_regen_route_accepts_json_body():
     post = schema["paths"]["/api/image/regen"]["post"]
     assert "requestBody" in post
     assert not [p for p in post.get("parameters", []) if p.get("in") == "query" and p.get("required")]
+
+
+# ---------------------------------------------------------------- ComfyUI 启动器
+def test_comfy_launch_refuses_when_already_running(monkeypatch):
+    """已有实例在跑时不能重复拉起（会抢端口、抢显存）。"""
+    monkeypatch.setattr(core, "comfy_alive", lambda: True)
+    r = core.comfy_launch({"comfyDir": "X:/nope"})
+    assert r["ok"] and r["already"] and r["pid"] == 0
+
+
+def test_comfy_launch_reports_missing_main(tmp_path, monkeypatch):
+    """目录里没有 main.py 时必须给出可读错误，而不是起一个空进程。"""
+    monkeypatch.setattr(core, "comfy_alive", lambda: False)
+    with pytest.raises(ValueError) as ei:
+        core.comfy_launch({"comfyDir": str(tmp_path), "comfyArgs": ""})
+    assert "main.py" in str(ei.value)
+
+
+def test_comfy_launch_spawns_and_records_pid(tmp_path, monkeypatch):
+    """真实拉起子进程：cwd/参数/日志落盘，PID 可追踪，且不吞异常。"""
+    import os
+    import subprocess
+    import sys
+    import time as _t
+    d = tmp_path / "comfy"
+    d.mkdir()
+    (d / "main.py").write_text(
+        "import pathlib,sys,time\n"
+        "pathlib.Path('args.txt').write_text(' '.join(sys.argv[1:]))\n"
+        "pathlib.Path('alive.txt').write_text('1')\n"
+        "time.sleep(30)\n", encoding="utf-8")
+    monkeypatch.setattr(core, "comfy_alive", lambda: False)
+    monkeypatch.setattr(core, "COMFY_LAUNCH_FILE", str(tmp_path / "launch.json"))
+    monkeypatch.setattr(core, "COMFY_LAUNCH_LOG", str(tmp_path / "logs" / "comfy.log"))
+    r = core.comfy_launch({"comfyDir": str(d), "comfyPython": sys.executable,
+                           "comfyArgs": "--port 8199 --lowvram"})
+    assert r["ok"] and not r["already"] and r["pid"] > 0
+    for _ in range(60):
+        if (d / "alive.txt").exists():
+            break
+        _t.sleep(0.1)
+    assert (d / "alive.txt").exists(), "子进程没跑起来"
+    assert (d / "args.txt").read_text(encoding="utf-8").strip() == "--port 8199 --lowvram"
+    state = json.loads((tmp_path / "launch.json").read_text(encoding="utf-8"))
+    assert state["pid"] == r["pid"] and state["dir"] == str(d)
+    assert "main.py" in (tmp_path / "logs" / "comfy.log").read_text(encoding="utf-8", errors="replace")
+    st = core.comfy_launch_status({"comfyDir": str(d)})
+    assert st["has_main"] and st["launched_pid"] == r["pid"]
+    # 只结束我们自己拉起的这个 PID
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(r["pid"]), "/T", "/F"], capture_output=True)
+    else:
+        os.kill(r["pid"], 15)
+
+
+def test_comfy_launch_routes(monkeypatch):
+    monkeypatch.setattr(core, "comfy_alive", lambda: True)
+    c = TestClient(app_mod.app)
+    st = c.get("/api/comfy/launch").json()
+    assert st["alive"] is True and "dir" in st and "args" in st
+    r = c.post("/api/comfy/start").json()
+    assert r["ok"] and r["already"]

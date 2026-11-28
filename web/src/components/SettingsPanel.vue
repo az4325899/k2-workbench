@@ -6,8 +6,33 @@ import { api } from '../api'
 import Seg from './Seg.vue'
 
 const s = computed(() => S.settings)
-onMounted(() => { loadCiv() })
+onMounted(() => { loadCiv(); loadComfy() })
 const w = (k: string, v: any) => writeSetting(k, v)
+
+/* ---------------- ComfyUI 启动器 ---------------- */
+const comfy = ref<any>(null)
+const comfyBusy = ref(false)
+async function loadComfy() {
+  try { comfy.value = await api.comfyLaunchStatus() } catch { /* 忽略 */ }
+}
+async function startComfy() {
+  comfyBusy.value = true
+  try {
+    const r = await api.comfyStart()
+    say(r.message || '已请求启动 ComfyUI')
+    for (let i = 0; i < 40; i++) {
+      await new Promise(res => setTimeout(res, 2500))
+      await loadComfy()
+      if (comfy.value?.alive) { S.comfy = true; say('ComfyUI 已就绪'); return }
+      if (!comfy.value?.launching) {
+        const tail = (comfy.value?.log_tail || []).slice(-3).join(' / ')
+        if (tail) say('ComfyUI 未就绪：' + tail.slice(0, 220))
+        return
+      }
+    }
+    say('ComfyUI 启动超时，请查看启动日志')
+  } catch (e: any) { say('启动失败：' + e.message) } finally { comfyBusy.value = false }
+}
 
 async function freeVram() {
   const r = await api.freeVram(true)
@@ -118,6 +143,31 @@ async function caps(force: number) {
         </section>
 
         <section>
+          <div class="grp">ComfyUI 启动</div>
+          <label class="lbl">安装目录（留空自动探测）</label>
+          <input :value="s.comfyDir" placeholder="E:/ai/ComfyUI"
+                 @change="w('comfyDir', ($event.target as HTMLInputElement).value.trim())" />
+          <label class="lbl">启动参数</label>
+          <input :value="s.comfyArgs" placeholder="--lowvram --preview-method auto"
+                 @change="w('comfyArgs', ($event.target as HTMLInputElement).value)" />
+          <div class="row" style="margin-top:8px">
+            <button :disabled="comfyBusy" @click="startComfy">
+              {{ comfyBusy ? '启动中…' : (comfy?.alive ? '重新检测' : '启动 ComfyUI') }}
+            </button>
+            <button class="ghost" @click="loadComfy">刷新状态</button>
+            <span class="hint mono">
+              {{ comfy?.alive ? '在线' : comfy?.launching ? '启动中' : '离线' }}
+            </span>
+          </div>
+          <div class="hint mono ell">{{ comfy?.dir || '—' }}</div>
+          <div v-if="comfy && !comfy.has_main" class="warn">目录下找不到 main.py，请修正安装目录</div>
+          <details v-if="comfy?.log_tail?.length" class="logwrap">
+            <summary>启动日志（最后 25 行）</summary>
+            <pre class="logbox mono">{{ comfy.log_tail.join('\n') }}</pre>
+          </details>
+        </section>
+
+        <section>
           <div class="grp">断点续跑</div>
           <label class="lbl">
             <input type="checkbox" :checked="s.skipExisting !== false"
@@ -219,6 +269,13 @@ async function caps(force: number) {
 header{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--border-subtle)}
 .body{overflow:auto;padding:0 14px 14px}
 section{padding:12px 0;border-bottom:1px solid var(--border-subtle)}
+.warn{color:var(--warning);font-size:11px;margin-top:6px}
+.ell{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.logwrap{margin-top:8px;font-size:11px}
+.logwrap summary{cursor:pointer;color:var(--text-secondary)}
+.logbox{margin:6px 0 0;padding:8px;background:var(--bg-input);border:1px solid var(--border-subtle);
+  border-radius:var(--r-sm);max-height:180px;overflow:auto;white-space:pre-wrap;font-size:10.5px;
+  line-height:1.5;color:var(--text-secondary)}
 .grp{padding:0 0 8px}
 .lbl{display:block;font-size:12px;color:var(--text-secondary);margin-bottom:4px}
 .row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}

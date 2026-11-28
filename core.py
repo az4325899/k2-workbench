@@ -17,8 +17,11 @@ import json
 import mimetypes
 import os
 import re
+import shlex
 import shutil
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -87,6 +90,9 @@ DEFAULTS = {
     "maxRetry": 2,
     "skipExisting": False,      # 断点续跑：仅在证据链确认「同任务同参数已出图」时跳过
     "vramPolicy": "auto",   # auto | performance | lowvram
+    # ---- ComfyUI 启动器（留空=自动探测；不覆盖用户已有实例）
+    "comfyDir": "",
+    "comfyArgs": "--lowvram --preview-method auto",
     "loraCombos": [],
     # ---- 模型资源中心（Civitai）
     "civitaiProxyMode": "system",      # system | custom | none
@@ -611,6 +617,133 @@ def comfy_alive() -> bool:
         return True
     except Exception:
         return False
+
+
+# ------------------------------------------------------------------ ComfyUI 启动器
+COMFY_LAUNCH_FILE = os.path.join(DATA, "comfy_launch.json")
+COMFY_LAUNCH_LOG = os.path.join(DATA, "logs", "comfy_launch.log")
+
+
+def _comfy_paths(cfg: dict | None = None) -> dict:
+    """解析 ComfyUI 目录与解释器：设置项 → 环境变量 → 本机默认；解释器默认用当前 venv。"""
+    cfg = cfg or {}
+    d = (cfg.get("comfyDir") or os.environ.get("COMFY_DIR") or "").strip()
+    if not d:
+        # 从 LoRA 目录向上两级推断（.../ComfyUI/models/loras）
+        guess = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(LORA_DIR))))
+        d = guess if os.path.isfile(os.path.join(guess, "main.py")) else r"E:/ai/ComfyUI"
+    d = os.path.normpath(d)
+    py = (cfg.get("comfyPython") or os.environ.get("COMFY_PYTHON") or sys.executable).strip()
+    args = (cfg.get("comfyArgs") if cfg.get("comfyArgs") is not None
+            else "--lowvram --preview-method auto")
+    return {"dir": d, "python": py, "args": str(args), "main": os.path.join(d, "main.py")}
+
+
+def _launch_state() -> dict:
+    try:
+        with open(COMFY_LAUNCH_FILE, encoding="utf-8") as f:
+            return json.load(f) or {}
+    except Exception:
+        return {}
+
+
+def _launch_save(state: dict) -> None:
+    os.makedirs(os.path.dirname(COMFY_LAUNCH_FILE), exist_ok=True)
+    tmp = COMFY_LAUNCH_FILE + ".part"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False)
+    os.replace(tmp, COMFY_LAUNCH_FILE)
+
+
+def _pid_alive(pid: int) -> bool:
+    """只用 PID 判断我们自己拉起的进程是否还活着；不碰别人的进程。"""
+    if not pid or pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            out = subprocess.run(["tasklist", "/FI", f"PID eq {int(pid)}", "/NH"],
+                                 capture_output=True, text=True, timeout=8).stdout
+            return str(int(pid)) in out
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
+
+
+def comfy_launch_status(cfg: dict | None = None) -> dict:
+    p = _comfy_paths(cfg)
+    st = _launch_state()
+    alive = comfy_alive()
+    log_tail = []
+    if os.path.isfile(COMFY_LAUNCH_LOG):
+        try:
+            with open(COMFY_LAUNCH_LOG, encoding="utf-8", errors="replace") as f:
+                log_tail = [x.rstrip() for x in f.readlines()[-25:]]
+        except Exception:
+            log_tail = []
+    return {
+        "alive": alive,
+        "dir": p["dir"], "python": p["python"], "args": p["args"],
+        "has_main": os.path.isfile(p["main"]),
+        "has_python": os.path.isfile(p["python"]) or shutil.which(p["python"]) is not None,
+        "launched_pid": st.get("pid") or 0,
+        "launched_at": st.get("started_at") or 0,
+        "launching": (not alive) and _pid_alive(int(st.get("pid") or 0)),
+        "log": COMFY_LAUNCH_LOG,
+        "log_tail": log_tail,
+    }
+
+
+def comfy_launch(cfg: dict | None = None) -> dict:
+    """启动本机 ComfyUI（后台、独立进程组、日志落盘）。
+
+    - 已经在运行：直接返回 already=True，不重复拉起、不影响正在跑的任务
+    - 只在 main.py 与解释器都存在时才执行
+    - 绝不在失败时杀进程或清队列
+    """
+    p = _comfy_paths(cfg)
+    if comfy_alive():
+        return {"ok": True, "already": True, "pid": 0,
+                "message": "ComfyUI 已在运行，未重复启动"}
+    if not os.path.isfile(p["main"]):
+        raise ValueError(f"找不到 ComfyUI 入口：{p['main']}（可在设置里修改目录）")
+    if not (os.path.isfile(p["python"]) or shutil.which(p["python"])):
+        raise ValueError(f"找不到 Python 解释器：{p['python']}")
+    st = _launch_state()
+    if _pid_alive(int(st.get("pid") or 0)):
+        return {"ok": True, "already": True, "pid": st.get("pid"),
+                "message": "启动进程还在，正在等待 ComfyUI 就绪"}
+    os.makedirs(os.path.dirname(COMFY_LAUNCH_LOG), exist_ok=True)
+    args = [a for a in shlex.split(p["args"]) if a]
+    cmd = [p["python"], "main.py"] + args
+    logf = open(COMFY_LAUNCH_LOG, "w", encoding="utf-8")
+    logf.write("$ " + " ".join(cmd) + "\n(cwd " + p["dir"] + ")\n\n")
+    logf.flush()
+    kwargs: dict = {"cwd": p["dir"], "stdin": subprocess.DEVNULL,
+                    "stdout": logf, "stderr": subprocess.STDOUT}
+    if os.name == "nt":
+        kwargs["creationflags"] = (subprocess.DETACHED_PROCESS |
+                                   subprocess.CREATE_NEW_PROCESS_GROUP)
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        proc = subprocess.Popen(cmd, **kwargs)
+    except Exception as e:
+        logf.write(f"\n[launch error] {e}\n")
+        logf.close()
+        raise ValueError(f"启动失败：{e}")
+    finally:
+        try:
+            logf.close()
+        except Exception:
+            pass
+    _launch_save({"pid": proc.pid, "started_at": int(time.time()), "cmd": cmd, "dir": p["dir"]})
+    return {"ok": True, "already": False, "pid": proc.pid,
+            "message": f"已启动 ComfyUI（PID {proc.pid}），首次加载自定义节点需要一点时间",
+            "log": COMFY_LAUNCH_LOG}
 
 
 def model_status(kind: str, name: str) -> dict:

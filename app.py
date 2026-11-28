@@ -2270,6 +2270,21 @@ def combo_apply(p: dict):
 
 
 # ------------------------------------------------------------------ 预设 / 备注 / 打开目录
+@app.get("/api/comfy/launch")
+def comfy_launch_status():
+    """ComfyUI 启动器状态：是否在线、是否正在拉起、路径是否有效、日志尾部。"""
+    return ok(**core.comfy_launch_status(DB.get_settings()))
+
+
+@app.post("/api/comfy/start")
+def comfy_start():
+    """一键启动本机 ComfyUI；已在运行则直接返回，不重复拉起。"""
+    try:
+        return ok(**core.comfy_launch(DB.get_settings()))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
 @app.post("/api/free")
 def api_free(p: dict | None = None):
     p = p or {}

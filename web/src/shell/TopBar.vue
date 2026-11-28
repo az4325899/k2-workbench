@@ -1,12 +1,49 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import Icon from '../components/Icon.vue'
 import { S, refresh, say } from '../stores/useApp'
+import { api } from '../api'
 defineEmits<{ (e: 'import'): void }>()
-const online = computed(() => S.stat.comfy ?? S.comfy)
+const online = computed(() => !!S.stat.comfy || S.comfy)
 const busy = computed(() => ['running', 'paused', 'stopping', 'draining'].includes(S.stat.mode))
 const pct = computed(() => S.stat.total
   ? Math.round(((S.stat.done || 0) + (S.stat.fail || 0)) / S.stat.total * 100) : 0)
+
+/* 一键启动本机 ComfyUI：已在运行则直接返回；启动后轮询到就绪 */
+const launching = ref(false)
+async function startComfy() {
+  if (launching.value) return
+  launching.value = true
+  try {
+    const r = await api.comfyStart()
+    say(r.message || '已请求启动 ComfyUI')
+    if (r.already && online.value) return
+    const t0 = Date.now()
+    while (Date.now() - t0 < 180000) {
+      await new Promise(res => setTimeout(res, 2500))
+      const st = await api.comfyLaunchStatus()
+      if (st.alive) {
+        S.comfy = true
+        try {
+          const b = await api.boot()
+          S.models = b.models; S.lib = b.lib; S.comfy = b.comfy
+          S.caps = await api.caps(1) as any
+        } catch { /* 模型列表稍后刷新 */ }
+        say('ComfyUI 已就绪')
+        await refresh()
+        return
+      }
+      if (!st.launching) {
+        const tail = (st.log_tail || []).slice(-3).join(' / ')
+        say('ComfyUI 未就绪' + (tail ? '：' + tail.slice(0, 220) : '，请查看启动日志'))
+        return
+      }
+    }
+    say('ComfyUI 启动超时，可稍后在设置里查看日志')
+  } catch (e: any) {
+    say('启动 ComfyUI 失败：' + e.message)
+  } finally { launching.value = false }
+}
 </script>
 <template>
   <header class="top">
@@ -24,9 +61,11 @@ const pct = computed(() => S.stat.total
       <span v-else>空闲</span>
       <span v-if="S.stat.total" class="bar"><b :style="{ width: pct + '%' }"></b></span>
     </button>
-    <div class="status" :class="{ ok: online }">
-      <i></i>{{ online ? 'ComfyUI 在线' : 'ComfyUI 离线' }}
-    </div>
+    <button v-if="!online" class="status start" :class="{ busy: launching }" :disabled="launching"
+            title="在本机后台启动 ComfyUI（不会重启已有实例）" @click="startComfy">
+      <i></i>{{ launching ? 'ComfyUI 启动中…' : '启动 ComfyUI' }}
+    </button>
+    <div v-else class="status ok"><i></i>ComfyUI 在线</div>
     <div class="status mono" v-if="S.stat.vram?.total">
       显存 {{ S.stat.vram.free }} / {{ S.stat.vram.total }} MB
     </div>
@@ -45,6 +84,11 @@ const pct = computed(() => S.stat.total
 .status{display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text-group)}
 .status i{width:6px;height:6px;border-radius:50%;background:var(--danger)}
 .status.ok i{background:var(--accent)}
+.status.start{background:var(--bg-input);border:1px solid rgba(215,124,124,.45);color:var(--text-secondary);
+  padding:3px 9px;border-radius:var(--r-sm);font-size:11.5px;box-shadow:none;cursor:pointer}
+.status.start:hover{border-color:var(--accent);color:var(--text-primary);background:var(--bg-hover)}
+.status.start.busy{border-color:rgba(210,245,120,.45);color:var(--accent)}
+.status.start.busy i{background:var(--accent)}
 .prog{display:flex;align-items:center;gap:6px;font-size:11px;padding:3px 9px;background:var(--bg-input);
   border:1px solid var(--border-subtle);border-radius:var(--r-sm);color:var(--text-group);box-shadow:none}
 .prog i{width:6px;height:6px;border-radius:50%;background:var(--text-group)}
