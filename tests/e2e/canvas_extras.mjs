@@ -12,7 +12,10 @@ const errs = []
 p.on('pageerror', e => errs.push(e.message))
 p.on('response', r => { if (r.status() >= 500) errs.push('HTTP500 ' + r.url()) })
 await p.goto(BASE + '/', { waitUntil: 'networkidle' })
-await p.waitForTimeout(2500)
+await p.waitForTimeout(2000)
+// 用「全部作品」范围，避免当前批次被清空时误判
+await p.getByRole('button', { name: '全部作品', exact: true }).click().catch(() => {})
+await p.waitForTimeout(1500)
 
 const figs = await p.locator('.stage figure').count()
 rec('画布加载已有作品', figs > 0, `${figs} 张`)

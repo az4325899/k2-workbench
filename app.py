@@ -1436,10 +1436,27 @@ def full(id: int):
 
 @app.get("/api/lora_sample")
 def lora_sample(f: str):
-    root = os.path.realpath(SAMPLES)
-    fp = os.path.realpath(os.path.join(root, f.replace("\\", "/")))
-    if not fp.startswith(root) or not os.path.isfile(fp):
-        raise HTTPException(404, "missing")
+    """LoRA 样图：先找 lora_samples，再按文件名找资产库（RC1.6 迁移后图片在 data/assets）。"""
+    rel = f.replace("\\", "/")
+    roots = [os.path.realpath(SAMPLES), os.path.realpath(os.path.join(core.DATA, "assets"))]
+    # 1) 直接相对路径
+    for root in roots:
+        fp = os.path.realpath(os.path.join(root, rel))
+        if fp.startswith(root) and os.path.isfile(fp):
+            return FileResponse(fp, headers={"Cache-Control": "max-age=3600"})
+    # 2) 只给了文件名：在资产库里按 basename 精确匹配（仍限制在授权目录内）
+    base = os.path.basename(rel)
+    if base and base not in (".", ".."):
+        try:
+            row = DB.q("SELECT path FROM asset_images WHERE path LIKE ? ORDER BY id DESC LIMIT 1",
+                       ("%" + base,), one=True)
+        except Exception:
+            row = None
+        if row and row.get("path"):
+            fp = os.path.realpath(row["path"])
+            if os.path.isfile(fp):
+                return FileResponse(fp, headers={"Cache-Control": "max-age=3600"})
+    raise HTTPException(404, "missing")
     return FileResponse(fp, headers={"Cache-Control": "max-age=3600"})
 
 

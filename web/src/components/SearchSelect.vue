@@ -71,7 +71,7 @@ onUnmounted(() => document.removeEventListener('mousedown', outside))
       <i v-if="stale" class="stale mono" title="ComfyUI 离线，显示上次缓存">缓存</i>
       <i v-if="invalid" class="bad mono" title="当前值不在可用列表中">无效</i>
     </span>
-    <button class="field" :disabled="disabled" @click="toggle">
+    <button class="selbtn" :disabled="disabled" @click="toggle">
       <span class="mono ell" :title="modelValue">{{ labels?.[modelValue] || modelValue || '（未选择）' }}</span>
       <span class="caret">▾</span>
     </button>
@@ -92,11 +92,12 @@ onUnmounted(() => document.removeEventListener('mousedown', outside))
 .lbl{display:flex;gap:6px;align-items:baseline;font-size:12px;color:var(--text-secondary)}
 .stale{font-size:9.5px;color:var(--warning);border:1px solid rgba(214,180,119,.4);border-radius:3px;padding:0 3px}
 .bad{font-size:9.5px;color:var(--danger);border:1px solid rgba(215,124,124,.45);border-radius:3px;padding:0 3px}
-.field{display:flex;align-items:center;justify-content:space-between;gap:6px;width:100%;height:28px;
+.selbtn{display:flex;align-items:center;justify-content:space-between;gap:6px;width:100%;height:28px;text-align:left;
   padding:0 8px;background:var(--bg-input);border:1px solid var(--border-default);border-radius:var(--r-sm);
   box-shadow:var(--highlight-top);color:var(--text-primary)}
-.field:hover{border-color:var(--border-selected)}
-.ell{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px}
+.selbtn:hover{border-color:var(--border-selected)}
+.ell{flex:1 1 auto;min-width:0;display:block;height:24px;line-height:24px;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px}
 .caret{color:var(--text-group);font-size:10px}
 .pop{position:absolute;top:calc(100% + 4px);left:0;right:0;z-index:30;max-height:260px;overflow:auto;
   background:var(--bg-elevated);border:1px solid var(--border-default);border-radius:var(--r-md);

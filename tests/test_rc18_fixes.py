@@ -124,3 +124,27 @@ def test_compose_surfaces_lora_diag(env, monkeypatch):
                                      "start": False, "scope": "batch"})
     assert r.status_code == 200, r.text
     assert r.json().get("warn") == "测试：没有可用 LoRA"
+
+
+# ---------------------------------------------------------------- 样图路径回落
+def test_lora_sample_falls_back_to_asset_dir(env, tmp_path, monkeypatch):
+    """笔记里只存文件名，但文件在 data/assets/<id>/ 下时，接口仍要能返回图片。"""
+    db, _, _ = env
+    assets = tmp_path / "data_assets" / "16"
+    assets.mkdir(parents=True)
+    img = assets / "user_123.jpg"
+    Image.new("RGB", (8, 8), (200, 100, 50)).save(img, format="JPEG")
+    monkeypatch.setattr(app_mod.core, "DATA", str(tmp_path / "data_assets").replace("data_assets", ""))
+    db.x("INSERT INTO asset_images(asset_id,path,kind,created_at) VALUES(?,?,?,?)",
+         (16, str(img), "user", 1))
+    c = TestClient(app_mod.app)
+    r = c.get("/api/lora_sample", params={"f": "user_123.jpg"})
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("image/")
+    assert len(r.content) > 100
+
+
+def test_lora_sample_rejects_escape(env):
+    c = TestClient(app_mod.app)
+    r = c.get("/api/lora_sample", params={"f": "../../secret.txt"})
+    assert r.status_code == 404
