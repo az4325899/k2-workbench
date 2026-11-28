@@ -508,6 +508,19 @@ def asset_del_image(aid: int, p: dict):
         raise HTTPException(404, str(e))
 
 
+@app.post("/api/assets/bulk/author_cover")
+def assets_bulk_author_cover(p: dict):
+    """批量使用作者样图：先补齐作者样图，再设为封面（逐条返回真实结果）。"""
+    ids = [int(x) for x in (p.get("ids") or [])][:200]
+    if not ids:
+        raise HTTPException(400, "没有选中资产")
+    try:
+        r = lib.bulk_author_cover(ids, cover=bool(p.get("cover", True)))
+    except Exception as e:
+        raise HTTPException(400, f"批量处理失败：{e}")
+    return ok(**r)
+
+
 @app.post("/api/assets/{aid}/samples/pull")
 def asset_pull_samples(aid: int):
     a = lib.asset_get(aid)

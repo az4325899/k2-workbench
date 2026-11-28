@@ -764,3 +764,42 @@ DL = Downloads()
 
 # 注册：让核心的兼容性判定优先使用「实测加载记录」
 core.set_compat_resolver(asset_compat)
+
+
+def bulk_author_cover(asset_ids: list[int], cover: bool = True) -> dict:
+    """批量「使用作者样图」：没有作者样图的先拉取，再把第一张作者图设为封面。
+
+    逐条处理，单条失败不影响其余；返回每条的真实结果，便于前端如实提示。
+    """
+    _ensure_col()
+    out = []
+    for aid in [int(x) for x in (asset_ids or [])][:200]:
+        rec = {"id": aid, "ok": False, "added": 0, "cover": None, "reason": ""}
+        try:
+            a = asset_get(aid)
+            if not a:
+                rec["reason"] = "资产不存在"
+                out.append(rec)
+                continue
+            author = [im for im in (a.get("images") or []) if (im.get("kind") or "") == "author"]
+            if not author:
+                if not a.get("version_id"):
+                    rec["reason"] = "没有关联 Civitai 版本，无法拉取作者样图"
+                    out.append(rec)
+                    continue
+                rec["added"] = _pull_samples(aid, int(a["version_id"]), [])
+                a = asset_get(aid) or a
+                author = [im for im in (a.get("images") or []) if (im.get("kind") or "") == "author"]
+            if not author:
+                rec["reason"] = "作者没有提供可用样图"
+                out.append(rec)
+                continue
+            pick = author[0]
+            if cover:
+                set_cover(aid, pick["id"])
+            rec.update({"ok": True, "cover": pick.get("path"),
+                        "reason": "" if rec["added"] else "使用已有作者样图"})
+        except Exception as e:
+            rec["reason"] = str(e)[:120]
+        out.append(rec)
+    return {"items": out, "updated": sum(1 for x in out if x["ok"])}

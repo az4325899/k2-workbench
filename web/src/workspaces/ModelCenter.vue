@@ -1,12 +1,23 @@
 <script setup lang="ts">
 // 模型资源中心：在线探索 / 本地资产 / 下载管理 / 模型收藏（同一个一级页面）
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import Icon from '../components/Icon.vue'
 import { S, say, loadScope } from '../stores/useApp'
 import { api } from '../api'
 
 type Tab = 'online' | 'local' | 'downloads' | 'fav'
 const tab = ref<Tab>('online')
+
+/* 查看方式：网格 / 列表；网格密度可调（个人习惯持久化） */
+type ViewMode = 'grid' | 'list'
+const viewMode = ref<ViewMode>((localStorage.getItem('ks_mc_view') as ViewMode) || 'grid')
+const cardW = ref(Math.min(340, Math.max(150, Number(localStorage.getItem('ks_mc_cardW') || 200))))
+const gridStyle = computed(() => viewMode.value === 'list' ? {} :
+  { gridTemplateColumns: `repeat(auto-fill, minmax(${cardW.value}px, 1fr))` })
+watch([viewMode, cardW], () => {
+  localStorage.setItem('ks_mc_view', viewMode.value)
+  localStorage.setItem('ks_mc_cardW', String(cardW.value))
+})
 
 /* ---------------- 在线探索 ---------------- */
 const q = ref('')
@@ -119,6 +130,49 @@ const aCompat = ref('all')
 const aSel = ref<any>(null)
 const edit = ref<any>({})
 const scanning = ref(false)
+/* 多选：勾选框精确选，Shift+点击选区间；批量动作只作用于选中的资产 */
+const picked = reactive<Set<number>>(new Set())
+const lastPickId = ref(0)
+const bulkBusy = ref(false)
+
+function togglePick(a: any, ev: Event) {
+  ev.stopPropagation()
+  if (picked.has(a.id)) picked.delete(a.id)
+  else picked.add(a.id)
+  lastPickId.value = a.id
+}
+function onAssetClick(a: any, ev: MouseEvent) {
+  if (ev.shiftKey && lastPickId.value) {
+    const list = shownAssets.value
+    const i0 = list.findIndex(x => x.id === lastPickId.value)
+    const i1 = list.findIndex(x => x.id === a.id)
+    if (i0 >= 0 && i1 >= 0) {
+      const [lo, hi] = i0 < i1 ? [i0, i1] : [i1, i0]
+      for (let i = lo; i <= hi; i++) picked.add(list[i].id)
+      lastPickId.value = a.id
+      return
+    }
+  }
+  pickAsset(a)
+  lastPickId.value = a.id
+}
+function pickAllShown() {
+  for (const a of shownAssets.value) picked.add(a.id)
+}
+async function useAuthorCovers() {
+  const ids = [...picked]
+  if (!ids.length || bulkBusy.value) return
+  if (!confirm(`对选中的 ${ids.length} 个资产使用作者样图并设为封面？\n（没有作者样图的会先向 Civitai 拉取）`)) return
+  bulkBusy.value = true
+  try {
+    const r = await api.bulkAuthorCover(ids)
+    await loadAssets()
+    const fail = (r.items || []).filter((x: any) => !x.ok)
+    const ok = r.updated || 0
+    say(`已处理 ${ok}/${ids.length}：${fail.length ? '失败 ' + fail.length + '（' + fail.slice(0, 2).map((f: any) => f.reason).join('；') + '）' : '全部成功'}`)
+    if (!fail.length) picked.clear()
+  } catch (e: any) { say('批量失败：' + e.message) } finally { bulkBusy.value = false }
+}
 
 const ASSET_LBL: Record<string, string> = {
   verified: '已验证', preliminary: '初步匹配', partial: '部分匹配',
@@ -163,14 +217,17 @@ function syncEdit(a: any) {
 }
 function pickAsset(a: any) { aSel.value = a; syncEdit(a); tab.value = 'local' }
 
+const busyAsset = ref(0)          // 正在处理的资产 id：按钮禁用，避免连点
 async function saveAsset() {
-  if (!aSel.value) return
+  const a = aSel.value
+  if (!a || busyAsset.value) return
+  busyAsset.value = a.id
   try {
-    const r = await api.assetSave(aSel.value.id, edit.value)
-    aSel.value = r.asset
+    const r = await api.assetSave(a.id, edit.value)
+    if (aSel.value?.id === a.id) aSel.value = r.asset
     await loadAssets()
     say('资料已保存')
-  } catch (e: any) { say('保存失败：' + e.message) }
+  } catch (e: any) { say('保存失败：' + e.message) } finally { busyAsset.value = 0 }
 }
 
 async function scan() {
@@ -184,39 +241,53 @@ async function scan() {
 }
 
 async function setCover(imgId: number) {
-  if (!aSel.value) return
-  const r = await api.assetCover(aSel.value.id, imgId)
-  aSel.value = r.asset
-  await loadAssets()
-  say('已设为封面')
+  const a = aSel.value
+  if (!a || busyAsset.value) return
+  busyAsset.value = a.id
+  try {
+    const r = await api.assetCover(a.id, imgId)
+    // 期间用户可能切到别的资产：只更新对应的那一个，不能把面板拉回去
+    if (aSel.value?.id === a.id) aSel.value = r.asset
+    await loadAssets()
+    say('已设为封面')
+  } catch (e: any) { say('设封面失败：' + e.message) } finally { busyAsset.value = 0 }
 }
 async function delSample(imgId: number) {
-  if (!aSel.value) return
-  const r = await api.assetDelImage(aSel.value.id, imgId)
-  aSel.value = r.asset
-  await loadAssets()
+  const a = aSel.value
+  if (!a || busyAsset.value) return
+  busyAsset.value = a.id
+  try {
+    const r = await api.assetDelImage(a.id, imgId)
+    if (aSel.value?.id === a.id) aSel.value = r.asset
+    await loadAssets()
+  } catch (e: any) { say('删除失败：' + e.message) } finally { busyAsset.value = 0 }
 }
 async function pullSamples() {
-  if (!aSel.value) return
+  const a = aSel.value
+  if (!a || busyAsset.value) return
+  busyAsset.value = a.id
   try {
-    const r = await api.assetPull(aSel.value.id)
-    aSel.value = r.asset
+    const r = await api.assetPull(a.id)
+    if (aSel.value?.id === a.id) aSel.value = r.asset
     await loadAssets()
+    if (tab.value === 'local' && a.id !== aSel.value?.id) return   // 已切走：不打扰当前面板
     say(`已拉取 ${r.added} 张作者样图`)
-  } catch (e: any) { say('拉取失败：' + e.message) }
+  } catch (e: any) { say('拉取失败：' + e.message) } finally { busyAsset.value = 0 }
 }
 async function uploadSample(ev: Event) {
   const f = (ev.target as HTMLInputElement).files?.[0]
-  if (!f || !aSel.value) return
+  const a = aSel.value
+  if (!f || !a) return
   const fd = new FormData()
   fd.append('file', f)
+  busyAsset.value = a.id
   try {
     const up = await fetch('/api/upload/sample', { method: 'POST', body: fd }).then(r => r.json())
-    await api.assetAddImage(aSel.value.id, { path: up.path, kind: 'user' })
+    await api.assetAddImage(a.id, { path: up.path, kind: 'user' })
     await loadAssets()
-    aSel.value = (await api.assetGet(aSel.value.id)).asset
+    if (aSel.value?.id === a.id) aSel.value = (await api.assetGet(a.id)).asset
     say('已加入样图')
-  } catch (e: any) { say('上传失败：' + e.message) }
+  } catch (e: any) { say('上传失败：' + e.message) } finally { busyAsset.value = 0 }
 }
 
 async function mountToWork(a: any, useAuthorWeight = false) {
@@ -254,6 +325,16 @@ watch(period, () => search(true))
       </button>
       <button :class="{ on: tab === 'fav' }" @click="tab = 'fav'">模型收藏</button>
       <div class="grow"></div>
+      <template v-if="['online', 'local', 'fav'].includes(tab)">
+        <div class="viewseg">
+          <button :class="{ on: viewMode === 'grid' }" title="网格视图" @click="viewMode = 'grid'">▦ 网格</button>
+          <button :class="{ on: viewMode === 'list' }" title="列表视图（信息更密）" @click="viewMode = 'list'">☰ 列表</button>
+        </div>
+        <label v-if="viewMode === 'grid'" class="denbox" :title="`卡片目标宽度 ${cardW}px`">
+          <input v-model.number="cardW" type="range" min="150" max="340" />
+          <span class="mono">{{ cardW }}px</span>
+        </label>
+      </template>
       <span v-if="stale" class="badge warn" title="网络请求失败，显示的是本地缓存">离线缓存</span>
     </div>
 
@@ -298,7 +379,7 @@ watch(period, () => search(true))
           <button class="ghost" :class="{ on: onlyFavOnline }" @click="onlyFavOnline = !onlyFavOnline">收藏</button>
         </div>
 
-        <div class="grid scroll">
+        <div class="grid scroll" :class="viewMode" :style="gridStyle">
           <figure v-for="m in shownOnline" :key="m.id" class="civcard" @click="openModel(m)">
             <div class="cover">
               <img v-if="showImg(m.cover)" :src="img(m.cover, 400)" loading="lazy" alt="" @error="imgErr(m.cover)" />
@@ -386,10 +467,22 @@ watch(period, () => search(true))
           </select>
           <button :disabled="scanning" @click="scan">{{ scanning ? '扫描中…' : '扫描并反查' }}</button>
         </div>
-        <div class="grid scroll">
-          <figure v-for="a in shownAssets" :key="a.id" class="asset" :class="{ cur: aSel?.id === a.id }"
-                  @click="pickAsset(a)">
+        <div v-if="picked.size" class="bulkstrip">
+          <span class="mono">已选 {{ picked.size }} 个资产</span>
+          <button class="primary" :disabled="bulkBusy" @click="useAuthorCovers">
+            {{ bulkBusy ? '处理中…' : '使用作者样图并设为封面' }}
+          </button>
+          <button class="ghost" @click="pickAllShown">全选当前筛选</button>
+          <button class="ghost" @click="picked.clear()">清除选择</button>
+          <span class="hint">Shift+点击可选连续区间；没有作者样图的会先向 Civitai 拉取</span>
+        </div>
+        <div class="grid scroll" :class="viewMode" :style="gridStyle">
+          <figure v-for="a in shownAssets" :key="a.id" class="asset"
+                  :class="{ cur: aSel?.id === a.id, picked: picked.has(a.id) }"
+                  @click="onAssetClick(a, $event)">
             <div class="cover">
+              <button class="pickbox" :class="{ on: picked.has(a.id) }" :title="'多选（Shift 点选区间）'"
+                      @click="togglePick(a, $event)">{{ picked.has(a.id) ? '✓' : '' }}</button>
               <img v-if="a.cover" :src="'/api/asset/image?path=' + encodeURIComponent(a.cover)" loading="lazy" alt="" />
               <div v-else class="noimg">无样图</div>
               <span class="tag" :class="assetStatus(a)">{{ assetLabel(a) }}</span>
@@ -421,8 +514,8 @@ watch(period, () => search(true))
           <figure v-for="im in aSel.images" :key="im.id" class="sa">
             <img :src="'/api/asset/image?path=' + encodeURIComponent(im.path)" loading="lazy" alt="" />
             <div class="ops">
-              <button class="mini" :class="{ on: im.is_cover }" @click="setCover(im.id)">封面</button>
-              <button class="mini danger" @click="delSample(im.id)">删</button>
+              <button class="mini" :class="{ on: im.is_cover }" :disabled="busyAsset === aSel.id" @click="setCover(im.id)">封面</button>
+              <button class="mini danger" :disabled="busyAsset === aSel.id" @click="delSample(im.id)">删</button>
             </div>
             <span class="kind mono">{{ KIND_LBL[im.kind] || im.kind }}</span>
           </figure>
@@ -430,7 +523,9 @@ watch(period, () => search(true))
         </div>
         <div class="acts">
           <label class="ghost tiny filebtn">上传样图<input type="file" accept="image/*" hidden @change="uploadSample" /></label>
-          <button class="ghost tiny" @click="pullSamples">拉作者样图</button>
+          <button class="ghost tiny" :disabled="busyAsset === aSel.id" @click="pullSamples">
+            {{ busyAsset === aSel.id ? '拉取中…' : '拉作者样图' }}
+          </button>
           <button v-if="aSel.version_id" class="ghost tiny" @click="openUrl(aSel.source_url)">来源页</button>
         </div>
 
@@ -509,7 +604,39 @@ watch(period, () => search(true))
 
 <style scoped>
 .mc{grid-row:2;display:flex;flex-direction:column;background:var(--bg-canvas);min-width:0;height:100%;overflow:hidden}
-.tabs{display:flex;gap:4px;padding:6px 12px;border-bottom:1px solid var(--border-subtle);background:var(--bg-surface)}
+.tabs{display:flex;align-items:center;gap:4px;padding:6px 12px;border-bottom:1px solid var(--border-subtle);background:var(--bg-surface)}
+.viewseg{display:flex;gap:2px;background:var(--bg-input);border:1px solid var(--border-subtle);border-radius:var(--r-sm);padding:1px}
+.viewseg button{border:0;background:transparent;box-shadow:none;padding:2px 8px;font-size:11px;color:var(--text-group)}
+.viewseg button.on{background:var(--bg-selected);color:var(--text-primary)}
+.denbox{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-group)}
+.denbox input{width:90px}
+.denbox span{width:38px;text-align:right}
+.bulkstrip{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 12px;margin:0 0 6px;
+  background:rgba(210,245,120,.06);border-top:1px solid rgba(210,245,120,.22);border-bottom:1px solid rgba(210,245,120,.22)}
+.bulkstrip .primary,.bulkstrip .ghost{white-space:nowrap}
+.bulkstrip .hint{margin-left:auto}
+.pickbox{position:absolute;right:6px;top:6px;width:18px;height:18px;padding:0;border-radius:3px;z-index:3;
+  background:rgba(10,10,12,.66);border:1px solid var(--border-default);color:var(--accent);
+  font-size:11px;line-height:16px;box-shadow:none;opacity:0;transition:opacity var(--dur) var(--ease)}
+.asset:hover .pickbox,.pickbox.on{opacity:1}
+.pickbox.on{background:var(--accent);border-color:var(--accent);color:var(--accent-fg);font-weight:700}
+.asset.picked{box-shadow:inset 0 0 0 2px var(--accent)}
+/* 列表视图：同一份 DOM，改成高密度行 */
+.grid figure,.samples figure{margin:0}
+.grid.list{display:flex;flex-direction:column;gap:2px;padding:6px 10px}
+.grid.list figure{display:flex;align-items:center;gap:10px;padding:4px 6px;background:transparent;
+  border-radius:var(--r-sm);box-shadow:none;flex:0 0 auto;min-height:60px}
+.grid.list figure:hover{background:var(--bg-hover)}
+.grid.list .cover{width:56px;height:56px;flex:0 0 56px;aspect-ratio:auto;border-radius:4px}
+.grid.list .cover img{object-fit:cover}
+.grid.list .cover .noimg{font-size:0;letter-spacing:0}
+.grid.list .cover .noimg::after{content:"无图";font-size:9px;color:var(--text-group)}
+.grid.list figcaption{flex:1;min-width:0;padding:0;display:grid;align-items:center;gap:10px;
+  grid-template-columns:minmax(160px,1.5fr) minmax(120px,1fr) minmax(110px,.9fr)}
+.grid.list figcaption b{max-width:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.grid.list figcaption i{font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.grid.list .cover .tag{position:absolute;left:2px;bottom:2px;margin:0;font-size:8px;padding:0 3px;line-height:12px}
+.grid.list .pickbox{position:static;opacity:1;flex:0 0 18px;margin-right:2px}
 .tabs button{border:0;background:transparent;padding:5px 12px;border-radius:var(--r-sm);color:var(--text-secondary);font-size:12.5px}
 .tabs button.on{background:var(--bg-selected);color:var(--text-primary)}
 .tabs b{color:var(--accent);margin-left:4px}
@@ -518,7 +645,8 @@ watch(period, () => search(true))
 .filters{display:flex;gap:6px;align-items:center;padding:8px 12px;flex-wrap:nowrap;overflow-x:auto;
   border-bottom:1px solid var(--border-subtle);font-size:11.5px}
 .filters input,.filters select{height:26px;font-size:11.5px;min-width:0}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(178px,1fr));gap:10px;padding:10px 12px;align-content:start}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(178px,1fr));gap:10px;padding:10px 12px;
+  align-content:start;grid-auto-rows:max-content}
 .civcard{padding:0;overflow:hidden;border-radius:5px;background:var(--bg-surface);cursor:pointer;
   box-shadow:inset 0 0 0 1px var(--border-subtle)}
 .civcard:hover{box-shadow:inset 0 0 0 1px var(--accent)}

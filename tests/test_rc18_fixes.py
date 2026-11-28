@@ -148,3 +148,35 @@ def test_lora_sample_rejects_escape(env):
     c = TestClient(app_mod.app)
     r = c.get("/api/lora_sample", params={"f": "../../secret.txt"})
     assert r.status_code == 404
+
+
+# ---------------------------------------------------------------- 批量作者样图
+def test_bulk_author_cover_sets_first_author_image(env, tmp_path, monkeypatch):
+    db, _, _ = env
+    p1 = tmp_path / "a1.jpg"; Image.new("RGB", (8, 8), (10, 20, 30)).save(p1, format="JPEG")
+    aid = db.x("INSERT INTO assets(file,path,sha256,size,created_at) VALUES(?,?,?,?,?)",
+               ("bulk.safetensors", "bulk.safetensors", "h", 1, 1))
+    db.x("INSERT INTO asset_images(asset_id,path,kind,created_at) VALUES(?,?,?,?)",
+         (aid, str(p1), "author", 1))
+    long_paths = {}
+
+    class _NoPull:
+        def __call__(self, *a, **k):
+            raise AssertionError("已有作者样图时不应再次下载")
+
+    monkeypatch.setattr(lib, "_pull_samples", _NoPull())
+    r = lib.bulk_author_cover([aid], cover=True)
+    assert r["updated"] == 1 and r["items"][0]["ok"] is True
+    a = lib.asset_get(aid)
+    assert a["cover"] == str(p1)
+
+
+def test_bulk_author_cover_route_not_shadowed(env, monkeypatch):
+    """/api/assets/bulk/... 不能被 /api/assets/{aid} 抢走（否则 422）。"""
+    db, _, _ = env
+    monkeypatch.setattr(lib, "bulk_author_cover",
+                        lambda ids, cover=True: {"items": [], "updated": 0})
+    c = TestClient(app_mod.app)
+    r = c.post("/api/assets/bulk/author_cover", json={"ids": [1], "cover": True})
+    assert r.status_code == 200, r.text
+    assert r.json()["ok"] is True

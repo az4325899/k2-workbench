@@ -91,6 +91,8 @@ export const api = {
     j<{ asset: any }>(`/api/assets/${id}/images/delete`, { imageId }),
   assetPull: (id: number) => j<{ added: number; asset: any }>(`/api/assets/${id}/samples/pull`, {}),
   assetDelete: (id: number, keepFile = true) => j<any>(`/api/assets/${id}/delete`, { keepFile }),
+  bulkAuthorCover: (ids: number[], cover = true) =>
+    j<{ updated: number; items: any[] }>('/api/assets/bulk/author_cover', { ids, cover }),
   workSamples: (imageId: number, assetIds: number[], cover = true) =>
     j<any>(`/api/work/${imageId}/samples`, { assetIds, cover }),
   genLog: (limit = 200) => j<{ items: any[]; path: string }>(`/api/log?limit=${limit}`),
