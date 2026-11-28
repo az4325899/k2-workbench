@@ -42,10 +42,25 @@ const selVer = ref(0)
 const detailLoading = ref(false)
 
 const openUrl = (u: string) => { if (u) window.open(u, '_blank') }
-const broken = ref<Set<string>>(new Set())
-function imgErr(u: string) { broken.value.add(u) }
-const showImg = (u: string) => !!u && !broken.value.has(u)
+const broken = reactive(new Set<string>())
 const img = (u: string, w = 512) => (u ? `/api/civitai/img?w=${w}&u=${encodeURIComponent(u)}` : '')
+const assetImg = (path: string) => `/api/asset/image?path=${encodeURIComponent(path)}`
+const isVideo = (im: any) => im.type === 'video' || /\.(mp4|webm|mov)(?:[?#]|$)/i.test(im.url || '')
+
+function coverPreview(urls: string[]) {
+  const src = urls.find(u => !broken.has(u)) || ''
+  return { src, message: urls.length ? '封面加载失败' : '暂无图片封面' }
+}
+function recordImageError(event: Event) {
+  const src = (event.currentTarget as HTMLImageElement).getAttribute('src')
+  if (src) broken.add(src)
+}
+const onlinePreviews = computed(() => new Map(online.value.map(m => {
+  const media = (m.versions || []).flatMap((v: any) => v.images || [])
+  const urls = [m.cover, ...media.map((im: any) => im.url)].filter(u =>
+    u && !isVideo({ url: u }) && !media.some((im: any) => im.url === u && isVideo(im)))
+  return [m.id, coverPreview([...new Set<string>(urls)].map(url => img(url, 400)))]
+})))
 const num = (n: number) => (n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n || 0))
 const mb = (kb: number) => (kb ? (kb / 1024).toFixed(0) + ' MB' : '—')
 
@@ -58,6 +73,9 @@ async function search(reset = true) {
       sort: sort.value, period: period.value, baseModels: baseModel.value, nsfw: nsfw.value,
       limit: 24, cursor: reset ? '' : cursor.value,
     })
+    if (reset) {
+      for (const src of broken) if (src.startsWith('/api/civitai/img?')) broken.delete(src)
+    }
     online.value = reset ? r.items : online.value.concat(r.items)
     cursor.value = r.nextCursor || ''
     stale.value = r.stale
@@ -127,6 +145,10 @@ async function act(d: any, a: 'pause' | 'resume' | 'cancel' | 'retry') {
 const assets = ref<any[]>([])
 const aKw = ref('')
 const aCompat = ref('all')
+const aType = ref('')
+const aBase = ref('')
+const aTag = ref('')
+const aSamples = ref('')
 const aSel = ref<any>(null)
 const edit = ref<any>({})
 const scanning = ref(false)
@@ -186,18 +208,59 @@ const DL_LBL: Record<string, string> = {
 const assetStatus = (a: any) => a?.compat?.status || 'unverified'
 const assetLabel = (a: any) => ASSET_LBL[assetStatus(a)] || '未验证'
 
-const shownAssets = computed(() => assets.value.filter(a => {
-  const hay = [a.file, a.name, a.zh, a.author, a.effect, a.trigger, a.tags].filter(Boolean).join(' ').toLowerCase()
-  if (aKw.value && !hay.includes(aKw.value.toLowerCase())) return false
-  if (aCompat.value === 'usable' && !['verified', 'preliminary'].includes(assetStatus(a))) return false
-  if (aCompat.value === 'bad' && !['incompatible', 'partial'].includes(assetStatus(a))) return false
-  if (aCompat.value === 'unverified' && assetStatus(a) !== 'unverified') return false
-  return true
+const LORA_TYPES = [
+  { id: 'style', label: '画风', tags: ['style', 'styles', 'style lora', '画风', '风格'] },
+  { id: 'character', label: '角色', tags: ['character', 'characters', '角色'] },
+  { id: 'concept', label: '概念', tags: ['concept', 'concepts', '概念'] },
+  { id: 'clothing', label: '服装', tags: ['clothing', 'outfit', 'costume', '服装'] },
+  { id: 'pose', label: '姿势', tags: ['pose', 'poses', '姿势'] },
+  { id: 'object', label: '物件', tags: ['object', 'objects', '物件'] },
+  { id: 'scene', label: '场景', tags: ['scene', 'background', 'environment', '场景'] },
+  { id: 'lighting', label: '光影', tags: ['light', 'lighting', '光影'] },
+  { id: 'detail', label: '细节与画质', tags: ['detail', 'detailer', 'quality', '细节', '画质'] },
+]
+function parseAssetTags(raw: unknown): string[] {
+  let tags = raw
+  if (typeof raw === 'string') {
+    try { tags = JSON.parse(raw) } catch { tags = raw }
+  }
+  const values = Array.isArray(tags) ? tags : typeof tags === 'string' ? tags.split(/[,，;；\n]/) : []
+  return [...new Set(values.filter((tag): tag is string => typeof tag === 'string')
+    .map(tag => tag.trim().toLowerCase()).filter(Boolean))]
+}
+const assetFilters = computed(() => assets.value.map(a => {
+  const tags = parseAssetTags(a.tags)
+  const types = LORA_TYPES.filter(type => type.tags.some(tag => tags.includes(tag))).map(type => type.id)
+  return { asset: a, tags, types, base: String(a.base_model || '').trim() }
 }))
+const assetTypes = computed(() => LORA_TYPES.filter(type => assetFilters.value.some(a => a.types.includes(type.id))))
+const assetOptions = computed(() => {
+  const sorted = (values: string[]) => [...new Set(values.filter(Boolean))].sort((a, b) => a.localeCompare(b, 'zh-CN'))
+  return { bases: sorted(assetFilters.value.map(a => a.base)), tags: sorted(assetFilters.value.flatMap(a => a.tags)) }
+})
+const shownAssets = computed(() => assetFilters.value.filter(({ asset: a, tags, types, base }) => {
+  const hay = [a.file, a.name, a.zh, a.author, a.effect, a.trigger, ...tags].filter(Boolean).join(' ').toLowerCase()
+  if (!hay.includes(aKw.value.trim().toLowerCase())) return false
+  const status = assetStatus(a) === 'compatible' ? 'preliminary' : assetStatus(a)
+  if (aCompat.value === 'usable' && !['verified', 'preliminary'].includes(status)) return false
+  if (aCompat.value !== 'all' && aCompat.value !== 'usable' && aCompat.value !== status) return false
+  if (aType.value && (aType.value === 'unclassified' ? types.length > 0 : !types.includes(aType.value))) return false
+  if (aBase.value && (aBase.value === 'unknown' ? !!base : base !== aBase.value)) return false
+  if (aTag.value && !tags.includes(aTag.value)) return false
+  if (aSamples.value === 'author' && !a.images?.some((im: any) => im.kind === 'author')) return false
+  if (aSamples.value === 'none' && (a.cover || a.images?.length)) return false
+  return true
+}).map(({ asset }) => asset))
+const localPreviews = computed(() => new Map(assets.value.map(a => {
+  const paths = [a.cover, ...(a.images || []).map((im: any) => im.path)].filter(Boolean)
+  const preview = coverPreview([...new Set<string>(paths)].map(assetImg))
+  return [a.id, { ...preview, message: paths.length ? preview.message : '无样图' }]
+})))
 
 async function loadAssets() {
   try {
     const r = await api.assets()
+    for (const src of broken) if (src.startsWith('/api/asset/image?')) broken.delete(src)
     assets.value = r.items
     S.assets = r.items
     if (aSel.value) {
@@ -382,8 +445,8 @@ watch(period, () => search(true))
         <div class="grid scroll" :class="viewMode" :style="gridStyle">
           <figure v-for="m in shownOnline" :key="m.id" class="civcard" @click="openModel(m)">
             <div class="cover">
-              <img v-if="showImg(m.cover)" :src="img(m.cover, 400)" loading="lazy" alt="" @error="imgErr(m.cover)" />
-              <div v-else class="noimg">封面加载失败</div>
+              <img v-if="onlinePreviews.get(m.id)?.src" :src="onlinePreviews.get(m.id)?.src" loading="lazy" alt="" @error="recordImageError" />
+              <div v-else class="noimg" :title="onlinePreviews.get(m.id)?.message">{{ onlinePreviews.get(m.id)?.message }}</div>
               <span v-if="m.installed" class="tag ok">已安装</span>
               <button class="favstar" :class="{ on: favOnline.has(m.id) }" @click.stop="toggleFavOnline(m.id)">
                 <Icon n="star" :s="13" />
@@ -440,8 +503,8 @@ watch(period, () => search(true))
         </div>
         <div class="samples">
           <figure v-for="(im, i) in (cv?.images || [])" :key="i">
-            <img v-if="showImg(im.url)" :src="img(im.url, 420)" loading="lazy" alt="" @error="imgErr(im.url)" />
-            <div v-else class="noimg small">样图不可用</div>
+            <img v-if="im.url && !isVideo(im) && !broken.has(img(im.url, 420))" :src="img(im.url, 420)" loading="lazy" alt="" @error="recordImageError" />
+            <div v-else class="noimg small">{{ isVideo(im) ? '视频样图' : '样图不可用' }}</div>
           </figure>
         </div>
         <div class="note">
@@ -455,16 +518,37 @@ watch(period, () => search(true))
     </div>
 
     <!-- ================= 本地资产 ================= -->
-    <div v-else-if="tab === 'local'" class="body">
+    <div v-else-if="tab === 'local'" class="body local-body" :class="{ 'has-detail': aSel }">
       <div class="explore">
-        <div class="filters">
-          <input v-model="aKw" placeholder="搜索文件名 / 中文名 / 作者 / 触发词" style="flex:1" />
-          <select v-model="aCompat">
-            <option value="all">全部兼容状态</option>
-            <option value="usable">可用（已验证/初步匹配）</option>
-            <option value="bad">有问题（部分/不兼容）</option>
-            <option value="unverified">未验证</option>
-          </select>
+        <div class="filters local-filters">
+          <div class="local-filter-fields">
+            <input v-model="aKw" type="search" aria-label="搜索本地 LoRA" placeholder="搜索文件名 / 中文名 / 作者 / 触发词" />
+            <select v-model="aType" aria-label="LoRA 类型" title="按资产已有标签归类">
+              <option value="">全部类型</option>
+              <option v-for="type in assetTypes" :key="type.id" :value="type.id">{{ type.label }}</option>
+              <option value="unclassified">未归类</option>
+            </select>
+            <select v-model="aBase" aria-label="底模">
+              <option value="">全部底模</option>
+              <option v-for="base in assetOptions.bases" :key="base" :value="base">{{ base }}</option>
+              <option value="unknown">底模未知</option>
+            </select>
+            <select v-model="aTag" aria-label="标签">
+              <option value="">全部标签</option>
+              <option v-for="tag in assetOptions.tags" :key="tag" :value="tag">{{ tag }}</option>
+            </select>
+            <select v-model="aCompat" aria-label="兼容状态">
+              <option value="all">全部兼容状态</option>
+              <option value="usable">可用</option>
+              <option v-for="status in ['verified', 'preliminary', 'partial', 'incompatible', 'unverified']"
+                      :key="status" :value="status">{{ ASSET_LBL[status] }}</option>
+            </select>
+            <select v-model="aSamples" aria-label="样图">
+              <option value="">全部样图状态</option>
+              <option value="author">有作者样图</option>
+              <option value="none">无样图</option>
+            </select>
+          </div>
           <button :disabled="scanning" @click="scan">{{ scanning ? '扫描中…' : '扫描并反查' }}</button>
         </div>
         <div v-if="picked.size" class="bulkstrip">
@@ -483,8 +567,8 @@ watch(period, () => search(true))
             <div class="cover">
               <button class="pickbox" :class="{ on: picked.has(a.id) }" :title="'多选（Shift 点选区间）'"
                       @click="togglePick(a, $event)">{{ picked.has(a.id) ? '✓' : '' }}</button>
-              <img v-if="a.cover" :src="'/api/asset/image?path=' + encodeURIComponent(a.cover)" loading="lazy" alt="" />
-              <div v-else class="noimg">无样图</div>
+              <img v-if="localPreviews.get(a.id)?.src" :src="localPreviews.get(a.id)?.src" loading="lazy" alt="" @error="recordImageError" />
+              <div v-else class="noimg" :title="localPreviews.get(a.id)?.message">{{ localPreviews.get(a.id)?.message }}</div>
               <span class="tag" :class="assetStatus(a)">{{ assetLabel(a) }}</span>
               <span v-if="a.images?.length" class="cnt mono">{{ a.images.length }}</span>
             </div>
@@ -494,7 +578,7 @@ watch(period, () => search(true))
               <i class="mono dim">{{ a.file }}</i>
             </figcaption>
           </figure>
-          <div v-if="!shownAssets.length" class="empty">还没有本地资产 —— 点「扫描并反查」</div>
+          <div v-if="!shownAssets.length" class="empty">{{ assets.length ? '没有符合筛选条件的资产' : '还没有本地资产，可以扫描并反查' }}</div>
         </div>
       </div>
 
@@ -512,7 +596,8 @@ watch(period, () => search(true))
 
         <div class="samples">
           <figure v-for="im in aSel.images" :key="im.id" class="sa">
-            <img :src="'/api/asset/image?path=' + encodeURIComponent(im.path)" loading="lazy" alt="" />
+            <img v-if="im.path && !broken.has(assetImg(im.path))" :src="assetImg(im.path)" loading="lazy" alt="" @error="recordImageError" />
+            <div v-else class="noimg">样图不可用</div>
             <div class="ops">
               <button class="mini" :class="{ on: im.is_cover }" :disabled="busyAsset === aSel.id" @click="setCover(im.id)">封面</button>
               <button class="mini danger" :disabled="busyAsset === aSel.id" @click="delSample(im.id)">删</button>
@@ -590,8 +675,8 @@ watch(period, () => search(true))
         <div class="grid scroll">
           <figure v-for="m in online.filter(x => favOnline.has(x.id))" :key="m.id" class="civcard" @click="openModel(m)">
             <div class="cover">
-              <img v-if="showImg(m.cover)" :src="img(m.cover, 400)" loading="lazy" alt="" @error="imgErr(m.cover)" />
-              <div v-else class="noimg">封面加载失败</div>
+              <img v-if="onlinePreviews.get(m.id)?.src" :src="onlinePreviews.get(m.id)?.src" loading="lazy" alt="" @error="recordImageError" />
+              <div v-else class="noimg" :title="onlinePreviews.get(m.id)?.message">{{ onlinePreviews.get(m.id)?.message }}</div>
             </div>
             <figcaption><b>{{ m.name }}</b><i class="mono">{{ m.creator }}</i></figcaption>
           </figure>
@@ -645,6 +730,13 @@ watch(period, () => search(true))
 .filters{display:flex;gap:6px;align-items:center;padding:8px 12px;flex-wrap:nowrap;overflow-x:auto;
   border-bottom:1px solid var(--border-subtle);font-size:11.5px}
 .filters input,.filters select{height:26px;font-size:11.5px;min-width:0}
+.local-body{grid-template-columns:minmax(0,1fr)}
+.local-body.has-detail{grid-template-columns:minmax(0,1fr) clamp(260px,28vw,380px)}
+.local-filters{flex:none;overflow:visible}
+.local-filter-fields{display:flex;align-items:center;gap:6px;flex:1 1 auto;min-width:0;overflow-x:auto;padding:2px}
+.local-filter-fields input{width:auto;flex:1 0 132px}
+.local-filter-fields select{width:auto;max-width:124px;flex:none}
+.local-filters button{flex:none;white-space:nowrap}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(178px,1fr));gap:10px;padding:10px 12px;
   align-content:start;grid-auto-rows:max-content}
 .civcard{padding:0;overflow:hidden;border-radius:5px;background:var(--bg-surface);cursor:pointer;

@@ -2,7 +2,7 @@
 import { chromium } from 'playwright'
 
 const BASE = process.env.BASE || 'http://127.0.0.1:8788'
-const SHOT = 'F:/workbuddy/2026-11-22-01-14-23/docs/shots'
+const SHOT = process.env.SHOT_DIR
 const out = []
 const rec = (n, ok, d = '') => { out.push({ n, ok }); console.log(`${ok ? 'PASS' : 'FAIL'}  ${n}${d ? '  —  ' + d : ''}`) }
 
@@ -37,7 +37,7 @@ const list = await p.evaluate(() => {
   return { isList: g?.classList.contains('list'), h: f ? Math.round(f.getBoundingClientRect().height) : 0 }
 })
 rec('切换到列表视图', !!list.isList, JSON.stringify(list))
-await p.screenshot({ path: SHOT + '/r22_online_list.png' })
+if (SHOT) await p.screenshot({ path: SHOT + '/r22_online_list.png' })
 await p.getByRole('button', { name: /网格/ }).click()
 await p.waitForTimeout(600)
 
@@ -58,7 +58,29 @@ await setDen(200)
 
 // 3) 本地资产多选
 await p.getByRole('button', { name: '本地资产' }).click()
-await p.waitForTimeout(1500)
+await p.locator('.asset').first().waitFor()
+const assetCount = await p.locator('.asset').count()
+const typeFilter = p.getByRole('combobox', { name: 'LoRA 类型', exact: true })
+const concreteTypes = await typeFilter.locator('option:not([value=""]):not([value="unclassified"])').count()
+if (concreteTypes) {
+  await typeFilter.selectOption({ index: 1 })
+  const filtered = await p.locator('.asset').count()
+  await typeFilter.selectOption('')
+  rec('LoRA 类型匹配真实资产，清空可恢复', filtered > 0 && (await p.locator('.asset').count()) === assetCount,
+    `${assetCount} → ${filtered} → ${assetCount}`)
+}
+await p.setViewportSize({ width: 1280, height: 720 })
+await p.locator('.asset').first().click()
+const toolbar = await p.locator('.local-filters').evaluate(el => {
+  const input = el.querySelector('input')
+  const action = el.querySelector('button')
+  return { input: input.offsetWidth, height: action.offsetHeight,
+    noWrap: getComputedStyle(action).whiteSpace === 'nowrap', outerOverflow: el.scrollWidth - el.clientWidth }
+})
+rec('窄视口打开详情后工具栏仍为单行', toolbar.input >= 132 && toolbar.height <= 30 && toolbar.noWrap && !toolbar.outerOverflow,
+  JSON.stringify(toolbar))
+await p.locator('.local-body .detail header button').click()
+await p.setViewportSize({ width: 1600, height: 980 })
 await p.locator('.asset').nth(0).locator('.pickbox').click()
 await p.locator('.asset').nth(1).locator('.pickbox').click()
 await p.waitForTimeout(400)
@@ -68,7 +90,7 @@ const bulk = await p.evaluate(() => ({
   picked: document.querySelectorAll('.asset.picked').length,
 }))
 rec('多选后出现批量操作条', bulk.bar && bulk.picked === 2, JSON.stringify(bulk))
-await p.screenshot({ path: SHOT + '/r22_local_multi.png' })
+if (SHOT) await p.screenshot({ path: SHOT + '/r22_local_multi.png' })
 await p.getByRole('button', { name: '清除选择' }).click()
 await p.waitForTimeout(300)
 rec('可清除多选', (await p.locator('.asset.picked').count()) === 0, '')
