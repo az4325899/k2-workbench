@@ -55,7 +55,7 @@ const CFG: Record<string, any> = {
     steps: { min: 1, max: 40, step: 1, precision: 0, common: [2, 12], def: 8, recommended: 8 },
     denoise: { min: 0.05, max: 1, step: 0.01, precision: 2, common: [0.8, 1], def: 1 },
     upCfg: { min: 0, max: 8, step: 0.05, precision: 2, common: [0.8, 1.6], def: 1, recommended: 1 },
-    upSteps: { min: 1, max: 30, step: 1, precision: 0, common: [4, 12], def: 8 },
+    upSteps: { min: 4, max: 30, step: 1, precision: 0, common: [8, 12], def: 8 },
     upDen: { min: 0.05, max: 0.9, step: 0.01, precision: 2, common: [0.3, 0.55], def: 0.42 },
     pxScale: { min: 0.5, max: 1.6, step: 0.05, precision: 2, common: [0.7, 1.2], def: 1 },
   },
@@ -64,7 +64,7 @@ const CFG: Record<string, any> = {
     steps: { min: 1, max: 50, step: 1, precision: 0, common: [4, 20], def: 10 },
     denoise: { min: 0.05, max: 1, step: 0.01, precision: 2, common: [0.6, 1], def: 0.85 },
     upCfg: { min: 0, max: 12, step: 0.1, precision: 1, common: [1, 4], def: 2.5 },
-    upSteps: { min: 1, max: 30, step: 1, precision: 0, common: [4, 12], def: 8 },
+    upSteps: { min: 4, max: 30, step: 1, precision: 0, common: [8, 12], def: 8 },
     upDen: { min: 0.05, max: 0.9, step: 0.01, precision: 2, common: [0.3, 0.55], def: 0.42 },
     pxScale: { min: 0.5, max: 1.6, step: 0.05, precision: 2, common: [0.7, 1.2], def: 1 },
   },
@@ -73,7 +73,7 @@ const CFG: Record<string, any> = {
     steps: { min: 1, max: 80, step: 1, precision: 0, common: [10, 30], def: 20 },
     denoise: { min: 0.05, max: 1, step: 0.01, precision: 2, common: [0.5, 1], def: 1 },
     upCfg: { min: 0, max: 20, step: 0.1, precision: 1, common: [1, 8], def: 5 },
-    upSteps: { min: 1, max: 40, step: 1, precision: 0, common: [8, 20], def: 12 },
+    upSteps: { min: 4, max: 40, step: 1, precision: 0, common: [8, 20], def: 12 },
     upDen: { min: 0.05, max: 0.9, step: 0.01, precision: 2, common: [0.3, 0.6], def: 0.45 },
     pxScale: { min: 0.5, max: 1.6, step: 0.05, precision: 2, common: [0.7, 1.2], def: 1 },
   },
@@ -293,6 +293,10 @@ async function applyPreset(n: string) {
         <div class="two">
           <ParamField :model-value="eff('upSteps')" :cfg="cfgOf('upSteps')" label="二段步数"
                       @update:model-value="(v: number) => put('upSteps', v)" />
+          <div class="hint" v-if="Number(eff('up') || 1) > 1 && Number(eff('upSteps') || 0) < 4"
+               style="color:#E3C77A">
+            二段步数 &lt; 4 会把放大插值的网格纹固化 → 成图发糊，建议 8 步
+          </div>
           <ParamField :model-value="eff('upDen')" :cfg="cfgOf('upDen')" label="二段 denoise"
                       @update:model-value="(v: number) => put('upDen', v)" />
         </div>

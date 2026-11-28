@@ -85,7 +85,7 @@ DEFAULTS = {
     "sharpen": 30,
     "outDir": os.path.join(OUT_ROOT, "studio"),
     "maxRetry": 2,
-    "skipExisting": True,       # 断点续跑：输出目录已有同序号同名的成图则跳过
+    "skipExisting": False,      # 断点续跑：仅在证据链确认「同任务同参数已出图」时跳过
     "vramPolicy": "auto",   # auto | performance | lowvram
     "loraCombos": [],
 }
@@ -203,6 +203,9 @@ class DBH:
                 "ALTER TABLE images ADD COLUMN src_batch_name TEXT",
                 "ALTER TABLE images ADD COLUMN ratio TEXT",
                 "ALTER TABLE images ADD COLUMN aspect REAL",
+                "ALTER TABLE images ADD COLUMN attempt_id TEXT",
+                "ALTER TABLE images ADD COLUMN out_index INTEGER DEFAULT 0",
+                "ALTER TABLE images ADD COLUMN cfg_hash TEXT",
                 "ALTER TABLE attempts ADD COLUMN client_id TEXT",
             ):
                 try:
@@ -422,20 +425,63 @@ def parse_prompts(text: str) -> list[dict]:
 
 # ------------------------------------------------------------------ 尺寸
 def output_prefix(row: dict) -> str:
-    """任务对应的输出文件名前缀（不含扩展名），用于断点续跑判定。"""
+    """任务对应的输出文件名前缀（不含扩展名）。"""
     return f"{int(row['idx'] or 0) + 1:03d}_{safe_name(row['name'])}"
 
 
-def already_rendered(row: dict, outdir: str, existing: set | None = None) -> bool:
-    """该任务是否已经在输出目录里出过图（断点续跑：跳过已出过的图）。"""
-    ex = existing if existing is not None else existing_outputs(outdir)
-    if not ex:
-        return False
+def rendered_evidence(row: dict, outdir: str) -> dict:
+    """判断任务是否真的已经出过图 —— 必须有证据，不能只看文件名。
+
+    证据链：DB 作品记录（同 task + 同 cfg_hash）> 文件存在 + PNG 内嵌 cfg_hash 一致。
+    仅同名但不能证明身份的旧文件 → 不跳过，交给用户决定。
+    """
+    tid = row.get("id")
+    want = (row.get("cfg_hash") or "").strip()
+    try:
+        recs = DB.q("SELECT id, path, cfg_hash, attempt_id FROM images WHERE task_id=? ORDER BY id DESC LIMIT 5",
+                    (tid,))
+    except Exception:
+        recs = []
+    for r in recs:
+        p = r.get("path") or ""
+        if not p or not os.path.isfile(p):
+            continue
+        have = (r.get("cfg_hash") or "").strip()
+        if want and have and have != want:
+            continue                     # 参数不同的历史作品，不算「已出这张」
+        if want and not have:
+            continue                     # 无法证明参数一致
+        try:
+            with Image.open(p) as im:
+                im.verify()
+        except Exception:
+            continue
+        return {"ok": True, "reason": "已有同参数作品记录", "path": p, "source": "db"}
+
+    ex = existing_outputs(outdir)
     pfx = output_prefix(row)
     for f in ex:
-        if f.startswith(pfx + "_") or f == pfx + ".png":
-            return True
-    return False
+        if not (f.startswith(pfx + "_") or f == pfx + ".png"):
+            continue
+        p = os.path.join(outdir, f)
+        try:
+            with Image.open(p) as im:
+                text = dict(getattr(im, "text", {}) or {})
+            raw = text.get("krea_studio")
+            if not raw:
+                return {"ok": False, "reason": f"同名文件 {f} 无元数据，无法确认身份", "path": p, "source": "file"}
+            meta = json.loads(raw).get("krea_studio", {})
+            if want and (meta.get("cfg_hash") or "") == want:
+                return {"ok": True, "reason": "文件内嵌参数一致", "path": p, "source": "file"}
+            return {"ok": False, "reason": f"同名文件参数不同（{f}），将重新生成", "path": p, "source": "file"}
+        except Exception:
+            return {"ok": False, "reason": f"同名文件无法读取（{f}）", "path": p, "source": "file"}
+    return {"ok": False, "reason": "无记录", "path": "", "source": "none"}
+
+
+def already_rendered(row: dict, outdir: str, existing: set | None = None) -> bool:
+    """兼容旧调用：只有拿到证据才算已出图。"""
+    return bool(rendered_evidence(row, outdir).get("ok"))
 
 
 def existing_outputs(outdir: str) -> set:
@@ -451,20 +497,54 @@ def existing_outputs(outdir: str) -> set:
     return out
 
 
-def sharpen_image(path: str, percent: int = 60) -> bool:
-    """锐化后处理（旧版 serve_ui.py 的 sharpen 能力，迁移到保存流程）。"""
+def sharpen_image(path: str, percent: int = 60, dest: str | None = None) -> str:
+    """锐化后处理：写独立变体文件，绝不覆盖原图，也不丢元数据。
+
+    返回生成的变体路径；percent<=0 或失败时返回空串。原图保持字节不变。
+    """
     if not percent or int(percent) <= 0:
-        return False
+        return ""
+    dst = dest or (os.path.splitext(path)[0] + "_sharp.png")
     try:
         from PIL import Image, ImageFilter
         with Image.open(path) as im:
-            im.convert("RGB").filter(
+            text = dict(getattr(im, "text", {}) or {})
+            out = im.convert("RGB").filter(
                 ImageFilter.UnsharpMask(radius=1.6, percent=int(percent), threshold=2)
-            ).save(path, "PNG")
-        return True
+            )
+            from PIL.PngImagePlugin import PngInfo
+            info = PngInfo()
+            for k, v in text.items():
+                try:
+                    info.add_itxt(k, str(v))
+                except Exception:
+                    pass
+            tmp = dst + ".part"
+            out.save(tmp, "PNG", pnginfo=info)
+            os.replace(tmp, dst)
+        return dst
     except Exception as e:
         print("[sharpen]", e, flush=True)
-        return False
+        return ""
+
+
+def fmt_ratio(w: int, h: int) -> str:
+    """把宽高约分成最常见的比例串（1024x576 → 16:9）。"""
+    import math
+    if not w or not h:
+        return "2:3"
+    g = math.gcd(int(w), int(h)) or 1
+    a, b = int(w) // g, int(h) // g
+    if max(a, b) <= 64:
+        return f"{a}:{b}"
+    # 非整比（如 832x1248）→ 归到最接近的常用比例
+    best, bd = "2:3", 9
+    for r in ("1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "16:9", "9:16", "21:9"):
+        x, y = [int(t) for t in r.split(":")]
+        d = abs((w / h) - (x / y))
+        if d < bd:
+            best, bd = r, d
+    return best
 
 
 def ratio_size(ratio: str, scale: float) -> tuple[int, int]:
@@ -507,6 +587,32 @@ def comfy_alive() -> bool:
         return False
 
 
+def model_status(kind: str, name: str) -> dict:
+    """模型存在性三态：ok / missing / unknown（未知＝拿不到列表，不能当成合法）。
+
+    unknown 时允许存为草稿，但正式执行前必须再验一次。
+    """
+    if not name:
+        return {"status": "ok", "name": ""}
+    node, field = {
+        "unet": ("UNETLoader", "unet_name"),
+        "clip": ("CLIPLoader", "clip_name"),
+        "vae": ("VAELoader", "vae_name"),
+        "lora": ("LoraLoaderModelOnly", "lora_name"),
+    }.get(kind, ("", ""))
+    if not node:
+        return {"status": "unknown", "name": name}
+    try:
+        lst = lora_lib() if kind == "lora" else comfy_models(kind, field, node)
+    except Exception:
+        lst = []
+    if not lst:
+        return {"status": "unknown", "name": name, "reason": "取不到模型列表（ComfyUI 离线或接口异常）"}
+    if name in lst:
+        return {"status": "ok", "name": name}
+    return {"status": "missing", "name": name}
+
+
 def comfy_models(kind: str, field: str, node: str) -> list[str]:
     try:
         d = comfy(f"/object_info/{node}", timeout=8)
@@ -516,11 +622,31 @@ def comfy_models(kind: str, field: str, node: str) -> list[str]:
 
 
 # ------------------------------------------------------------------ LoRA 池与随机
-def lora_lib() -> list[str]:
+_LIB_CACHE = {"t": 0.0, "v": []}
+
+
+def lora_lib(force: bool = False) -> list[str]:
+    """LoRA 文件名列表。
+
+    ComfyUI 忙/离线时接口可能超时返回空 —— 此时回落到扫描 models/loras 目录，
+    避免「模型库为空导致 LoRA 全部消失」这种静默降级。
+    """
+    t = time.time()
+    if not force and _LIB_CACHE["v"] and t - _LIB_CACHE["t"] < 60:
+        return list(_LIB_CACHE["v"])
+    out = []
     try:
-        return comfy_models("lora", "lora_name", "LoraLoaderModelOnly")
+        out = comfy_models("lora", "lora_name", "LoraLoaderModelOnly")
     except Exception:
-        return []
+        out = []
+    if not out:
+        try:
+            out = sorted(f for f in os.listdir(LORA_DIR)
+                         if f.lower().endswith((".safetensors", ".pt", ".ckpt")))
+        except Exception:
+            out = []
+    _LIB_CACHE.update({"t": t, "v": out})
+    return list(out)
 
 
 def notes() -> dict:
@@ -541,22 +667,197 @@ def lora_category(name: str, note: dict | None = None) -> str:
     return "其他"
 
 
+ARCH_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "lora_arch.json")
+_COMPAT_CACHE: dict = {}
+_UNET_INDEX: dict = {}
+
+
+def _st_header(path: str):
+    """只读 safetensors 的 JSON 头部（不加载权重，几毫秒）。"""
+    try:
+        import struct
+        with open(path, "rb") as f:
+            n = struct.unpack("<Q", f.read(8))[0]
+            if n <= 0 or n > 64 * 1024 * 1024:
+                return None
+            return json.loads(f.read(n).decode("utf-8"))
+    except Exception:
+        return None
+
+
+def _find_model_file(kind: str, name: str) -> str:
+    """在 ComfyUI 的模型目录里找文件（用于读取权重键）。"""
+    if not name:
+        return ""
+    dirs = {"unet": ["diffusion_models", "unet"], "lora": ["loras"]}.get(kind, [])
+    base = os.path.dirname(LORA_DIR)
+    for d in dirs:
+        p = os.path.join(base, d, name)
+        if os.path.isfile(p):
+            return p
+    return ""
+
+
+def _compat_load():
+    if _COMPAT_CACHE:
+        return
+    try:
+        with open(ARCH_FILE, encoding="utf-8") as f:
+            _COMPAT_CACHE.update(json.load(f))
+    except Exception:
+        pass
+
+
+def _compat_save():
+    try:
+        os.makedirs(os.path.dirname(ARCH_FILE), exist_ok=True)
+        with open(ARCH_FILE, "w", encoding="utf-8") as f:
+            json.dump(_COMPAT_CACHE, f, ensure_ascii=False, indent=0)
+    except Exception:
+        pass
+
+
+def _unet_index(unet_name: str) -> set:
+    """UNET 的模块路径前缀集合（判断 LoRA 目标模块是否真实存在）。"""
+    if unet_name in _UNET_INDEX:
+        return _UNET_INDEX[unet_name]
+    idx = set()
+    path = _find_model_file("unet", unet_name)
+    hdr = _st_header(path) if path else None
+    if hdr:
+        for k in hdr:
+            if k == "__metadata__":
+                continue
+            m = re.sub(r"\.(weight_scale|scale|weight|bias|comfy_quant)$", "", k)
+            parts = m.split(".")
+            for i in range(1, len(parts) + 1):
+                idx.add(".".join(parts[:i]))
+    _UNET_INDEX[unet_name] = idx
+    return idx
+
+
+def _lora_modules(name: str) -> list:
+    """LoRA 的目标模块路径（统一 kohya / diffusers / Comfy 三种命名）。"""
+    path = _find_model_file("lora", name)
+    hdr = _st_header(path) if path else None
+    if not hdr:
+        return []
+    out = []
+    for k in hdr:
+        if k == "__metadata__":
+            continue
+        if k.endswith(".alpha"):
+            k2 = k[:-6]
+        elif k.endswith(".lora_A.weight") or k.endswith(".lora_B.weight"):
+            k2 = k.rsplit(".lora_", 1)[0]
+        else:
+            continue
+        for pre in ("model.diffusion_model.", "diffusion_model.", "transformer."):
+            if k2.startswith(pre):
+                k2 = k2[len(pre):]
+                break
+        if k2.startswith("lora_te") or k2.startswith("text_encoders") or k2.startswith("te_"):
+            continue
+        if k2.startswith("lora_unet_"):
+            k2 = k2[len("lora_unet_"):]
+        if k2.startswith("lora_"):
+            continue
+        out.append(k2.replace("_", "."))
+    return out
+
+
+def lora_match(name: str, unet_name: str | None = None) -> dict:
+    """LoRA 与 UNET 的权重键匹配率（真实证据，不是文件名判断）。"""
+    _compat_load()
+    unet = unet_name or DEFAULTS["unet"]
+    key = unet + "|" + name
+    if key in _COMPAT_CACHE:
+        return _COMPAT_CACHE[key]
+    mods = _lora_modules(name)
+    idx = _unet_index(unet)
+    if not mods:
+        out = {"ratio": 0.0, "matched": 0, "total": 0, "arch": "unknown",
+               "evidence": "无法读取 LoRA 权重键"}
+    elif not idx:
+        out = {"ratio": 0.0, "matched": 0, "total": len(mods), "arch": "unknown",
+               "evidence": "无法读取 UNET 权重键（模型文件缺失）"}
+    else:
+        hit = sum(1 for m in mods if m in idx)
+        ratio = hit / len(mods)
+        if ratio >= 0.8:
+            arch, evidence = "krea2", "权重键匹配 %d/%d" % (hit, len(mods))
+        elif ratio >= 0.2:
+            arch, evidence = "partial", "仅部分匹配 %d/%d" % (hit, len(mods))
+        else:
+            arch, evidence = "mismatch", "权重键不匹配 %d/%d" % (hit, len(mods))
+        out = {"ratio": round(ratio, 3), "matched": hit, "total": len(mods),
+               "arch": arch, "evidence": evidence}
+    _COMPAT_CACHE[key] = out
+    _compat_save()
+    return out
+
+
+def lora_compat(name: str, nt: dict | None = None, unet_name: str | None = None) -> dict:
+    """兼容性结论：compatible / partial / incompatible / unverified。
+
+    依据权重键与当前 UNET 的实际匹配率；文件名与备注只作辅助，不参与判定。
+    """
+    m = lora_match(name, unet_name)
+    r = m["ratio"]
+    if m["total"] == 0:
+        status = "unverified"
+    elif r >= 0.8:
+        status = "compatible"
+    elif r >= 0.2:
+        status = "partial"
+    else:
+        status = "incompatible"
+    return dict(m, status=status, name=name)
+
+
+def compatible_loras(lib: list[str], nt: dict | None = None,
+                     unet_name: str | None = None) -> tuple[list[str], list[dict]]:
+    """返回 (可安全挂载列表, 被排除列表)。只有键匹配率 ≥80% 才算兼容。"""
+    ok, bad = [], []
+    for n in lib:
+        c = lora_compat(n, nt, unet_name)
+        if c["status"] == "compatible":
+            ok.append(n)
+        else:
+            bad.append(c)
+    return ok, bad
+
+
 def build_pool(s: dict, lib: list[str], nt: dict) -> list[str]:
+    """随机候选池。
+
+    - 只收键匹配率 ≥80% 的 LoRA；不匹配/未验证的一律不入池，更不回退整库。
+    - 任何模式下 on=false / loraDisabled / loraExclude 都不参与。
+    """
     mode = s.get("loraPool") or "all_krea"
+    ok, _bad = compatible_loras(lib, nt, s.get("unet"))
+    disabled = set(s.get("loraExclude") or []) | set(s.get("loraDisabled") or [])
+    for l in (s.get("loraFixed") or []):
+        if l.get("name") and l.get("on") is False:
+            disabled.add(l["name"])
+    ok = [n for n in ok if n not in disabled]
+
     if mode == "custom":
-        return [n for n in (s.get("loraPicks") or []) if n in lib]
+        return [n for n in (s.get("loraPicks") or []) if n in ok]
     if mode == "all":
-        return list(lib)
+        return list(ok)
     if mode == "category":
         cat = s.get("loraCategory") or "官方风格"
-        return [n for n in lib if lora_category(n, (nt or {}).get(n)) == cat]
+        return [n for n in ok if lora_category(n, (nt or {}).get(n)) == cat]
     if mode == "workflow":
-        return [l["name"] for l in (s.get("loraFixed") or []) if l.get("name") in lib]
-    krea = [n for n in lib if re.search(r"krea|niji|kazutake|kieed", n, re.I)]
+        return [l["name"] for l in (s.get("loraFixed") or [])
+                if l.get("name") in ok and l.get("on") is not False]
+    krea = [n for n in ok if re.search(r"krea|niji|kazutake|kieed|endfi", n, re.I)]
     for k in (nt or {}):
-        if k in lib and k not in krea:
-            krea.append(k)
-    return krea or list(lib)
+        if k in ok and k not in krea:
+            if "krea" in json.dumps((nt or {}).get(k) or {}, ensure_ascii=False).lower():
+                krea.append(k)
+    return krea
 
 
 def mulberry32(a: int):
@@ -576,13 +877,14 @@ def mulberry32(a: int):
 def resolve_loras(s: dict, seed: int, idx: int, lib: list[str], nt: dict) -> list[dict]:
     """返回 [{name, weight, clipWeight}]；随机逻辑与前端一致，保证可复现。"""
     mode = s.get("loraMode") or "random"
+    disabled = set(s.get("loraDisabled") or []) | set(s.get("loraExclude") or [])
     fixed = [l for l in (s.get("loraFixed") or [])
-             if l.get("name") and l.get("on") is not False]      # on=false 视为旁路
+             if l.get("name") and l.get("on") is not False and l["name"] not in disabled]
     if mode == "none":
         return []
     if mode == "fixed":
         return [{"name": l["name"], "weight": round(float(l.get("weight", 1.0)), 2),
-                 "clipWeight": float(l.get("clipWeight") or 0)} for l in fixed]
+                 "clipWeight": round(float(l.get("clipWeight") or 0), 3)} for l in fixed]
 
     core = ([l for l in (s.get("loraCore") or []) if l.get("name") and l.get("on") is not False]
             if mode == "core_aux" else [])
@@ -652,10 +954,11 @@ def build_workflow(snap: dict, prompt: str, neg: str, seed: int, w: int, h: int,
     for l in loras:
         sid = str(n)
         n += 1
-        if float(l.get("clipWeight") or 0) > 0:
+        cw = float(l.get("clipWeight") or 0)
+        if cw != 0:          # 非零（含负值）都要走 LoraLoader，负权重是合法调节手段
             g[sid] = {"class_type": "LoraLoader", "inputs": {"model": mo, "clip": co, "lora_name": l["name"],
                                                              "strength_model": float(l["weight"]),
-                                                             "strength_clip": float(l["clipWeight"])}}
+                                                             "strength_clip": cw}}
             mo, co = [sid, 0], [sid, 1]
         else:
             g[sid] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": mo, "lora_name": l["name"],
@@ -760,6 +1063,30 @@ EXEC_TIMEOUT = 900      # 单张执行等待上限（测试可 monkeypatch）
 DEFAULT_NEG = "low quality, bad anatomy, extra fingers, watermark, text"
 
 
+MIN_UP_STEPS = 4        # 二阶段最少步数：1–3 步会把 LatentUpscale 的伪影固化（实测网格纹）
+
+
+def validate_upscale(s: dict) -> list[str]:
+    """二阶参数体检：返回问题列表（空=通过）。不静默改值。"""
+    errs = []
+    try:
+        up = float(s.get("up") or 1)
+        us = int(s.get("upSteps") or 0)
+    except Exception:
+        return errs
+    if up > 1.001 and us < MIN_UP_STEPS:
+        errs.append(f"二阶段放大 ×{up} 但步数只有 {us}（最少 {MIN_UP_STEPS}）："
+                    f"1–3 步会在放大后留下网格纹与涂抹，请在「二段」里把步数调到 8")
+    if up > 1.001:
+        try:
+            den = float(s.get("upDen") or 0)
+        except Exception:
+            den = 0
+        if den <= 0.05:
+            errs.append(f"二阶段 denoise={den} 过低，放大后几乎没有重绘，会保留放大插值的糊感")
+    return errs
+
+
 def freeze_batch(batch_id: int, task_ids=None, force: bool = False) -> dict:
     """入队冻结：一次性为待执行任务生成不可变参数快照（含工作流、LoRA 抽取结果、Seed、尺寸）。
 
@@ -783,27 +1110,39 @@ def freeze_batch(batch_id: int, task_ids=None, force: bool = False) -> dict:
             skipped += 1
             continue
         eff = effective_settings(batch_id, r)
+        verr = validate_upscale(eff)
+        if verr:
+            raise ValueError("；".join(verr))
         seed = int(r["seed"] or 0) or (int(time.time() * 1000) % 2_000_000_000)
         loras = resolve_loras(eff, seed, int(r["idx"] or 0), lib, nt)
         ratio = r["ratio"] or "2:3"
         bw, bh = ratio_size(ratio, float(eff.get("pxScale") or 1))
         fw, fh = final_size(bw, bh, float(eff.get("up") or 1), int(eff.get("upMax") or 2816))
 
-        raw_prompt = r["prompt"] or ""
+        # 提示词分字段保存：原始 → 注入触发词 → 加前后缀 → 最终提交
+        raw_prompt = r["prompt"] or ""              # 真正的原始正向
+        raw_neg = r["neg"] or ""                    # 真正的原始反向
+        prefix_s = eff.get("pre") or ""
+        suffix_s = eff.get("post") or ""
+        triggers = []
+        injected = raw_prompt
         if eff.get("injectTrigger"):
-            trig = [str((nt.get(l["name"]) or {}).get("trigger", "")) for l in loras]
-            trig = [t for t in trig if t and t not in ("待补", "无", "无（自动生效）")]
-            if trig:
-                raw_prompt = ", ".join(trig) + ", " + raw_prompt
-        pos = ", ".join([x for x in [eff.get("pre"), raw_prompt, eff.get("post")] if x])
-        neg = r["neg"] or DEFAULT_NEG
+            triggers = [str((nt.get(l["name"]) or {}).get("trigger", "")) for l in loras]
+            triggers = [t for t in triggers if t and t not in ("待补", "无", "无（自动生效）")]
+            if triggers:
+                injected = ", ".join(triggers) + ", " + raw_prompt
+        pos = ", ".join([x for x in [prefix_s, injected, suffix_s] if x])
+        neg = raw_neg or DEFAULT_NEG
 
         snap = dict(eff)
         snap.update({
             "loras": loras, "seed": seed,
             "bw": bw, "bh": bh, "fw": fw, "fh": fh,
-            "ratio": ratio, "rawPrompt": raw_prompt, "finalPrompt": pos, "negative": neg,
-            "frozen_at": now(), "snapshot_version": 2,
+            "ratio": ratio,
+            "rawPrompt": raw_prompt, "rawNegative": raw_neg,
+            "prefix": prefix_s, "suffix": suffix_s, "injectedTriggers": triggers,
+            "finalPrompt": pos, "finalNegative": neg, "negative": neg,
+            "frozen_at": now(), "snapshot_version": 3,
         })
         wf = build_workflow(snap, pos, neg, seed, bw, bh, fw, fh, loras,
                             f"studio/{safe_name(r['name'])}")
@@ -936,7 +1275,42 @@ class Scheduler:
                 qs = ",".join("?" * len(task_ids))
                 DB.x(f"UPDATE tasks SET status='pending', error=NULL, save_error=NULL WHERE id IN ({qs}) "
                      f"AND status IN ('draft','failed','interrupted','cancelled','save_failed')", tuple(task_ids))
-            frozen = freeze_batch(batch_id, task_ids)
+            try:
+                frozen = freeze_batch(batch_id, task_ids)
+            except ValueError as e:
+                return {"ok": False, "error": str(e)}
+            # 已冻结的任务也要体检：快照里的二阶参数同样会决定画质
+            try:
+                if task_ids:
+                    qs = ",".join("?" * len(task_ids))
+                    rows = DB.q(f"SELECT id, snapshot FROM tasks WHERE id IN ({qs}) "
+                                f"AND status IN ('pending','failed','interrupted','draft')", tuple(task_ids))
+                else:
+                    if self.scope_ids:
+                        qs = ",".join("?" * len(self.scope_ids))
+                        rows = DB.q(f"SELECT id, snapshot FROM tasks WHERE id IN ({qs}) "
+                                    f"AND status IN ('pending','failed','interrupted','draft')",
+                                    tuple(self.scope_ids))
+                    else:
+                        rows = DB.q("SELECT id, snapshot FROM tasks WHERE batch_id=? "
+                                    "AND status IN ('pending','failed','interrupted','draft')", (batch_id,))
+                bad = []
+                for r0 in rows:
+                    if not r0.get("snapshot"):
+                        continue
+                    try:
+                        sn = json.loads(r0["snapshot"])
+                    except Exception:
+                        continue
+                    if validate_upscale(sn):
+                        bad.append(r0["id"])
+                if bad:
+                    return {"ok": False, "error":
+                            ("以下任务的已冻结快照里二阶段步数过低（会糊图）：#" + "、#".join(map(str, bad[:8])) +
+                             "。请把「二段步数」调到 8 后对这些任务点「重新冻结」，或删除后重新生成。"),
+                            "refreeze": bad}
+            except Exception:
+                pass
             self.running_batch = batch_id
             self.scope_ids = sorted({int(x) for x in task_ids}) if task_ids else None
             self.mode = "running"
@@ -1069,15 +1443,18 @@ class Scheduler:
                         (batch_id, max(1, max_retry)), one=True)
                 if not row:
                     break
-                # 断点续跑：输出目录已有同序号同名的成图 → 跳过，不重跑
+                # 断点续跑：必须有证据（同任务同参数已有作品且文件有效）才跳过
                 try:
                     st = DB.get_settings()
                     if st.get("skipExisting"):
                         outdir = st.get("outDir") or os.path.join(OUT_ROOT, "studio")
-                        if already_rendered(row, outdir):
+                        ev = rendered_evidence(row, outdir)
+                        if ev.get("ok"):
                             DB.x("UPDATE tasks SET status='completed', error=? WHERE id=?",
-                                 ("已存在成图，断点续跑跳过", row["id"]))
+                                 ("已有同参数作品（%s），跳过" % ev.get("source"), row["id"]))
                             continue
+                        if ev.get("path") and not ev.get("ok"):
+                            DB.x("UPDATE tasks SET error=? WHERE id=?", (ev.get("reason"), row["id"]))
                 except Exception:
                     pass
                 self._run_task(row, lib, nt)
@@ -1115,6 +1492,33 @@ class Scheduler:
 
     def _run_task(self, row: dict, lib: list[str], nt: dict):
         tid = row["id"]
+        # 执行前校验模型是否真实可用（拿不到列表时放行并标记，缺失则直接失败，不浪费 GPU）
+        try:
+            snap0 = self._plan(row)
+            bad = []
+            unknown = []
+            for kind in ("unet", "clip", "vae"):
+                st = model_status(kind, snap0.get(kind))
+                if st["status"] == "missing":
+                    bad.append(f"{kind}:{snap0.get(kind)}")
+                elif st["status"] == "unknown":
+                    unknown.append(kind)
+            for l in (snap0.get("loras") or []):
+                st = model_status("lora", l.get("name"))
+                if st["status"] == "missing":
+                    bad.append(f"lora:{l['name']}")
+                elif st["status"] == "unknown":
+                    unknown.append("lora")
+            if bad:
+                DB.x("UPDATE tasks SET status='failed', error=? WHERE id=?",
+                     ("模型缺失，未提交：" + "、".join(bad)[:180], tid))
+                self.broadcast({"type": "task", "id": tid, "status": "failed"})
+                return
+            if unknown:
+                DB.x("UPDATE tasks SET recovery_reason=? WHERE id=?",
+                     ("模型列表不可用，已按未验证执行：" + "、".join(sorted(set(unknown))), tid))
+        except Exception:
+            pass
         import uuid
         attempt_id = f"{tid}-a{int(row['attempts'] or 0) + 1}-{uuid.uuid4().hex[:6]}"
         try:
@@ -1240,7 +1644,7 @@ class Scheduler:
                           "type": img.get("type", "output")}, ensure_ascii=False), tid))
         self.broadcast({"type": "task", "id": tid, "status": "saving"})
         secs = round(time.time() - t0, 1)
-        okd = self._save(row, snap, tid, img, loras, seed, fw, fh, pos, neg, snap, secs)
+        okd = self._save(row, snap, tid, img, loras, seed, fw, fh, pos, neg, snap, secs, attempt_id)
         if not okd:
             DB.x("UPDATE tasks SET status='save_failed', save_error='落盘失败（成图已生成，可补存）' WHERE id=?", (tid,))
             DB.x("UPDATE attempts SET status='save_failed', finished_at=?, seconds=? WHERE attempt_id=?",
@@ -1318,7 +1722,8 @@ class Scheduler:
         ok_saved = self._save(row, snap, tid, meta, loras, int(row.get("seed") or 0),
                               int(row.get("w") or snap.get("fw") or 0),
                               int(row.get("h") or snap.get("fh") or 0),
-                              row.get("prompt") or "", row.get("neg") or "", snap, 0)
+                              row.get("prompt") or "", row.get("neg") or "", snap, 0,
+                              row.get("attempt_id"))
         if ok_saved:
             DB.x("UPDATE tasks SET status='completed', finished_at=?, error=NULL, save_error=NULL WHERE id=?",
                  (now(), tid))
@@ -1327,9 +1732,11 @@ class Scheduler:
             DB.x("UPDATE tasks SET save_error='补存仍失败' WHERE id=?", (tid,))
         return ok_saved
 
-    def _save(self, row, s, tid, img, loras, seed, fw, fh, pos, neg, snap, seconds=0.0) -> bool:
+    def _save(self, row, s, tid, img, loras, seed, fw, fh, pos, neg, snap, seconds=0.0,
+              attempt_id: str | None = None) -> bool:
         try:
-            return self._save_inner(row, s, tid, img, loras, seed, fw, fh, pos, neg, snap, seconds)
+            return self._save_inner(row, s, tid, img, loras, seed, fw, fh, pos, neg, snap, seconds,
+                                    attempt_id)
         except Exception as e:
             msg = f"{type(e).__name__}: {e}"[:200]
             try:
@@ -1339,128 +1746,190 @@ class Scheduler:
             print("[save]", msg, flush=True)
             return False
 
-    def _save_inner(self, row, s, tid, img, loras, seed, fw, fh, pos, neg, snap, seconds=0.0) -> bool:
+    @staticmethod
+    def _png_attempt(path: str) -> str:
+        try:
+            with Image.open(path) as im:
+                raw = (getattr(im, "text", {}) or {}).get("krea_studio")
+                if raw:
+                    return str(json.loads(raw).get("krea_studio", {}).get("attempt_id") or "")
+        except Exception:
+            pass
+        return ""
+
+    def _save_inner(self, row, s, tid, img, loras, seed, fw, fh, pos, neg, snap, seconds=0.0,
+                    attempt_id: str | None = None) -> bool:
+        """落盘：以 (task, attempt, cfg_hash) 为作品身份，重复补存幂等；原图元数据不被破坏。"""
         outdir = s.get("outDir") or os.path.join(OUT_ROOT, "studio")
         os.makedirs(outdir, exist_ok=True)
-        q = (f"/view?filename={urllib.parse.quote(img['filename'])}"
-             f"&subfolder={urllib.parse.quote(img.get('subfolder', ''))}&type=output")
+        try:
+            cur = DB.q("SELECT attempt_id, cfg_hash FROM tasks WHERE id=?", (tid,), one=True) or {}
+        except Exception:
+            cur = {}
+        att = attempt_id or cur.get("attempt_id") or row.get("attempt_id") or ""
+        cfg_hash = cur.get("cfg_hash") or row.get("cfg_hash") or ""
         base = f"{int(row['idx'] or 0) + 1:03d}_{safe_name(row['name'])}_{tid}"
-        dst = os.path.join(outdir, base + ".png")
-        if os.path.exists(dst):
-            # 已存在同名作品：不覆盖，改用带版本后缀的新文件
-            dst = os.path.join(outdir, f"{base}_v{int(time.time()) % 100000}.png")
+
+        # ---------- 幂等：同身份且文件有效 → 什么都不做
+        prev = None
+        try:
+            prev = DB.q("SELECT * FROM images WHERE task_id=? AND COALESCE(attempt_id,'')=? "
+                        "AND COALESCE(cfg_hash,'')=? ORDER BY id DESC LIMIT 1",
+                        (tid, att, cfg_hash), one=True)
+        except Exception:
+            prev = None
+        if prev and prev.get("path") and os.path.isfile(prev["path"]):
+            try:
+                with Image.open(prev["path"]) as im:
+                    im.verify()
+                DB.x("UPDATE tasks SET out_path=? WHERE id=?", (prev["path"], tid))
+                return True
+            except Exception:
+                pass
+
+        # ---------- 目标文件名：按 attempt 编号确定性命名
+        m = re.search(r"-a(\d+)-", att or "")
+        an = m.group(1) if m else "0"
+        stem = base + (f"_a{an}" if att else "")
+        dst = os.path.join(outdir, stem + ".png")
+        k = 1
+        while os.path.exists(dst) and self._png_attempt(dst) != att:
+            dst = os.path.join(outdir, f"{stem}_{k}.png")
+            k += 1
+
+        q = ("/view?filename=" + urllib.parse.quote(img["filename"]) +
+             "&subfolder=" + urllib.parse.quote(img.get("subfolder", "")) + "&type=output")
         try:
             data = OP.open(COMFY + q, timeout=120).read()
-            tmp = dst + ".part"
-            open(tmp, "wb").write(data)
-            os.replace(tmp, dst)
         except Exception as e:
-            DB.x("UPDATE images SET path=NULL WHERE task_id=?", (tid,))
             print("[save]", e, flush=True)
             return False
-        # 后处理：锐化（旧版能力，percent<=0 关闭）
+
+        # ---------- 先写 .part，再补元数据，最后原子替换（原始文件只出现完整态）
+        raw_tmp = dst + ".raw"
+        final_tmp = dst + ".part"
         try:
-            sharp_pct = int(s.get("sharpen") if s.get("sharpen") is not None else 0)
-        except Exception:
-            sharp_pct = 0
-        if sharp_pct > 0:
-            sharpen_image(dst, sharp_pct)
-        thumb_dir = os.path.join(outdir, "_thumbs")
-        os.makedirs(thumb_dir, exist_ok=True)
-        tpath = os.path.join(thumb_dir, base + ".jpg")
-        rw, rh = fw, fh
-        try:
-            with Image.open(dst) as im0:
+            with open(raw_tmp, "wb") as f:
+                f.write(data)
+            with Image.open(raw_tmp) as im0:
                 rw, rh = im0.size
-                thumb = im0.convert("RGB")          # 同一对象完成转换 → 缩放 → 保存
-                thumb.thumbnail((640, 640), Image.LANCZOS)
-                thumb.save(tpath, quality=85, optimize=True)
-                tw, th = thumb.size
-                if max(tw, th) > 640:
-                    raise RuntimeError("缩略图尺寸异常")
-        except Exception as e:
-            print("[thumb]", e, flush=True)
-        # 方案 §3.6：完整可复现元数据（原始/最终提示词、工作流、LoRA 顺序、计划与实际尺寸）
-        meta_ok = 0
-        try:
+                text = dict(getattr(im0, "text", {}) or {})
             from PIL.PngImagePlugin import PngInfo
             info = PngInfo()
             size_mismatch = bool(fw and fh and (rw, rh) != (fw, fh))
             payload = {
                 "krea_studio": {
-                    "version": 3,
-                    "task_id": tid,
-                    "attempt_id": (DB.q("SELECT attempt_id FROM tasks WHERE id=?", (tid,), one=True) or {}).get("attempt_id")
-                    or row.get("attempt_id"),
+                    "version": 4,
+                    "task_id": tid, "attempt_id": att, "cfg_hash": cfg_hash,
                     "seed": seed,
-                    "raw_prompt": snap.get("rawPrompt") or row.get("prompt"),
+                    "raw_prompt": snap.get("rawPrompt") if snap.get("rawPrompt") is not None else row.get("prompt"),
+                    "raw_negative": snap.get("rawNegative"),
+                    "prefix": snap.get("prefix"), "suffix": snap.get("suffix"),
+                    "injected_triggers": snap.get("injectedTriggers") or [],
                     "final_prompt": snap.get("finalPrompt") or pos,
-                    "negative": snap.get("negative") or neg,
+                    "negative": snap.get("finalNegative") or snap.get("negative") or neg,
                     "unet": snap.get("unet"), "clip": snap.get("clip"), "vae": snap.get("vae"),
                     "clip_type": snap.get("clipType"),
                     "loras": loras,
                     "sampler": snap.get("sampler"), "scheduler": snap.get("scheduler"),
                     "steps": snap.get("steps"), "cfg": snap.get("cfg"), "denoise": snap.get("denoise"),
                     "base_size": [snap.get("bw"), snap.get("bh")],
-                    "planned_size": [fw, fh],
-                    "actual_size": [rw, rh],
+                    "planned_size": [fw, fh], "actual_size": [rw, rh],
                     "size_mismatch": size_mismatch,
                     "up": snap.get("up"), "up_steps": snap.get("upSteps"), "up_denoise": snap.get("upDen"),
                     "up_cfg": snap.get("upCfg"), "up_sampler": snap.get("upSampler"),
-                    "up_scheduler": snap.get("upScheduler"), "sharpen": snap.get("sharpen"),
-                    "ratio": snap.get("ratio"),
-                    "cfg_hash": row.get("cfg_hash"),
-                    "meta_version": 3,
+                    "up_scheduler": snap.get("upScheduler"),
+                    "ratio": snap.get("ratio"), "meta_version": 4,
                 }
             }
-            with Image.open(dst) as im2:
-                # 保留 ComfyUI 原有文本块（含完整工作流 JSON），不得覆盖
-                for k, v in (getattr(im2, "text", {}) or {}).items():
-                    if k in ("krea_studio", "prompt_positive", "prompt_negative", "krea_workflow"):
-                        continue
-                    try:
-                        (info.add_itxt if any(ord(c) > 127 for c in str(v)) else info.add_text)(k, str(v))
-                    except Exception:
-                        pass
-                info.add_itxt("krea_studio", json.dumps(payload, ensure_ascii=False))
-                info.add_itxt("krea_workflow", json.dumps(snap.get("workflow") or {}, ensure_ascii=False))
-                info.add_itxt("prompt_positive", payload["krea_studio"]["final_prompt"] or "")
-                info.add_itxt("prompt_negative", payload["krea_studio"]["negative"] or "")
-                im2.save(dst, pnginfo=info)
-            meta_ok = 0 if size_mismatch else 1
+            # 保留 ComfyUI 原始文本块（含完整工作流），只替换自己的
+            for kk, vv in text.items():
+                if kk in ("krea_studio", "krea_workflow", "prompt_positive", "prompt_negative"):
+                    continue
+                try:
+                    info.add_itxt(kk, str(vv))
+                except Exception:
+                    pass
+            info.add_itxt("krea_studio", json.dumps(payload, ensure_ascii=False))
+            info.add_itxt("krea_workflow", json.dumps(snap.get("workflow") or {}, ensure_ascii=False))
+            info.add_itxt("prompt_positive", payload["krea_studio"]["final_prompt"] or "")
+            info.add_itxt("prompt_negative", payload["krea_studio"]["negative"] or "")
+            with Image.open(raw_tmp) as im2:
+                im2.load()
+                im2.save(final_tmp, "PNG", pnginfo=info)
+            os.replace(final_tmp, dst)
         except Exception as e:
             print("[itxt]", e, flush=True)
+            try:
+                os.replace(raw_tmp, dst)      # 至少保住成图
+            except Exception:
+                return False
+        finally:
+            for p in (raw_tmp, final_tmp):
+                try:
+                    if os.path.exists(p):
+                        os.remove(p)
+                except Exception:
+                    pass
 
-        # 幂等：同一任务重复补存只更新记录，不新增重复作品
-        old = DB.q("SELECT id FROM images WHERE task_id=? ORDER BY id DESC LIMIT 1", (tid,), one=True)
-        if old:
+        # ---------- 缩略图（同一对象完成转换→缩放）
+        thumb_dir = os.path.join(outdir, "_thumbs")
+        os.makedirs(thumb_dir, exist_ok=True)
+        tpath = os.path.join(thumb_dir, os.path.basename(dst).rsplit(".", 1)[0] + ".jpg")
+        try:
+            with Image.open(dst) as im0:
+                rw, rh = im0.size
+                thumb = im0.convert("RGB")
+                thumb.thumbnail((640, 640), Image.LANCZOS)
+                thumb.save(tpath, quality=85, optimize=True)
+        except Exception as e:
+            print("[thumb]", e, flush=True)
+
+        # ---------- 锐化：独立变体，原图不动
+        sharp_variant = ""
+        try:
+            pct = int(s.get("sharpen") if s.get("sharpen") is not None else 0)
+        except Exception:
+            pct = 0
+        if pct > 0:
+            sharp_variant = sharpen_image(dst, pct)
+
+        meta_ok = 0 if (fw and fh and (rw, rh) != (fw, fh)) else 1
+        snap2 = dict(snap)
+        if sharp_variant:
+            snap2["sharpenVariant"] = os.path.basename(sharp_variant)
+        if prev:
             DB.x("UPDATE images SET path=?, thumb=?, w=?, h=?, seed=?, loras=?, seconds=?, prompt=?, neg=?, "
-                 "snapshot=?, meta_ok=? WHERE id=?",
+                 "snapshot=?, meta_ok=?, ratio=?, aspect=?, attempt_id=?, cfg_hash=? WHERE id=?",
                  (dst, tpath, rw, rh, seed, json.dumps(loras, ensure_ascii=False), seconds, pos, neg,
-                  json.dumps(snap, ensure_ascii=False), meta_ok, old["id"]))
-            DB.x("UPDATE tasks SET out_path=? WHERE id=?", (dst, tid))
-            return True
-        DB.x("INSERT INTO images(task_id,batch_id,path,thumb,w,h,seed,loras,seconds,prompt,neg,snapshot,meta_ok,ratio,aspect,created_at)"
-             " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-             (tid, row["batch_id"], dst, tpath, rw, rh, seed,
-              json.dumps(loras, ensure_ascii=False), seconds, pos, neg,
-              json.dumps(snap, ensure_ascii=False), meta_ok,
-              (snap or {}).get("ratio") or "", (round(rw / rh, 5) if (rw and rh) else 0),
-              now()))
-        for l in loras:
-            DB.x("INSERT INTO lora_usage(name, uses, last_used) VALUES(?,1,?) "
-                 "ON CONFLICT(name) DO UPDATE SET uses=uses+1, last_used=excluded.last_used",
-                 (l["name"], now()))
+                  json.dumps(snap2, ensure_ascii=False), meta_ok,
+                  snap.get("ratio") or "", round(rw / rh, 5) if rh else 0,
+                  att, cfg_hash, prev["id"]))
+        else:
+            DB.x("INSERT INTO images(task_id,batch_id,path,thumb,w,h,seed,loras,seconds,prompt,neg,"
+                 "snapshot,meta_ok,ratio,aspect,attempt_id,cfg_hash,created_at)"
+                 " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                 (tid, row["batch_id"], dst, tpath, rw, rh, seed,
+                  json.dumps(loras, ensure_ascii=False), seconds, pos, neg,
+                  json.dumps(snap2, ensure_ascii=False), meta_ok,
+                  snap.get("ratio") or "", round(rw / rh, 5) if rh else 0,
+                  att, cfg_hash, now()))
+            for l in loras:
+                DB.x("INSERT INTO lora_usage(name, uses, last_used) VALUES(?,1,?) "
+                     "ON CONFLICT(name) DO UPDATE SET uses=uses+1, last_used=excluded.last_used",
+                     (l["name"], now()))
         DB.x("UPDATE tasks SET out_path=?, w=?, h=? WHERE id=?", (dst, rw, rh, tid))
-        # 复现日志
+
         try:
             with open(os.path.join(outdir, "_studio_log.jsonl"), "a", encoding="utf-8") as f:
-                f.write(json.dumps({"task": tid, "file": base + ".png", "seed": seed, "size": f"{rw}x{rh}",
-                                    "loras": loras, "prompt": pos, "neg": neg,
-                                    "unet": snap.get("unet"), "clip": snap.get("clip"), "vae": snap.get("vae"),
-                                    "sampler": snap.get("sampler"), "steps": snap.get("steps"),
-                                    "cfg": snap.get("cfg"), "up": snap.get("up"),
-                                    "time": time.strftime("%Y-%m-%d %H:%M:%S")}, ensure_ascii=False) + "\n")
+                f.write(json.dumps({
+                    "task": tid, "file": os.path.basename(dst), "attempt": att, "seed": seed,
+                    "size": f"{rw}x{rh}", "loras": loras, "prompt": pos, "neg": neg,
+                    "unet": snap.get("unet"), "clip": snap.get("clip"), "vae": snap.get("vae"),
+                    "sampler": snap.get("sampler"), "steps": snap.get("steps"), "cfg": snap.get("cfg"),
+                    "up": snap.get("up"), "up_steps": snap.get("upSteps"), "up_denoise": snap.get("upDen"),
+                    "sharpen": pct, "sharpen_variant": os.path.basename(sharp_variant) if sharp_variant else "",
+                    "time": time.strftime("%Y-%m-%d %H:%M:%S")}, ensure_ascii=False) + "\n")
         except Exception:
             pass
         return True

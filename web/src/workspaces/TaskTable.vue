@@ -53,6 +53,18 @@ async function editPrompt(t: Task) {
   } catch (e: any) { say('更新失败：' + e.message) }
 }
 
+async function refreezeSel() {
+  const ids = [...S.selTasks]
+  if (!ids.length) return say('先勾选任务')
+  if (!confirm(`将用当前生效参数重建这 ${ids.length} 个任务的快照（清空已冻结参数），继续？`)) return
+  try {
+    const r = await api.refreeze(ids)
+    say(`已重新冻结 ${r.frozen} 个任务`)
+    S.selTasks.clear()
+    await refresh()
+  } catch (e: any) { say('重建失败：' + e.message) }
+}
+
 async function pauseAll() {
   try { await api.pause(); say('已暂停派发（当前那张会跑完）'); await pullState() } catch (e: any) { say('暂停失败：' + e.message) }
 }
@@ -131,7 +143,9 @@ const ST: Record<string, string> = {
       <div class="tools">
         <button class="ghost tiny" @click="pauseAll">暂停全部</button>
         <button class="ghost tiny" :disabled="!S.selTasks.size" @click="runSelected">开始选中</button>
-        <button class="ghost tiny danger" :disabled="!S.selTasks.size" @click="delSelected">删除选中</button>
+        <button class="ghost tiny" :disabled="!S.selTasks.size" @click="refreezeSel"
+              title="用当前生效参数重建快照（改完参数后修复历史任务）">重新冻结</button>
+      <button class="ghost tiny danger" :disabled="!S.selTasks.size" @click="delSelected">删除选中</button>
       </div>
       <span>共 {{ total }} 条 · 渲染 {{ end - start }} 行</span>
     </div>

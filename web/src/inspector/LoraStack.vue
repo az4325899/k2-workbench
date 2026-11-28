@@ -36,7 +36,8 @@ function resetW(i: number) {
   commit(next)
 }
 function setClip(i: number, v: number) {
-  local.value[i] = { ...local.value[i], clipWeight: Math.max(0, Math.min(3, +v.toFixed(3))) }
+  // CLIP 强度允许负值（真实节点支持），不截断为 0
+  local.value[i] = { ...local.value[i], clipWeight: Math.max(-1, Math.min(3, +v.toFixed(3))) }
 }
 function toggleOn(i: number) {
   const next = local.value.slice()
@@ -78,7 +79,7 @@ function key(i: number, e: KeyboardEvent) {
         <div class="top">
           <span class="nm" :title="l.name">{{ S.notes[l.name]?.zh || l.name.replace('.safetensors', '') }}</span>
           <button class="ghost tiny" title="恢复推荐权重" @click="resetW(i)">↺</button>
-          <input class="w mono" type="number" min="0" max="3" step="0.01" :value="l.weight"
+          <input class="w mono" type="number" min="-1" max="3" step="0.01" :value="l.weight"
                  @input="setW(i, +($event.target as HTMLInputElement).value)" @change="commitW"
                  @keydown="key(i, $event)" />
           <button class="dot" :class="{ on: l.on !== false }" :title="l.on === false ? '已旁路' : '已启用'"
@@ -86,12 +87,14 @@ function key(i: number, e: KeyboardEvent) {
           <button class="ghost x" title="移除" @click="remove(i)">×</button>
         </div>
         <div class="slider">
-          <input type="range" min="0" max="1.5" step="0.01" :value="l.weight" :disabled="l.on === false"
+          <input type="range" min="0" max="3" step="0.01" :value="l.weight" :disabled="l.on === false"
                  @input="setW(i, +($event.target as HTMLInputElement).value)" @change="commitW" />
         </div>
         <div v-if="advanced" class="adv">
           <span class="mono">CLIP</span>
-          <input class="w mono" type="number" min="0" max="3" step="0.01" :value="l.clipWeight || 0"
+          <input class="w mono" type="number" min="-1" max="3" step="0.01" :value="l.clipWeight || 0"
+                 @input="setClip(i, +($event.target as HTMLInputElement).value)" @change="commitW" />
+          <input class="advrange" type="range" min="-1" max="3" step="0.01" :value="l.clipWeight || 0"
                  @input="setClip(i, +($event.target as HTMLInputElement).value)" @change="commitW" />
         </div>
       </div>
@@ -130,6 +133,7 @@ function key(i: number, e: KeyboardEvent) {
 .x{padding:0 2px;font-size:13px;color:var(--text-group);line-height:1}
 .tiny{padding:0 5px;font-size:10px;line-height:16px;background:transparent;border-color:var(--border-subtle);box-shadow:none;color:var(--text-group)}
 .tiny.on{color:var(--accent);border-color:rgba(210,245,120,.4)}
+.advrange{flex:1;min-width:40px}
 .adv{display:flex;align-items:center;gap:6px;font-size:10px;color:var(--text-group)}
 .none{font-size:11px;color:var(--text-group);padding:6px 2px}
 .foot{display:flex;align-items:center;gap:8px}

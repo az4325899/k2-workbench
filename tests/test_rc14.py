@@ -202,7 +202,9 @@ def test_parse_ui_format():
 
 def test_workflow_apply_respects_scope(env, monkeypatch):
     db, out = env
-    monkeypatch.setattr(core, "comfy_models", lambda *a, **k: ["u", "u.safetensors"])
+    # 模型三类都要在可用列表里（新版会同时校验 unet/clip/vae）
+    monkeypatch.setattr(core, "comfy_models", lambda *a, **k: ["u", "u.safetensors", "c", "v"])
+    monkeypatch.setattr(core, "lora_lib", lambda force=False: ["A.safetensors", "B.safetensors"])
     bid, tid, iid = _seed(db, out)
     r = wfm.parse_workflow(_wf())
     app_mod.workflow_apply({"params": r["params"], "loras": r["loras"], "stage2": r["stage2"],

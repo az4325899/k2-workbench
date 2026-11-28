@@ -225,49 +225,90 @@ def test_run_batch_switch_mode_returns_switching(env):
 
 
 # ---------------------------------------------------------------- 旧功能补回：锐化 / 断点续跑
-def test_sharpen_applied_to_output(env, monkeypatch):
-    """旧版 serve_ui.py 的锐化后处理必须在保存流程中真实生效（像素确实变化）。"""
+def test_sharpen_writes_variant_and_keeps_original(env, monkeypatch):
+    """锐化必须写独立变体，原图字节与元数据保持不变。"""
     from PIL import Image
+    from PIL.PngImagePlugin import PngInfo
     db, out = env
     p = Path(out) / "s.png"
     im = Image.new("RGB", (32, 32))
     for x in range(32):
         v = 60 + x * 4
         im.paste((v, v, v), (x, 0, x + 1, 32))
-    im.save(p)
-    before = list(im.convert("RGB").getdata())
-    assert core.sharpen_image(str(p), 60) is True
-    after = list(Image.open(p).convert("RGB").getdata())
-    assert sum(1 for a, b in zip(before, after) if a != b) > 0, "锐化后像素应变化"
+    info = PngInfo()
+    info.add_itxt("krea_studio", '{"krea_studio":{"task_id":7}}')
+    info.add_itxt("prompt", '{"1":{"class_type":"KSampler"}}')
+    im.save(p, pnginfo=info)
+    orig_bytes = p.read_bytes()
+    orig_pixels = list(Image.open(p).convert("RGB").getdata())
+
+    variant = core.sharpen_image(str(p), 60)
+    assert variant and Path(variant).exists(), "应生成独立变体"
+    assert p.read_bytes() == orig_bytes, "原图字节必须不变"
+    assert list(Image.open(p).convert("RGB").getdata()) == orig_pixels, "原图像素必须不变"
+    assert list(Image.open(variant).convert("RGB").getdata()) != orig_pixels, "变体应被锐化"
+    # 变体保留原始元数据
+    with Image.open(variant) as im2:
+        txt = dict(getattr(im2, "text", {}) or {})
+    assert "krea_studio" in txt and "prompt" in txt, "变体必须保留原元数据"
     # 0 = 关闭
-    p2 = Path(out) / "s2.png"
-    im2 = Image.new("RGB", (32, 32))
-    for x in range(32):
-        v = 60 + x *4
-        im2.paste((v, v, v), (x, 0, x + 1, 32))
-    im2.save(p2)
-    b2 = list(Image.open(p2).convert("RGB").getdata())
-    assert core.sharpen_image(str(p2), 0) is False
-    assert list(Image.open(p2).convert("RGB").getdata()) == b2
+    assert core.sharpen_image(str(p), 0) == ""
 
 
-def test_skip_existing_skips_rendered_task(env):
-    """断点续跑：输出目录已有同序号同名成图 → 该任务不再重复生成。"""
+def test_skip_existing_requires_evidence(env):
+    """断点续跑：仅同名文件不算已出图；必须参数一致才算。"""
+    from PIL import Image
+    from PIL.PngImagePlugin import PngInfo
     db, out = env
     bid = db.x("INSERT INTO batches(project_id,name,created_at,updated_at) VALUES(1,'b',0,0)")
     tid = db.x("INSERT INTO tasks(batch_id,idx,name,prompt,status,created_at) VALUES(?,0,'abc','p','pending',0)",
                (bid,))
+    db.x("UPDATE tasks SET cfg_hash='H1' WHERE id=?", (tid,))
     row = db.q("SELECT * FROM tasks WHERE id=?", (tid,), one=True)
     assert core.already_rendered(row, str(out)) is False
-    (out / "001_abc_99.png").write_bytes(b"x")
+
+    # 同名但无元数据 → 不能认定已出图
+    p = out / "001_abc_99.png"
+    Image.new("RGB", (8, 8)).save(p)
+    ev = core.rendered_evidence(row, str(out))
+    assert ev["ok"] is False and "无元数据" in ev["reason"]
+
+    # 元数据参数不同 → 不跳过
+    info = PngInfo()
+    info.add_itxt("krea_studio", '{"krea_studio":{"cfg_hash":"OTHER"}}')
+    Image.new("RGB", (8, 8)).save(p, pnginfo=info)
+    ev = core.rendered_evidence(row, str(out))
+    assert ev["ok"] is False and "参数不同" in ev["reason"]
+
+    # 元数据参数一致 → 跳过
+    info2 = PngInfo()
+    info2.add_itxt("krea_studio", '{"krea_studio":{"cfg_hash":"H1"}}')
+    Image.new("RGB", (8, 8)).save(p, pnginfo=info2)
     assert core.already_rendered(row, str(out)) is True
-    assert core.existing_outputs(str(out)) == {"001_abc_99.png"}
 
 
-def test_skip_existing_setting_default_on(env):
+def test_skip_existing_uses_db_record_not_filename(env):
+    """DB 里有同 task + 同 cfg_hash 的有效作品 → 跳过；cfg_hash 不同 → 不跳过。"""
+    db, out = env
+    bid = db.x("INSERT INTO batches(project_id,name,created_at,updated_at) VALUES(1,'b',0,0)")
+    tid = db.x("INSERT INTO tasks(batch_id,idx,name,prompt,status,created_at) VALUES(?,0,'abc','p','pending',0)",
+               (bid,))
+    db.x("UPDATE tasks SET cfg_hash='HX' WHERE id=?", (tid,))
+    iid = _mk_image(db, out, bid, tid)
+    real = db.q("SELECT path FROM images WHERE id=?", (iid,), one=True)["path"]
+    db.x("UPDATE images SET cfg_hash='HX' WHERE id=?", (iid,))
+    row = db.q("SELECT * FROM tasks WHERE id=?", (tid,), one=True)
+    assert core.already_rendered(row, str(out)) is True
+    db.x("UPDATE images SET cfg_hash='HY' WHERE id=?", (iid,))
+    assert core.already_rendered(row, str(out)) is False, "参数不同不得跳过"
+    assert Path(real).exists()
+
+
+def test_skip_existing_default_off(env):
+    """证据链修复前默认关闭（审查要求）。"""
     db, out = env
     st = db.get_settings()
-    assert st.get("skipExisting") is True
+    assert st.get("skipExisting") is False
 
 
 def test_outputs_list_endpoint(env):

@@ -14,10 +14,27 @@ const sel = ref<Item | null>(null)
 const picked = ref<Set<string>>(new Set())
 const onlyFav = ref(false)
 const onlyPicked = ref(false)
+const compat = ref<Record<string, any>>({})
+const compatUnet = ref('')
+const onlyCompat = ref(false)
+
+async function loadCompat() {
+  try {
+    const r = await fetch('/api/lora/compat').then(x => x.json())
+    compatUnet.value = r.unet || ''
+    const m: Record<string, any> = {}
+    for (const it of (r.items || [])) m[it.name] = it
+    compat.value = m
+  } catch { compat.value = {} }
+}
+const st = (n: string) => compat.value[n]?.status || ''
+const LBL: Record<string, string> = { compatible: '兼容', incompatible: '不兼容', partial: '部分', unverified: '未验证' }
+const label = (n: string) => LBL[st(n)] || ''
 
 async function load() {
   const r = await fetch('/api/lora/library').then(x => x.json())
   items.value = r.items || []
+  await loadCompat()
   cats.value = ['全部', ...(r.cats || [])]
   if (!sel.value && items.value.length) sel.value = items.value[0]
 }
@@ -28,6 +45,7 @@ const list = computed(() => items.value.filter(i => {
   if (cat.value !== '全部' && i.cat !== cat.value) return false
   if (onlyFav.value && !i.fav) return false
   if (onlyPicked.value && !picked.value.has(i.name)) return false
+  if (onlyCompat.value && st(i.name) !== 'compatible') return false
   const hay = (i.name + ' ' + (i.note?.zh || '') + ' ' + (i.note?.effect || '') + ' ' + (i.note?.trigger || '')).toLowerCase()
   return !kw.value || hay.includes(kw.value.toLowerCase())
 }))
@@ -93,6 +111,8 @@ async function useAsPool() {
     <div class="body">
       <div class="cats">
         <button v-for="c in cats" :key="c" class="ghost" :class="{ on: cat === c }" @click="cat = c">{{ c }}</button>
+        <button class="ghost" :class="{ on: onlyCompat }" :title="'按权重键与 ' + compatUnet + ' 的实际匹配率判定'"
+                @click="onlyCompat = !onlyCompat">只看兼容</button>
       </div>
 
       <div class="grid scroll">
@@ -101,6 +121,9 @@ async function useAsPool() {
           <img v-if="imgOf(it.name, it.note)" :src="imgOf(it.name, it.note)" loading="lazy" alt="" />
           <div v-else class="noimg">无样图</div>
           <button class="fav" :class="{ on: it.fav }" @click="toggleFav(it, $event)"><Icon n="star" :s="13" /></button>
+          <span v-if="label(it.name)" class="cflag" :class="st(it.name)" :title="compat[it.name]?.evidence">
+            {{ label(it.name) }}
+          </span>
           <span class="ck" @click="togglePick(it, $event)">{{ picked.has(it.name) ? '✓' : '' }}</span>
           <figcaption>
             <b>{{ it.note?.zh || it.name.replace('.safetensors', '') }}</b>
@@ -134,6 +157,11 @@ async function useAsPool() {
 </template>
 
 <style scoped>
+.cflag{position:absolute;left:6px;bottom:6px;font-size:9.5px;padding:1px 4px;border-radius:2px;
+  background:#000000c0;color:#bbb}
+.cflag.compatible{color:#A8E05F;border:1px solid rgba(168,224,95,.45)}
+.cflag.incompatible{color:#E9A5A5;border:1px solid rgba(233,165,165,.45)}
+.cflag.partial,.cflag.unverified{color:#E3C77A;border:1px solid rgba(227,199,122,.4)}
 .lib{grid-row:2;grid-column:2/-1;background:var(--bg-canvas);display:grid;
   grid-template-columns:minmax(0,1fr) 300px;grid-template-rows:auto minmax(0,1fr)}
 .bar{grid-column:1/-1;display:flex;align-items:center;gap:10px;padding:8px 12px;

@@ -606,9 +606,13 @@ def image_detail(id: int):
     except Exception as e:
         file_meta = {"_read_error": str(e)}
 
-    raw_prompt = im.get("task_prompt") or file_meta.get("raw_prompt") or ""
+    # 提示词一律以作品自身快照/PNG 元数据为准；任务表字段可被编辑，只能作为最后兜底
+    raw_prompt = (snap.get("rawPrompt") or file_meta.get("raw_prompt")
+                  or im.get("task_prompt") or "")
     final_prompt = snap.get("finalPrompt") or file_meta.get("final_prompt") or ""
-    prefix, suffix = snap.get("pre") or "", snap.get("post") or ""
+    prefix = snap.get("prefix") if snap.get("prefix") is not None else (snap.get("pre") or "")
+    suffix = snap.get("suffix") if snap.get("suffix") is not None else (snap.get("post") or "")
+    injected = snap.get("injectedTriggers") or []
     trigger_added = ""
     if raw_prompt and final_prompt and final_prompt != raw_prompt:
         # 仅用于展示：final 去掉前后缀后与 raw 的差集就是注入的触发词
@@ -627,10 +631,13 @@ def image_detail(id: int):
                  "attempt_id": im.get("attempt_id")},
         "prompts": {
             "raw": raw_prompt,
-            "negative": im.get("task_neg") or file_meta.get("negative") or snap.get("negative") or "",
+            "negative": (snap.get("rawNegative") or file_meta.get("raw_negative")
+                         or snap.get("finalNegative") or file_meta.get("negative")
+                         or snap.get("negative") or im.get("task_neg") or ""),
             "prefix": prefix,
             "suffix": suffix,
-            "trigger": trigger_added or file_meta.get("trigger") or "",
+            "trigger": ", ".join(injected) or trigger_added or file_meta.get("trigger") or "",
+            "injected": injected,
             "final": final_prompt or raw_prompt,
         },
         "params": {
@@ -833,47 +840,123 @@ def workflow_parse(p: dict):
 
 @app.post("/api/workflow/apply")
 def workflow_apply(p: dict):
-    """把解析结果按作用域写入（global/batch/task），不改已冻结任务。"""
+    """把解析结果按作用域写入（global/batch/task）。
+
+    - 模型三态校验：missing 直接 409；unknown（拿不到列表）允许存草稿并回报，执行前再验。
+    - 全部字段一次性事务写入，避免部分成功。
+    """
     params = p.get("params") or {}
+    stage2 = p.get("stage2") or {}
     loras = p.get("loras")
     scope = p.get("scope") or "global"
-    miss = []
-    unets = core.comfy_models("unet", "unet_name", "UNETLoader")
-    if params.get("unet") and unets and params["unet"] not in unets:
-        miss.append(params["unet"])
-    lib = lora_lib()
-    for l in (loras or []):
-        if l.get("name") and l.get("name") not in lib:
-            miss.append(l["name"])
-    if miss:
-        raise HTTPException(409, "缺失模型/LoRA：" + "、".join(miss))
-    bid = int(p.get("batch") or 0)
-    ids = [int(x) for x in (p.get("ids") or [])]
-    apply_parts = set(p.get("parts") or ["model", "lora", "sampling", "upscale"])
+    parts = set(p.get("parts") or ["model", "lora", "sampling", "upscale"])
+
+    missing, unknown = [], []
+    if "model" in parts:
+        for kind, key in (("unet", "unet"), ("clip", "clip"), ("vae", "vae")):
+            st = core.model_status(kind, params.get(key))
+            if st["status"] == "missing":
+                missing.append(f"{kind}:{params[key]}")
+            elif st["status"] == "unknown" and params.get(key):
+                unknown.append(f"{kind}:{params[key]}")
+    if "lora" in parts and loras:
+        for l in loras:
+            st = core.model_status("lora", l.get("name"))
+            if st["status"] == "missing":
+                missing.append(f"lora:{l['name']}")
+            elif st["status"] == "unknown":
+                unknown.append(f"lora:{l['name']}")
+    if missing:
+        raise HTTPException(409, "缺失模型/LoRA：" + "、".join(missing) + "（未写入任何参数）")
+    # 拿不到列表 = 无法校验：默认拒绝，只有显式 allowUnverified 才存为草稿
+    if unknown and not p.get("allowUnverified"):
+        raise HTTPException(409, "无法校验模型（ComfyUI 离线或列表为空）：" + "、".join(unknown) +
+                            "。确认要保存为未验证草稿，请传 allowUnverified=true；草稿在正式执行前仍会再校验。")
+
     patch = {}
-    if "model" in apply_parts:
+    if "model" in parts:
         for k in ("unet", "clip", "clipType", "vae"):
             if params.get(k):
                 patch[k] = params[k]
-    if "sampling" in apply_parts:
+    if "sampling" in parts:
         for k in ("sampler", "scheduler", "steps", "cfg", "denoise"):
             if params.get(k) is not None:
                 patch[k] = params[k]
-    if "upscale" in apply_parts:
+        # 基础尺寸：由 bw/bh 反推比例 + 基图倍率，保证重建工作流尺寸一致
+        bw, bh = params.get("bw"), params.get("bh")
+        if bw and bh:
+            ratio = core.fmt_ratio(int(bw), int(bh))
+            patch["ratio"] = ratio
+            try:
+                import math
+                base_w = core.ratio_size(ratio, 1.0)[0]
+                if base_w:
+                    patch["pxScale"] = round(float(bw) / base_w, 3)
+            except Exception:
+                pass
+    if "upscale" in parts:
+        up = params.get("up")
+        if up is not None:
+            patch["up"] = float(up)
+        elif stage2 is None:
+            patch["up"] = 1.0                    # 原工作流没有二阶段 → 明确关闭
         for k in ("upSteps", "upCfg", "upDen", "upSampler", "upScheduler"):
-            if (p.get("stage2") or {}).get(k) is not None:
-                patch[k] = p["stage2"][k]
-        if params.get("pxScale") and float(params["pxScale"]) > 1:
-            patch["up"] = float(params["pxScale"])
-    if "lora" in apply_parts and loras is not None:
+            if stage2.get(k) is not None:
+                patch[k] = stage2[k]
+        if float(patch.get("up") or 1) > 1.001:
+            errs = core.validate_upscale({**DB.get_settings(), **patch})
+            if errs:
+                raise HTTPException(400, "；".join(errs))
+    if "lora" in parts and loras is not None:
         patch["loraMode"] = "fixed"
         patch["loraFixed"] = loras
     if not patch:
         raise HTTPException(400, "没有可应用的参数")
-    for k, v in patch.items():
-        set_param({"key": k, "value": v, "scope": scope, "batch": bid, "ids": ids})
+
+    bid = int(p.get("batch") or 0)
+    ids = [int(x) for x in (p.get("ids") or [])]
+    # ---------- 事务写入
+    if scope == "task" and ids:
+        with DB.lock, DB.conn() as c:
+            for tid in ids:
+                row = c.execute("SELECT overrides FROM tasks WHERE id=?", (tid,)).fetchone()
+                cur = json.loads(row["overrides"]) if (row and row["overrides"]) else {}
+                cur.update(patch)
+                c.execute("UPDATE tasks SET overrides=? WHERE id=?",
+                          (json.dumps(cur, ensure_ascii=False), tid))
+    elif scope == "batch" and bid:
+        if not DB.q("SELECT id FROM batches WHERE id=?", (bid,), one=True):
+            raise HTTPException(404, "批次不存在")
+        with DB.lock, DB.conn() as c:
+            row = c.execute("SELECT overrides FROM batches WHERE id=?", (bid,)).fetchone()
+            cur = json.loads(row["overrides"]) if (row and row["overrides"]) else {}
+            cur.update(patch)
+            c.execute("UPDATE batches SET overrides=?, updated_at=? WHERE id=?",
+                      (json.dumps(cur, ensure_ascii=False), now(), bid))
+    else:
+        with DB.lock, DB.conn() as c:
+            for k, v in patch.items():
+                if k not in core.DEFAULTS:
+                    continue
+                c.execute("INSERT INTO settings(key,value) VALUES(?,?) "
+                          "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                          (k, json.dumps(v, ensure_ascii=False)))
     eff = core.effective_settings(bid, None)
-    return {"ok": True, "applied": list(patch.keys()), "effective": {k: eff.get(k) for k in patch}}
+    body = {"ok": True, "layer": scope, "applied": list(patch.keys()),
+            "effective": {k: eff.get(k) for k in patch}}
+    if unknown:
+        body["unverified"] = unknown
+        body["note"] = "以下模型拿不到列表，已按草稿保存，执行前会再校验：" + "、".join(unknown)
+    return body
+
+
+@app.get("/api/lora/compat")
+def lora_compat_api(unet: str = ""):
+    """LoRA 兼容性判定（按权重键与当前 UNET 的匹配率）。"""
+    unet = unet or (DB.get_settings().get("unet") or core.DEFAULTS["unet"])
+    items = [core.lora_compat(n, None, unet) for n in core.lora_lib()]
+    return ok(unet=unet, items=items,
+              compatible=[x["name"] for x in items if x["status"] == "compatible"])
 
 
 @app.get("/api/capabilities")
@@ -1191,6 +1274,28 @@ def update_task(p: dict):
     return ok()
 
 
+@app.post("/api/tasks/refreeze")
+def refreeze(p: dict):
+    """重建任务快照（改完参数后用于修复历史冻结任务）。"""
+    ids = [int(x) for x in (p.get("ids") or [])]
+    if not ids:
+        raise HTTPException(400, "未选择任务")
+    qs = ",".join("?" * len(ids))
+    act = DB.q(f"SELECT id, status FROM tasks WHERE id IN ({qs}) AND status IN "
+               f"('running','submitting','submitted','saving')", tuple(ids))
+    if act:
+        raise HTTPException(409, "这些任务正在执行，不能重建快照：" + "、".join(str(x["id"]) for x in act))
+    DB.x(f"UPDATE tasks SET status='pending', snapshot=NULL, cfg_hash=NULL, attempts=0, error=NULL, "
+         f"save_error=NULL WHERE id IN ({qs})", tuple(ids))
+    rows = DB.q(f"SELECT batch_id FROM tasks WHERE id IN ({qs}) LIMIT 1", tuple(ids), one=True)
+    bid = int((rows or {}).get("batch_id") or 0)
+    try:
+        r = core.freeze_batch(bid, ids, force=True)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return ok(frozen=r.get("frozen", 0), ids=ids)
+
+
 @app.post("/api/tasks/delete")
 def delete_tasks(r: IdsReq):
     if r.ids:
@@ -1302,16 +1407,19 @@ class ComposeReq(BaseModel):
     neg: str = ""
     count: int = 1
     ratio: str = ""
-    scope: str = "batch"
+    scope: str = "batch"          # global | batch | task
     start: bool = True
+    taskIds: list[int] = Field(default_factory=list)   # scope=task 时的目标任务
 
 
 @app.post("/api/compose")
 def compose(r: ComposeReq):
-    """工作台常驻编辑器：直接建任务并入队（与批量导入共用同一套冻结/调度）。"""
+    """常驻编辑器：建任务 → 立即冻结实际参数 → 入队。"""
     text = (r.prompt or "").strip()
     if not text:
         raise HTTPException(400, "提示词为空")
+    if not DB.q("SELECT id FROM batches WHERE id=?", (r.batch,), one=True):
+        raise HTTPException(404, "目标批次不存在或已删除")
     n = max(1, min(32, int(r.count or 1)))
     ratio = (r.ratio or "").strip() or (DB.get_settings().get("ratio") or "2:3")
     idx0 = (DB.q("SELECT COALESCE(MAX(idx),-1) m FROM tasks WHERE batch_id=?", (r.batch,), one=True)["m"] or -1) + 1
@@ -1319,9 +1427,32 @@ def compose(r: ComposeReq):
             for i in range(n)]
     DB.many("INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,status,created_at)"
             " VALUES(?,?,?,?,?,?,?,?)", rows)
-    ids = [x["id"] for x in DB.q("SELECT id FROM tasks WHERE batch_id=? ORDER BY id DESC LIMIT ?", (r.batch, n))]
+    ids = [x["id"] for x in DB.q("SELECT id FROM tasks WHERE batch_id=? ORDER BY id DESC LIMIT ?",
+                                 (r.batch, n))]
     ids.reverse()
-    out = {"ok": True, "tasks": ids, "count": len(ids)}
+
+    # 作用域：global/batch 直接写目标批次覆盖；task 写选中任务的 overrides
+    if r.scope == "task" and r.taskIds:
+        cur = DB.q("SELECT key,value FROM settings")
+        patch = {x["key"]: json.loads(x["value"]) for x in cur}
+        patch = {k: v for k, v in patch.items()
+                 if k in ("unet", "clip", "clipType", "vae", "steps", "cfg", "sampler", "scheduler",
+                          "denoise", "up", "upSteps", "upDen", "upCfg", "upSampler", "upScheduler",
+                          "upMax", "pxScale", "loraMode", "loraFixed", "pre", "post", "sharpen")}
+        for tid in [int(x) for x in r.taskIds]:
+            row = DB.q("SELECT overrides FROM tasks WHERE id=?", (tid,), one=True)
+            ov = json.loads(row["overrides"]) if (row and row.get("overrides")) else {}
+            ov.update(patch)
+            DB.x("UPDATE tasks SET overrides=? WHERE id=?", (json.dumps(ov, ensure_ascii=False), tid))
+
+    # 立即冻结（提交前就锁定实际参数，运行中改设置不影响已入队任务）
+    try:
+        fr = core.freeze_batch(r.batch, ids)
+    except ValueError as e:
+        DB.x(f"UPDATE tasks SET status='draft', error=? WHERE id IN ({','.join('?' * len(ids))})",
+             ("参数体检未通过：" + str(e), *ids))
+        raise HTTPException(400, str(e))
+    out = {"ok": True, "tasks": ids, "count": len(ids), "frozen": fr.get("frozen", 0)}
     if r.start:
         out.update(SCH.run_batch(r.batch, ids))
     return out
@@ -1715,6 +1846,7 @@ def index_v1():
 
 if os.path.isdir(os.path.join(DIST, "assets")):
     app.mount("/assets", StaticFiles(directory=os.path.join(DIST, "assets")), name="assets")
+os.makedirs(STATIC, exist_ok=True)      # 交付包里可能没带空目录，避免启动即崩
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
 

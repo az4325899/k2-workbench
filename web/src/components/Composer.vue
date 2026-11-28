@@ -14,17 +14,17 @@ const ratio = ref('')
 const busy = ref(false)
 const modal = ref(false)
 
-const DRAFT = 'ks_draft_' + S.batch
+const draftKey = () => 'ks_draft_' + S.batch
 function loadDraft() {
   try {
-    const d = JSON.parse(localStorage.getItem('ks_draft_' + S.batch) || 'null')
+    const d = JSON.parse(localStorage.getItem(draftKey()) || 'null')
     if (d) { prompt.value = d.prompt || ''; neg.value = d.neg || ''; count.value = d.count || 1 }
   } catch { /* ignore */ }
 }
 onMounted(loadDraft)
 watch(() => S.batch, loadDraft)
 watch([prompt, neg, count], () => {
-  localStorage.setItem(DRAFT, JSON.stringify({ prompt: prompt.value, neg: neg.value, count: count.value }))
+  localStorage.setItem(draftKey(), JSON.stringify({ prompt: prompt.value, neg: neg.value, count: count.value }))
 })
 watch(open, v => localStorage.setItem('ks_composerOpen', v ? '1' : '0'))
 

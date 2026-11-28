@@ -222,14 +222,17 @@ def parse_workflow(wf: dict, known: dict | None = None) -> dict:
                       "upDen": ins.get("denoise")}
             break
 
-    # 放大倍率：ImageScaleBy / LatentUpscaleBy
+    # 放大倍率：ImageScaleBy / LatentUpscaleBy。这是「二阶段放大倍数」= 工作台的 up，
+    # 不是基图倍率 pxScale（两者含义不同，混用会导致尺寸与清晰度都对不上）
+    params["up"] = 1.0
     for cls in ("ImageScaleBy", "LatentUpscaleBy", "LatentUpscale"):
         hits = _find(nodes, cls)
         if hits:
             ins = hits[0][1]["inputs"]
             scale = ins.get("scale_by") or ins.get("scale")
             try:
-                params["pxScale"] = float(scale)
+                params["up"] = round(float(scale), 4)
+                params["upscaleMethod"] = ins.get("upscale_method") or ins.get("method") or ""
             except Exception:
                 pass
             break

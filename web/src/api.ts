@@ -49,9 +49,9 @@ export const api = {
     j<{ count: number }>('/api/images/rate', { ids, ...patch }),
   saveCombo: (name: string, loras: any[] = [], params: any = {}, kind = 'lora') =>
     j<{ items: any[] }>('/api/combo/save', { name, loras, params, kind }),
-  compose: (batch: number, prompt: string, neg: string, count: number, ratio = '') =>
-    j<{ ok: boolean; tasks: number[]; count: number; appended?: number; error?: string }>(
-      '/api/compose', { batch, prompt, neg, count, ratio }),
+  compose: (batch: number, prompt: string, neg: string, count: number, ratio = '', scope = 'batch') =>
+    j<{ ok: boolean; tasks: number[]; count: number; frozen?: number; appended?: number; error?: string }>(
+      '/api/compose', { batch, prompt, neg, count, ratio, scope }),
   deleteImages: (ids: number[], mode: 'trash' | 'record' | 'purge' = 'trash') =>
     j<{ deleted: number; trashed: number; purged: number; failed: any[] }>('/api/image/delete', { ids, mode }),
   restoreImages: (ids: number[]) => j<{ restored: number; failed: any[] }>('/api/image/restore', { ids }),
@@ -62,6 +62,7 @@ export const api = {
   workflows: () => j<{ items: any[]; dirs: string[] }>('/api/workflows'),
   workflowParse: (body: { path?: string; json?: any }) => j<any>('/api/workflow/parse', body),
   workflowApply: (body: any) => j<any>('/api/workflow/apply', body),
+  loraCompat: (unet = '') => j<{ items: any[]; unet: string }>('/api/lora/compat?unet=' + encodeURIComponent(unet)),
   setParam: (key: string, value: any, opts: { scope?: string; batch?: number; ids?: number[] } = {}) =>
     j<{ layer: string; effective: any }>('/api/param', { key, value, ...opts }),
   configExport: () => j<any>('/api/config/export'),
@@ -94,6 +95,7 @@ export const api = {
   resave: (id: number) => j<{ saved: number }>('/api/task/resave', { id }),
   retryBatch: (ids: number[]) => j('/api/retry', { ids }),
   deleteTasks: (ids: number[]) => j('/api/tasks/delete', { ids }),
+  refreeze: (ids: number[]) => j<{ frozen: number; ids: number[] }>('/api/tasks/refreeze', { ids }),
   updateTask: (id: number, patch: Record<string, any>) => j('/api/tasks/update', { id, ...patch }),
   openPath: (path: string) => j('/api/open', { path }),
   caps: (force = 0) => j<{ samplers: string[]; schedulers: string[]; samplers_advanced: string[]; schedulers_advanced: string[]; stale: boolean; fetched_at: number }>('/api/capabilities?force=' + force),

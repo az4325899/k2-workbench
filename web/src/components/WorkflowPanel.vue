@@ -54,15 +54,30 @@ async function apply() {
   const p = parsed.value
   if (!p) return
   if (p.missing?.length) { say('存在缺失模型/LoRA：' + p.missing.join('、') + '，请先补齐或手动选择'); return }
+  const body = {
+    params: p.params, loras: p.loras, stage2: p.stage2,
+    scope: scope.value, batch: S.batch, ids: [...S.selTasks], parts: parts.value,
+  }
   try {
-    const r = await api.workflowApply({
-      params: p.params, loras: p.loras, stage2: p.stage2,
-      scope: scope.value, batch: S.batch, ids: [...S.selTasks], parts: parts.value,
-    })
+    const r = await api.workflowApply(body)
     await loadScope()
-    say(`已应用 ${r.applied.length} 项：${r.applied.join('、')}`)
+    say(`已应用 ${r.applied.length} 项：${r.applied.join('、')}` +
+        (r.unverified ? '（含未验证模型，执行前会再校验）' : ''))
     emit('close')
-  } catch (e: any) { say('应用失败：' + e.message) }
+  } catch (e: any) {
+    const msg = String(e.message || '')
+    if (msg.includes('allowUnverified') || msg.includes('无法校验')) {
+      if (!confirm(msg + '  —  仍然保存为「未验证草稿」？')) return
+      try {
+        const r = await api.workflowApply({ ...body, allowUnverified: true })
+        await loadScope()
+        say(`已存为未验证草稿：${r.applied.join('、')}（执行前会再校验）`)
+        emit('close')
+      } catch (e2: any) { say('保存失败：' + e2.message) }
+      return
+    }
+    say('应用失败：' + msg)
+  }
 }
 const toggle = (k: string) => { parts.value.includes(k) ? parts.value = parts.value.filter(x => x !== k) : parts.value.push(k) }
 </script>
