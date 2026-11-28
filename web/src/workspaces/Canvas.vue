@@ -49,6 +49,10 @@ async function saveSample() {
 const viewerIdx = ref(-1)
 const layout = ref<'auto' | 'grid' | 'justified' | 'masonry'>(
   (localStorage.getItem('ks_layout') as any) || 'auto')
+// 密度持久化：按个人习惯记住，刷新/重启不回到默认
+const savedCardW = Number(localStorage.getItem('ks_cardW') || 0)
+if (savedCardW >= 150 && savedCardW <= 340) S.cardW = savedCardW
+watch(() => S.cardW, (v: number) => localStorage.setItem('ks_cardW', String(v)))
 const stageEl = ref<HTMLElement | null>(null)
 const stageW = ref(1200)
 const focus = ref(0)
@@ -325,9 +329,9 @@ const smart = computed(() => {
   if (n === 0) return null
   if (n === 1) return { kind: 'single' as const }
   if (n === 2) return { kind: 'pair' as const }
-  if (n <= 6) return { kind: 'grid' as const, cols: n <= 4 ? 2 : 3 }
-  const maxCols = Math.max(3, Math.min(5, Math.floor(stageW.value / 240)))
-  return { kind: 'grid' as const, cols: maxCols }
+  // 列数必须由「密度」决定，否则滑块在默认布局下完全无效
+  const cols = Math.max(2, Math.min(6, Math.round(stageW.value / (S.cardW + 10))))
+  return { kind: 'grid' as const, cols }
 })
 
 /** 自适应等高：按目标行高把图分组，同组内按比例分配宽度 */
@@ -378,8 +382,9 @@ const masonryCols = computed(() => Math.max(2, Math.round((stageW.value - 40) / 
       </div>
       <span class="mono">{{ S.images.length }} 张 · {{ S.tasks.length }} 任务</span>
       <div class="grow"></div>
-      <label class="den">密度
+      <label class="den" :title="`作品卡片目标宽度 ${S.cardW}px`">密度
         <input v-model.number="S.cardW" type="range" min="150" max="340" />
+        <span class="mono denv">{{ S.cardW }}px</span>
       </label>
       <button @click="job('run')"><Icon n="play" :s="14" /> 生成</button>
       <button v-if="S.stat.mode !== 'paused'" :disabled="S.stat.mode !== 'running'" @click="job('pause')">
@@ -572,6 +577,7 @@ const masonryCols = computed(() => Math.max(2, Math.round((stageW.value - 40) / 
   border:1px solid var(--border-default)}
 .segv button{border:0;background:transparent;padding:3px 7px;box-shadow:none;color:var(--text-group)}
 .segv button.on{background:var(--bg-selected);color:var(--text-primary)}
+.denv{font-size:10px;color:var(--text-group);width:40px;text-align:right}
 .den{display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text-group)}
 .den input{width:90px}
 .stage{flex:1;padding:16px 20px 24px;min-height:0}

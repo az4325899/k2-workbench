@@ -46,6 +46,33 @@ if (figs) {
   await p.keyboard.press('Escape')
 }
 
+// 密度滑块必须真正改变列宽/列数（默认「自动」布局也要生效）
+const setDensity = async (v) => {
+  await p.evaluate((val) => {
+    const i = document.querySelector('.den input')
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(i, String(val))
+    i.dispatchEvent(new Event('input', { bubbles: true }))
+  }, v)
+  await p.waitForTimeout(500)
+  return p.evaluate(() => {
+    const st = document.querySelector('.stage')
+    const fig = st.querySelector('figure')
+    const grid = st.querySelector('.grid')
+    return {
+      w: fig ? Math.round(fig.getBoundingClientRect().width) : 0,
+      cols: grid ? getComputedStyle(grid).gridTemplateColumns.split(' ').length : 0,
+      overflow: st.scrollWidth - st.clientWidth,
+    }
+  })
+}
+const dense = await setDensity(150)
+const loose = await setDensity(340)
+rec('密度滑块改变列宽（150px→340px）', dense.w > 0 && loose.w > dense.w * 1.4,
+  `${dense.w}px(${dense.cols}列) → ${loose.w}px(${loose.cols}列)`)
+rec('密度变化不产生横向溢出', dense.overflow === 0 && loose.overflow === 0,
+  `overflow ${dense.overflow}/${loose.overflow}`)
+await setDensity(210)
+
 rec('无 JS 错误 / 5xx', errs.length === 0, errs.slice(0, 3).join(' | '))
 await b.close()
 const bad = out.filter(x => !x.ok)
