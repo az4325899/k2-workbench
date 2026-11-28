@@ -97,6 +97,7 @@ def preview(req: PreviewReq):
         snaps.append({"row": row, "snap": snap, "hash": cfg_hash})
         loras = [{"name": l.get("name"), "weight": l.get("weight"),
                   "clipWeight": l.get("clipWeight")} for l in snap.get("loras") or []]
+        warn = "" if loras else core.lora_pool_diag(eff, lib, nt)
         rows.append({
             "index": i, "ok": True,
             "name": row["name"], "prompt": row["prompt"],
@@ -110,6 +111,7 @@ def preview(req: PreviewReq):
             "sampler": snap.get("sampler"), "scheduler": snap.get("scheduler"),
             "up": snap.get("up"), "upSteps": snap.get("upSteps"),
             "nodes": len(snap.get("workflow") or {}),
+            "warning": warn,
         })
 
     if not snaps:
@@ -127,8 +129,10 @@ def preview(req: PreviewReq):
                   (core.now() - PREVIEW_TTL,))
     except Exception:
         pass
+    warn_all = [r["warning"] for r in rows if r.get("warning")]
     return {"ok": True, "token": token, "batch_id": req.batch_id,
-            "items": rows, "errors": errors, "count": len(rows)}
+            "items": rows, "errors": errors, "count": len(rows),
+            "warnings": sorted(set(warn_all))}
 
 
 @router.post("/enqueue")

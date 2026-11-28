@@ -902,6 +902,26 @@ def build_pool(s: dict, lib: list[str], nt: dict) -> list[str]:
     return krea
 
 
+def lora_pool_diag(s: dict, lib: list[str], nt: dict) -> str:
+    """随机池为空时给出可执行的中文原因；正常则返回空串。不静默改参数。"""
+    mode = s.get("loraMode") or "random"
+    if mode in ("none", "fixed"):
+        return ""
+    if build_pool(s, lib, nt):
+        return ""
+    pm = s.get("loraPool") or "all_krea"
+    if pm == "custom":
+        picks = s.get("loraPicks") or []
+        if not picks:
+            return "LoRA 随机池是「自定义」但一个都没选，本张不会挂 LoRA"
+        ok, _ = compatible_loras(lib, nt, s.get("unet"))
+        miss = [n for n in picks if n not in ok]
+        return f"自定义池 {len(miss)}/{len(picks)} 个不兼容或被禁用，本张不会挂 LoRA"
+    if pm == "category":
+        return f"分类「{s.get('loraCategory')}」没有兼容且启用的 LoRA，本张不会挂 LoRA"
+    return "没有兼容且启用的 LoRA，本张不会挂 LoRA"
+
+
 def mulberry32(a: int):
     state = a & 0xFFFFFFFF
 

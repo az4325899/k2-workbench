@@ -68,6 +68,15 @@ def _ensure_col():
         core.DB.x("ALTER TABLE assets ADD COLUMN load_test TEXT")
     except Exception:
         pass
+    # 样图来源追溯（RC1.6）：记录作品 id / 实际 LoRA 组合 / 提示词 / seed
+    for sql in ("ALTER TABLE asset_images ADD COLUMN work_image_id INTEGER",
+                "ALTER TABLE asset_images ADD COLUMN loras TEXT",
+                "ALTER TABLE asset_images ADD COLUMN prompt TEXT",
+                "ALTER TABLE asset_images ADD COLUMN seed INTEGER"):
+        try:
+            core.DB.x(sql)
+        except Exception:
+            pass
 
 
 def asset_compat(name: str) -> dict | None:
@@ -401,8 +410,11 @@ def _download_image(aid: int, url: str, idx: int, kind: str = "author", source: 
         return ""
 
 
-def add_sample(aid: int, src_path: str, kind: str = "user", note: str = "", cover: bool = False) -> dict:
-    """把一张图片加入资产样图库（复制，不依赖原文件）。"""
+def add_sample(aid: int, src_path: str, kind: str = "user", note: str = "", cover: bool = False,
+               work_image_id: int | None = None, loras: list | None = None,
+               prompt: str = "", seed: int | None = None) -> dict:
+    """把一张图片加入资产样图库（复制，不依赖原文件），并记录作品来源。"""
+    _ensure_col()
     a = asset_get(aid)
     if not a:
         raise ValueError("资产不存在")
@@ -413,9 +425,10 @@ def add_sample(aid: int, src_path: str, kind: str = "user", note: str = "", cove
     ext = os.path.splitext(src_path)[1].lower() or ".png"
     dst = os.path.join(d, f"{kind}_{int(time.time()*1000)}{ext}")
     shutil.copy2(src_path, dst)
-    ix = core.DB.x("INSERT INTO asset_images(asset_id,path,kind,is_cover,sort,note,created_at)"
-                   " VALUES(?,?,?,?,?,?,?)",
-                   (aid, dst, kind, 1 if cover else 0, 999, note, int(time.time())))
+    ix = core.DB.x("INSERT INTO asset_images(asset_id,path,kind,is_cover,sort,note,created_at,"
+                   "work_image_id,loras,prompt,seed) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                   (aid, dst, kind, 1 if cover else 0, 999, note, int(time.time()),
+                    work_image_id, json.dumps(loras or [], ensure_ascii=False), prompt or "", seed))
     if cover:
         core.DB.x("UPDATE asset_images SET is_cover=0 WHERE asset_id=? AND id<>?", (aid, ix))
         core.DB.x("UPDATE assets SET cover=? WHERE id=?", (dst, aid))
@@ -452,17 +465,47 @@ def delete_sample(aid: int, image_id: int) -> dict:
 
 
 def samples_from_work(image_id: int, asset_ids: list[int], cover: bool = True) -> dict:
-    """把一张作品设为若干 LoRA 的样图；多 LoRA 作品标记为组合效果。"""
+    """把一张作品设为若干 LoRA 的样图。
+
+    组合效应按「作品实际挂载的 LoRA 数」判断，而不是按选中了几个资产；
+    同时把该作品的提示词、Seed、LoRA 与权重写进样图记录，便于以后复现。
+    """
+    _ensure_col()
     img = core.DB.q("SELECT * FROM images WHERE id=?", (image_id,), one=True)
     if not img or not img.get("path"):
         raise ValueError("作品不存在")
-    multi = len(asset_ids) > 1
+    snap = {}
+    for src in (img.get("snapshot"), None):
+        if not src:
+            continue
+        try:
+            snap = json.loads(src)
+            break
+        except Exception:
+            snap = {}
+    loras = snap.get("loras") or []
+    if not loras and img.get("loras"):
+        try:
+            loras = json.loads(img["loras"]) or []
+        except Exception:
+            loras = []
+    clean = [{"name": l.get("name"), "weight": l.get("weight"),
+              "clipWeight": l.get("clipWeight")} for l in loras if l.get("name")]
+    multi = len(clean) > 1
+    prompt = snap.get("finalPrompt") or img.get("prompt") or ""
+    seed = img.get("seed")
+    if multi:
+        note = "组合效果：" + " + ".join(f"{l['name']}@{l['weight']}" for l in clean)
+    elif clean:
+        note = f"{clean[0]['name']}@{clean[0]['weight']}"
+    else:
+        note = "未挂载 LoRA"
     out = []
     for aid in asset_ids:
-        note = "组合效果（%d 个 LoRA 同时挂载）" % len(asset_ids) if multi else ""
-        r = add_sample(aid, img["path"], kind="combo" if multi else "user", note=note, cover=cover)
+        r = add_sample(aid, img["path"], kind="combo" if multi else "user", note=note, cover=cover,
+                       work_image_id=image_id, loras=clean, prompt=prompt, seed=seed)
         out.append(r)
-    return {"added": len(out), "multi": multi, "items": out}
+    return {"added": len(out), "multi": multi, "loras": clean, "items": out}
 
 
 # ---------------------------------------------------------------- 下载

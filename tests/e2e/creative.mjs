@@ -89,7 +89,10 @@ const afterPrompt = await page.evaluate(() => (document.querySelector('.composer
 rec('标签可直接填入常驻编辑器（离线可用）', afterPrompt.length > 10 && afterPrompt !== beforePrompt, afterPrompt.slice(0, 60))
 await page.screenshot({ path: SHOT + '/r18_filled_composer.png' })
 
-// 6) AI 页：配置表单可打开、密钥为密码框
+// 6) AI 页：配置表单可打开、密钥为密码框（填入编辑器后抽屉会自动收起，需要重新打开）
+await page.getByRole('button', { name: 'AI 灵感抽卡' }).click()
+await page.waitForSelector('.panel')
+await page.waitForTimeout(600)
 await page.getByRole('button', { name: 'AI 创作' }).click()
 await page.waitForTimeout(600)
 await page.getByRole('button', { name: '配置' }).click()

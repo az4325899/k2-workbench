@@ -60,6 +60,7 @@ async function generate() {
   try {
     const r = await api.compose(S.batch, prompt.value, neg.value, count.value, ratio.value, 'batch', source.value)
     say(r.appended ? `已追加 ${r.count} 个任务（当前生成不中断）` : `已创建 ${r.count} 个任务并开始生成`)
+    if (r.warn) say('注意：' + r.warn)
     await refresh()
     await pullState()
   } catch (e: any) { say('生成失败：' + e.message) }

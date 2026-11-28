@@ -386,11 +386,15 @@ def test_samples_from_multi_lora_work_marked_combo(env, tmp_path):
     Image.new("RGB", (8, 8)).save(p)
     db.x("INSERT INTO batches(project_id,name,created_at,updated_at) VALUES(1,'b',0,0)")
     tid = db.x("INSERT INTO tasks(batch_id,idx,name,prompt,status,created_at) VALUES(1,0,'t','p','completed',0)")
+    # 组合效果按「作品实际挂载的 LoRA 数」判断，不看选中了几个资产
+    snap = json.dumps({"loras": [{"name": "E0.safetensors", "weight": 0.4},
+                                 {"name": "E1.safetensors", "weight": 0.5}],
+                       "finalPrompt": "p"}, ensure_ascii=False)
     iid = db.x("INSERT INTO images(task_id,batch_id,path,thumb,w,h,seed,loras,seconds,prompt,neg,"
-               "snapshot,meta_ok,created_at) VALUES(?,?,?,?,8,8,1,'[]',1,'p','n','{}',1,0)",
-               (tid, 1, str(p), str(p)))
+               "snapshot,meta_ok,created_at) VALUES(?,?,?,?,8,8,1,'[]',1,'p','n',?,1,0)",
+               (tid, 1, str(p), str(p), snap))
     r = lib.samples_from_work(iid, ids, cover=True)
-    assert r["multi"] is True
+    assert r["multi"] is True and len(r["loras"]) == 2
     a = lib.asset_get(ids[0])
     assert a["images"][0]["kind"] == "combo"
     assert "组合" in (a["images"][0]["note"] or "")

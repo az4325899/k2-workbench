@@ -1844,6 +1844,16 @@ def compose(r: ComposeReq):
              ("参数体检未通过：" + str(e), *ids))
         raise HTTPException(400, str(e))
     out = {"ok": True, "tasks": ids, "count": len(ids), "frozen": fr.get("frozen", 0)}
+    # 静默不挂 LoRA 是坑：明确告诉用户原因（不改参数）
+    try:
+        row = DB.q("SELECT snapshot FROM tasks WHERE id=?", (ids[0],), one=True) if ids else None
+        snap0 = json.loads(row["snapshot"]) if row and row.get("snapshot") else {}
+        if not (snap0.get("loras") or []):
+            diag = core.lora_pool_diag(core.effective_settings(r.batch), core.lora_lib(), core.notes())
+            if diag:
+                out["warn"] = diag
+    except Exception:
+        pass
     if r.start:
         out.update(SCH.run_batch(r.batch, ids))
     return out

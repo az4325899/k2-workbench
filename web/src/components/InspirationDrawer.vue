@@ -209,6 +209,7 @@ function composeFromPicks() {
   if (!picks.value.length) return say('先抽一次标签')
   const text = picks.value.map(p => p.fragment).filter(Boolean).join(', ')
   emit('fill', text, '', { origin: 'tags', tags: picks.value.map(p => p.name_cn), locked_tags: picks.value.filter(p => p.locked).map(p => p.name_cn), draw_seed: seed.value })
+  open.value = false
   say('已填入编辑器（未调用 AI）')
 }
 
@@ -693,6 +694,7 @@ watch(tab, v => {
             <div class="mono dim">{{ it.loras?.length ? it.loras.map((l: any) => `${l.name}@${l.weight}`).join(' , ') : '无 LoRA' }}</div>
           </div>
           <div v-if="preview.errors?.length" class="warn">{{ preview.errors.map((e: any) => e.error).join('；') }}</div>
+          <div v-if="preview.warnings?.length" class="warn">{{ preview.warnings.join('；') }}</div>
           <div class="row">
             <button class="ghost" @click="preview = null">取消</button>
             <div class="grow"></div>

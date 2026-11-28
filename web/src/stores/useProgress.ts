@@ -60,13 +60,32 @@ export function connectWS() {
   ws.onerror = () => { try { ws?.close() } catch { /* ignore */ } }
 
   ws.onmessage = ev => {
-    // 二进制帧：前 4 字节是事件类型，1 = 潜空间预览图
+    // 二进制帧（实测 2026-11-28，本机 ComfyUI）：
+    //   1 = PREVIEW_IMAGE                  → [u32 type][u32 图片类型][图片字节]
+    //   4 = PREVIEW_IMAGE_WITH_METADATA    → [u32 type][u32 meta长度][meta JSON][图片字节]
+    // 旧代码只切 4 字节，会把 4 字节图片类型留在 JPEG 前面，浏览器无法解码。
     if (ev.data instanceof ArrayBuffer) {
       const buf = ev.data as ArrayBuffer
       const view = new DataView(buf)
-      if (view.byteLength > 4 && view.getUint32(0) === 1) {
+      const put = (start: number, mime: string) => {
+        if (buf.byteLength <= start + 4) return
         if (P.preview) URL.revokeObjectURL(P.preview)
-        P.preview = URL.createObjectURL(new Blob([buf.slice(4)], { type: 'image/jpeg' }))
+        P.preview = URL.createObjectURL(new Blob([buf.slice(start)], { type: mime }))
+      }
+      const kind = view.byteLength >= 4 ? view.getUint32(0) : 0
+      if (kind === 4 && view.byteLength > 8) {
+        const metaLen = view.getUint32(4)
+        const imgStart = 8 + metaLen
+        let mime = 'image/jpeg'
+        if (metaLen > 0 && buf.byteLength >= 8 + metaLen) {
+          try {
+            const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 8, metaLen)))
+            if (meta?.image_type === 'image/png') mime = 'image/png'
+          } catch { /* 元数据损坏不影响图片 */ }
+        }
+        put(imgStart, mime)
+      } else if (kind === 1 && view.byteLength > 8) {
+        put(8, view.getUint32(4) === 2 ? 'image/png' : 'image/jpeg')
       }
       return
     }

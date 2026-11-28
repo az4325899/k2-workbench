@@ -114,14 +114,6 @@ async function sheetSelected() {
     window.open("/api/sheet/view?p=" + encodeURIComponent(r.path), "_blank")
   }
 }
-const runningTask = computed(() => {
-  const running = ['running', 'paused', 'stopping'].includes(S.stat.mode)
-  if (!running || !S.stat.total) return null
-  const id = S.stat.current
-  const t = (id ? S.tasks.find(x => x.id === id) : null)
-    || S.tasks.find(x => ['running', 'submitted', 'saving'].includes(x.status))
-  return t || { id: 0, name: '正在生成', ratio: '2:3', prompt: '' }
-})
 
 // 运行期间定时刷新任务/作品，保证状态与取景器同步
 let tick: number | undefined
@@ -314,8 +306,21 @@ function onKey(e: KeyboardEvent) {
 }
 
 /** 智能适应：1 张放大居中 / 2 张并排 / 3–6 张按空间算密度 / 更多走等高 */
+/** 生成中强制显示取景器：单图/双图的自动布局原本没有任何进度视图 */
+const runningTask = computed(() => {
+  const running = ['running', 'paused', 'stopping'].includes(S.stat.mode)
+  if (!running || !S.stat.total) return null
+  const id = S.stat.current
+  const t = (id ? S.tasks.find(x => x.id === id) : null)
+    || S.tasks.find(x => ['running', 'submitted', 'saving'].includes(x.status))
+  return t || { id: 0, name: '正在生成', ratio: '2:3', prompt: '' }
+})
+
 const smart = computed(() => {
   if (layout.value !== 'auto') return null
+  if (runningTask.value && S.images.length <= 2) {
+    return { kind: 'grid' as const, cols: S.images.length + 1 >= 2 ? 2 : 1 }
+  }
   const n = S.images.length
   if (n === 0) return null
   if (n === 1) return { kind: 'single' as const }
@@ -421,6 +426,10 @@ const masonryCols = computed(() => Math.max(2, Math.round((stageW.value - 40) / 
     </div>
 
     <div v-if="S.view === 'grid'" ref="stageEl" class="stage scroll">
+      <div v-if="runningTask && layout !== 'grid' && smart?.kind !== 'grid'" class="floatprev">
+        <Viewfinder :ratio="runningTask.ratio || '2:3'" :step="P.step" :total="P.total"
+                    :preview="P.preview" :label="runningTask.name" />
+      </div>
       <!-- 智能适应：单张 / 两张 -->
       <div v-if="smart?.kind === 'single'" class="solo">
         <figure v-for="im in S.images" :key="im.id" @mouseenter="hoverId = im.id"
@@ -667,4 +676,7 @@ figcaption .favmark{color:#ff7d9c;font-style:normal;margin-left:6px}
 .lbar{width:100%;display:flex;align-items:center;gap:10px;padding:8px 12px;background:var(--bg-surface);
   border-bottom:1px solid var(--border-subtle)}
 .lb img{max-width:92vw;max-height:86vh;margin:auto;transition:transform var(--dur) var(--ease)}
+.floatprev{position:absolute;right:14px;top:14px;width:220px;z-index:6;
+  border:1px solid var(--border-default);border-radius:var(--r-md);overflow:hidden;
+  box-shadow:0 12px 32px #000a;background:var(--bg-surface)}
 </style>
