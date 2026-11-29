@@ -69,6 +69,9 @@ DEFAULTS = {
     "upMax": 2816,
     "upMode": "latent",      # latent=latent 放大后二次采样重绘 | direct=按放大后的尺寸直出（单阶段）
     "pxScale": 1.0,
+    "ratio": "2:3",
+    "outW": 0,               # >0 且 outH>0 时直接作为最终输出尺寸，忽略比例与基图倍率
+    "outH": 0,
     "pre": "",
     "post": "",
     "loraMode": "random",       # none | fixed | random | custom_pool | core_aux | combo
@@ -1286,6 +1289,25 @@ def validate_upscale(s: dict) -> list[str]:
     return errs
 
 
+def plan_output_size(eff: dict, ratio: str) -> tuple[int, int, int, int]:
+    """决定基图与最终尺寸。
+
+    outW/outH 都 >=64 时以它为准（前端可直接填目标分辨率），
+    否则沿用 pxScale 推导基图、up 倍率推导最终尺寸。
+    """
+    up = max(float(eff.get("up") or 1), 1.0)
+    direct = str(eff.get("upMode") or "latent").lower() == "direct"
+    ow, oh = int(eff.get("outW") or 0), int(eff.get("outH") or 0)
+    if ow >= 64 and oh >= 64:
+        fw, fh = max(8, round(ow / 8) * 8), max(8, round(oh / 8) * 8)
+        if direct:
+            return fw, fh, fw, fh
+        return (max(8, round(fw / up / 8) * 8), max(8, round(fh / up / 8) * 8), fw, fh)
+    bw, bh = ratio_size(ratio, float(eff.get("pxScale") or 1))
+    fw, fh = final_size(bw, bh, up, int(eff.get("upMax") or 2816))
+    return bw, bh, fw, fh
+
+
 def freeze_plan(row: dict, eff: dict, lib: list, nt: dict) -> tuple[dict, str]:
     """为单条任务生成不可变快照（不落库）。
 
@@ -1298,8 +1320,7 @@ def freeze_plan(row: dict, eff: dict, lib: list, nt: dict) -> tuple[dict, str]:
     seed = int(row.get("seed") or 0) or (int(time.time() * 1000) % 2_000_000_000)
     loras = resolve_loras(eff, seed, int(row.get("idx") or 0), lib, nt)
     ratio = row.get("ratio") or "2:3"
-    bw, bh = ratio_size(ratio, float(eff.get("pxScale") or 1))
-    fw, fh = final_size(bw, bh, float(eff.get("up") or 1), int(eff.get("upMax") or 2816))
+    bw, bh, fw, fh = plan_output_size(eff, ratio)
 
     # 提示词分字段保存：原始 → 注入触发词 → 加前后缀 → 最终提交
     raw_prompt = row.get("prompt") or ""

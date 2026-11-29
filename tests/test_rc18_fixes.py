@@ -337,3 +337,22 @@ def test_presets_keep_lora_pool_from_being_squeezed():
         assert p["loraMax"] * p["loraWMax"] <= p["loraWSumMax"] + 1e-9, name
         assert p["loraWMin"] < p["loraWMax"] <= 0.62, name
         assert "upMode" in p and p["upMode"] in ("latent", "direct"), name
+
+
+# ---------------------------------------------------------------- 直接指定输出尺寸
+def test_plan_output_size_prefers_explicit_size():
+    """填了宽高就以它为准：直出=一次生成，二阶段=反推基图。"""
+    assert core.plan_output_size({"outW": 1920, "outH": 1080, "up": 2, "upMode": "direct"}, "2:3") \
+        == (1920, 1080, 1920, 1080)
+    assert core.plan_output_size({"outW": 1920, "outH": 1080, "up": 2, "upMode": "latent"}, "2:3") \
+        == (960, 544, 1920, 1080)
+    assert core.plan_output_size({"outW": 1921, "outH": 1081, "up": 1, "upMode": "direct"}, "2:3")[:2] \
+        == (1920, 1080)
+
+
+def test_plan_output_size_falls_back_to_ratio():
+    """没填宽高时行为不变（旧数据与预设不受影响）。"""
+    assert core.plan_output_size({"pxScale": 0.6, "up": 1, "upMode": "latent"}, "2:3") \
+        == (640, 960, 640, 960)
+    assert core.plan_output_size({"pxScale": 1.0, "up": 2, "upMode": "latent", "upMax": 2816}, "1:1") \
+        == (1024, 1024, 2048, 2048)

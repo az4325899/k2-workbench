@@ -17,6 +17,9 @@ const scopeOpts = computed(() => [
 ])
 
 const wfOpen = ref(false)
+const advOpen = ref(false)
+const loraOpen = ref(false)
+const twoOpen = ref(false)
 const eff = (k: string) => {
   const d = S.scopeData
   if (d && d.effective && k in d.effective) return d.effective[k]
@@ -95,24 +98,54 @@ async function refreshCaps() {
 const sharpenCfg = { min: 0, max: 200, step: 5, precision: 0, common: [0, 60] as [number, number], def: 30 }
 
 /* ---------------- 尺寸读数 ---------------- */
-const sizePlan = computed(() => {
-  const ratio = (() => {
-    const first = [...S.selTasks][0]
-    const t = first ? S.tasks.find(x => x.id === first) : null
-    return t?.ratio || '2:3'
-  })()
-  const [a, b] = ratio.split(':').map(Number)
+const RATIOS = [
+  { v: '1:1', w: 1536, h: 1536 },
+  { v: '4:5', w: 1152, h: 1440 },
+  { v: '2:3', w: 1280, h: 1920 },
+  { v: '3:4', w: 1152, h: 1536 },
+  { v: '16:9', w: 1920, h: 1080 },
+  { v: '9:16', w: 1080, h: 1920 },
+]
+const r8 = (n: number) => Math.max(8, Math.round(n / 8) * 8)
+const ratioNow = computed(() => String(eff('ratio') || '2:3'))
+const outW = computed(() => Number(eff('outW') || 0))
+const outH = computed(() => Number(eff('outH') || 0))
+const upNum = computed(() => Number(eff('up') || 1))
+const upModeNow = computed(() => String(eff('upMode') || 'latent'))
+
+const plan = computed(() => {
+  const up = Math.max(1, upNum.value)
+  const direct = upModeNow.value === 'direct'
+  if (outW.value >= 64 && outH.value >= 64) {
+    const fw = r8(outW.value), fh = r8(outH.value)
+    const bw = direct ? fw : r8(fw / up)
+    const bh = direct ? fh : r8(fh / up)
+    return { fw, fh, bw, bh, up, direct, mp: (fw * fh) / 1e6, capped: false, manual: true }
+  }
+  const [a, b] = ratioNow.value.split(':').map(Number)
   const area = 1024 * 1024 * Number(eff('pxScale') || 1)
-  const w = Math.max(256, Math.round(Math.sqrt((area * a) / b) / 16) * 16)
-  const h = Math.max(256, Math.round(((w * b) / a) / 16) * 16)
-  const up = Number(eff('up') || 1)
+  const bw = Math.max(256, Math.round(Math.sqrt((area * a) / b) / 16) * 16)
+  const bh = Math.max(256, Math.round(((bw * b) / a) / 16) * 16)
+  let fw = direct ? bw : Math.round(bw * up)
+  let fh = direct ? bh : Math.round(bh * up)
   const cap = Number(eff('upMax') || 2816)
-  let fw = Math.round(w * up), fh = Math.round(h * up)
   const long = Math.max(fw, fh)
   const capped = long > cap
-  if (capped) { const k = cap / long; fw = Math.round(fw * k); fh = Math.round(fh * k) }
-  return { ratio, w, h, up, fw, fh, mp: (fw * fh) / 1e6, capped }
+  if (capped) { const k = cap / long; fw = r8(fw * k); fh = r8(fh * k) }
+  return { fw, fh, bw: direct ? fw : bw, bh: direct ? fh : bh, up, direct, mp: (fw * fh) / 1e6, capped, manual: false }
 })
+
+async function pickRatio(o: { v: string; w: number; h: number }) {
+  await put('ratio', o.v)
+  await put('outW', o.w)
+  await put('outH', o.h)
+}
+function setOut(which: 'w' | 'h', raw: string) {
+  const n = Math.max(0, Math.round(Number(raw) || 0))
+  put(which === 'w' ? 'outW' : 'outH', n)
+}
+async function clearOut() { await put('outW', 0); await put('outH', 0) }
+
 
 const KNOWN: Record<string, string> = {
   'krea2_turbo_int8_convrot.safetensors': 'Krea2 Turbo · int8',
@@ -179,8 +212,121 @@ async function applyPreset(n: string) {
     </section>
 
     <section>
-      <div class="grp">LoRA 挂载</div>
+      <div class="grp">输出尺寸</div>
       <div class="pad">
+        <div class="ratios">
+          <button v-for="o in RATIOS" :key="o.v" :class="{ on: outW > 0 && outH > 0 && outW === o.w && outH === o.h }"
+                  @click="pickRatio(o)">{{ o.v }}</button>
+        </div>
+        <div class="whrow">
+          <label>宽<input type="number" :value="outW || plan.bw" min="64" max="4096" step="8"
+                          @change="setOut('w', ($event.target as HTMLInputElement).value)"></label>
+          <span class="x">×</span>
+          <label>高<input type="number" :value="outH || plan.bh" min="64" max="4096" step="8"
+                          @change="setOut('h', ($event.target as HTMLInputElement).value)"></label>
+          <button class="ghost tiny" v-if="outW > 0 || outH > 0" title="改回按比例自动计算" @click="clearOut">自动</button>
+        </div>
+        <div class="segline">
+          <Seg :model-value="upModeNow"
+               :options="[{ v: 'direct', t: '单阶段直出' }, { v: 'latent', t: '二阶段重绘' }]"
+               @update:model-value="(v: string) => put('upMode', v)" />
+        </div>
+        <div class="segline" v-if="upModeNow !== 'direct'">
+          <Seg :model-value="String(upNum)"
+               :options="[{ v: '1', t: '×1' }, { v: '1.5', t: '×1.5' }, { v: '2', t: '×2' }, { v: '3', t: '×3' }]"
+               @update:model-value="(v: string) => put('up', +v)" />
+        </div>
+        <div class="readout" style="margin-top:8px">
+          <span>输出 <b class="mono">{{ plan.fw }}×{{ plan.fh }}</b></span>
+          <span class="mono">{{ plan.mp.toFixed(2) }} MP</span>
+        </div>
+        <div class="readout" style="margin-top:6px" v-if="!plan.direct && plan.up > 1.01">
+          <span>先出 <b class="mono">{{ plan.bw }}×{{ plan.bh }}</b></span>
+          <span class="mono">再放大 ×{{ plan.up }}</span>
+        </div>
+        <div class="hint" style="margin-top:6px">
+          {{ plan.direct
+            ? '一次按输出尺寸生成，细节最实；时间随像素线性增长'
+            : '先出小图再放大重绘，构图不变；denoise 越高细节越多也越容易出噪点' }}
+        </div>
+        <div class="hint" v-if="plan.capped" style="margin-top:4px;color:var(--warning)">已按长边上限 {{ eff('upMax') }} 截断</div>
+        <div class="adv" v-if="upModeNow !== 'direct'" style="margin-top:10px;padding-top:8px;border-top:1px dashed var(--border-subtle)">
+          <button class="ghost tiny" @click="twoOpen = !twoOpen">{{ twoOpen ? '收起二段参数' : '二段参数：步数 / denoise / 采样器' }}</button>
+          <template v-if="twoOpen">
+
+        <div class="two">
+          <ParamField :model-value="eff('upSteps')" :cfg="cfgOf('upSteps')" label="二段步数"
+                      @update:model-value="(v: number) => put('upSteps', v)" />
+          <div class="hint" v-if="Number(eff('up') || 1) > 1 && Number(eff('upSteps') || 0) < 4"
+               style="color:#E3C77A;grid-column:1/-1">
+            二段步数 &lt; 4 会把放大插值的网格纹固化 → 成图发糊，建议 8 步
+          </div>
+          <ParamField :model-value="eff('upDen')" :cfg="cfgOf('upDen')" label="二段 denoise"
+                      @update:model-value="(v: number) => put('upDen', v)" />
+        </div>
+        <div style="margin-top:8px">
+          <ParamField :model-value="eff('upCfg') ?? eff('cfg')" :cfg="cfgOf('upCfg')" label="二段 CFG"
+                      @update:model-value="(v: number) => put('upCfg', v)" />
+        </div>
+        <div style="margin-top:8px">
+          <SearchSelect :model-value="eff('upSampler') || eff('sampler')" :options="samplersAdv"
+                        :stale="S.caps.stale" ckey="upSampler" label="二段采样器"
+                        @update:model-value="(v: string) => put('upSampler', v)" />
+        </div>
+        <div style="margin-top:8px">
+          <SearchSelect :model-value="eff('upScheduler') || eff('scheduler')" :options="schedAdv"
+                        :stale="S.caps.stale" ckey="upScheduler" label="二段调度器"
+                        @update:model-value="(v: string) => put('upScheduler', v)" />
+        </div>
+      
+          </template>
+        </div>
+        <div class="adv">
+          <button class="ghost tiny" @click="advOpen = !advOpen">{{ advOpen ? '收起高级' : '高级尺寸' }}</button>
+          <template v-if="advOpen">
+            <div style="margin-top:8px">
+              <ParamField :model-value="eff('pxScale')" :cfg="cfgOf('pxScale')" label="基图倍率（自动模式生效）" unit="×"
+                          @update:model-value="(v: number) => put('pxScale', v)" />
+            </div>
+            <div style="margin-top:8px">
+              <ParamField :model-value="Number(eff('upMax') ?? 2816)"
+                          :cfg="{ min: 1024, max: 4096, step: 64, precision: 0, common: [1536, 3072], def: 2816 }"
+                          label="长边上限" unit="px" @update:model-value="(v: number) => put('upMax', v)" />
+            </div>
+          </template>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <div class="grp">采样</div>
+      <div class="pad">
+        <ParamField :model-value="eff('steps')" :cfg="cfgOf('steps')" label="步数"
+                    @update:model-value="(v: number) => put('steps', v)" />
+        <div class="two" style="margin-top:8px">
+          <ParamField :model-value="eff('cfg')" :cfg="cfgOf('cfg')" label="CFG"
+                      @update:model-value="(v: number) => put('cfg', v)" />
+          <ParamField :model-value="eff('denoise')" :cfg="cfgOf('denoise')" label="denoise"
+                      @update:model-value="(v: number) => put('denoise', v)" />
+        </div>
+        <div style="margin-top:8px">
+          <SearchSelect :model-value="eff('sampler')" :options="samplers" :stale="S.caps.stale"
+                        ckey="sampler" label="采样器" @update:model-value="(v: string) => put('sampler', v)" />
+        </div>
+        <div style="margin-top:8px">
+          <SearchSelect :model-value="eff('scheduler')" :options="schedulers" :stale="S.caps.stale"
+                        ckey="scheduler" label="调度器" @update:model-value="(v: string) => put('scheduler', v)" />
+        </div>
+        <div class="row" style="margin-top:6px">
+          <button class="ghost tiny" @click="refreshCaps">刷新能力</button>
+          <span class="hint mono">{{ samplers.length }} / {{ schedulers.length }}</span>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <div class="grp">LoRA 挂载<button class="ghost tiny" style="float:right" @click="loraOpen = !loraOpen">{{ loraOpen ? '收起' : '展开' }}</button></div>
+      <div class="pad" v-show="loraOpen">
         <Seg :model-value="eff('loraMode')"
              :options="[{ v: 'none', t: '无' }, { v: 'fixed', t: '固定' }, { v: 'random', t: '随机' }, { v: 'custom_pool', t: '自选池' }]"
              @update:model-value="(v: string) => put('loraMode', v)" />
@@ -225,105 +371,12 @@ async function applyPreset(n: string) {
     </section>
 
     <section>
-      <div class="grp">尺寸与放大</div>
-      <div class="pad">
-        <ParamField :model-value="eff('pxScale')" :cfg="cfgOf('pxScale')" label="基图倍率" unit="×"
-                    @update:model-value="(v: number) => put('pxScale', v)" />
-        <div style="margin-top:8px">
-          <Seg :model-value="String(eff('up'))"
-               :options="[{ v: '1', t: '×1' }, { v: '1.5', t: '×1.5' }, { v: '2', t: '×2' }, { v: '3', t: '×3' }]"
-               @update:model-value="(v: string) => put('up', +v)" />
-        </div>
-        <div style="margin-top:8px">
-          <Seg :model-value="String(eff('upMode') || 'latent')"
-               :options="[{ v: 'latent', t: '缩放重绘' }, { v: 'direct', t: '直出大图' }]"
-               @update:model-value="(v: string) => put('upMode', v)" />
-        </div>
-        <div class="hint" style="margin-top:6px">
-          {{ String(eff('upMode') || 'latent') === 'direct'
-            ? '按最终尺寸一次生成（单阶段），画质最好；耗时约为基图的 2–3 倍'
-            : '先 latent 放大再低 denoise 重绘，保持构图；denoise 越高噪点越多' }}
-        </div>
-        <div class="readout" style="margin-top:8px">
-          <span>基础 <b class="mono">{{ sizePlan.w }}×{{ sizePlan.h }}</b></span>
-          <span>×{{ sizePlan.up }}</span>
-        </div>
-        <div class="readout" style="margin-top:6px">
-          <span>最终 <b class="mono">{{ sizePlan.fw }}×{{ sizePlan.fh }}</b></span>
-          <span class="mono">{{ sizePlan.mp.toFixed(2) }} MP · {{ sizePlan.ratio }}</span>
-        </div>
-        <div style="margin-top:8px">
-          <ParamField :model-value="Number(eff('upMax') ?? 2816)"
-                      :cfg="{ min: 1024, max: 4096, step: 64, precision: 0, common: [1536, 3072], def: 2816 }"
-                      label="长边上限" unit="px" @update:model-value="(v: number) => put('upMax', v)" />
-        </div>
-        <div class="hint" v-if="sizePlan.capped" style="margin-top:4px">当前最终尺寸已被长边上限截断</div>
-      </div>
-    </section>
-
-    <section>
       <div class="grp">后处理</div>
       <div class="pad">
         <ParamField :model-value="Number(eff('sharpen') ?? 30)"
                     :cfg="sharpenCfg"
                     label="锐化" unit="%" @update:model-value="(v: number) => put('sharpen', v)" />
         <div class="hint" style="margin-top:4px">保存时对成图做 UnsharpMask 后处理，0 = 关闭</div>
-      </div>
-    </section>
-
-    <section>
-      <div class="grp">采样</div>
-      <div class="pad">
-        <ParamField :model-value="eff('steps')" :cfg="cfgOf('steps')" label="步数"
-                    @update:model-value="(v: number) => put('steps', v)" />
-        <div class="two" style="margin-top:8px">
-          <ParamField :model-value="eff('cfg')" :cfg="cfgOf('cfg')" label="CFG"
-                      @update:model-value="(v: number) => put('cfg', v)" />
-          <ParamField :model-value="eff('denoise')" :cfg="cfgOf('denoise')" label="denoise"
-                      @update:model-value="(v: number) => put('denoise', v)" />
-        </div>
-        <div style="margin-top:8px">
-          <SearchSelect :model-value="eff('sampler')" :options="samplers" :stale="S.caps.stale"
-                        ckey="sampler" label="采样器" @update:model-value="(v: string) => put('sampler', v)" />
-        </div>
-        <div style="margin-top:8px">
-          <SearchSelect :model-value="eff('scheduler')" :options="schedulers" :stale="S.caps.stale"
-                        ckey="scheduler" label="调度器" @update:model-value="(v: string) => put('scheduler', v)" />
-        </div>
-        <div class="row" style="margin-top:6px">
-          <button class="ghost tiny" @click="refreshCaps">刷新能力</button>
-          <span class="hint mono">{{ samplers.length }} / {{ schedulers.length }}</span>
-        </div>
-      </div>
-    </section>
-
-    <section v-if="String(eff('upMode') || 'latent') !== 'direct'">
-      <div class="grp">二阶段放大</div>
-      <div class="pad">
-        <div class="two">
-          <ParamField :model-value="eff('upSteps')" :cfg="cfgOf('upSteps')" label="二段步数"
-                      @update:model-value="(v: number) => put('upSteps', v)" />
-          <div class="hint" v-if="Number(eff('up') || 1) > 1 && Number(eff('upSteps') || 0) < 4"
-               style="color:#E3C77A">
-            二段步数 &lt; 4 会把放大插值的网格纹固化 → 成图发糊，建议 8 步
-          </div>
-          <ParamField :model-value="eff('upDen')" :cfg="cfgOf('upDen')" label="二段 denoise"
-                      @update:model-value="(v: number) => put('upDen', v)" />
-        </div>
-        <div style="margin-top:8px">
-          <ParamField :model-value="eff('upCfg') ?? eff('cfg')" :cfg="cfgOf('upCfg')" label="二段 CFG"
-                      @update:model-value="(v: number) => put('upCfg', v)" />
-        </div>
-        <div style="margin-top:8px">
-          <SearchSelect :model-value="eff('upSampler') || eff('sampler')" :options="samplersAdv"
-                        :stale="S.caps.stale" ckey="upSampler" label="二段采样器"
-                        @update:model-value="(v: string) => put('upSampler', v)" />
-        </div>
-        <div style="margin-top:8px">
-          <SearchSelect :model-value="eff('upScheduler') || eff('scheduler')" :options="schedAdv"
-                        :stale="S.caps.stale" ckey="upScheduler" label="二段调度器"
-                        @update:model-value="(v: string) => put('upScheduler', v)" />
-        </div>
       </div>
     </section>
 
@@ -365,6 +418,16 @@ section{border-bottom:1px solid var(--border-subtle)}
 .readout{display:flex;justify-content:space-between;font-size:11px;color:var(--text-group);
   padding:5px 8px;background:var(--bg-input);border:1px solid var(--border-subtle);border-radius:var(--r-sm)}
 .readout b{color:var(--text-primary)}
+.ratios{display:grid;grid-template-columns:repeat(6,1fr);gap:3px}
+.ratios button{padding:4px 0;font-size:11px;background:var(--bg-input);border:1px solid var(--border-default);
+  box-shadow:none;color:var(--text-secondary);border-radius:3px}
+.ratios button.on{background:var(--bg-selected);color:var(--text-primary);border-color:var(--border-selected)}
+.whrow{display:flex;align-items:center;gap:6px;margin-top:8px}
+.whrow label{flex:1;display:flex;align-items:center;gap:5px;font-size:11px;color:var(--text-group)}
+.whrow input{flex:1;min-width:0;height:24px;font-size:12px;font-variant-numeric:tabular-nums}
+.whrow .x{color:var(--text-group);font-size:11px}
+.segline{margin-top:8px}
+.adv{margin-top:10px;padding-top:8px;border-top:1px dashed var(--border-subtle)}
 .tiny{padding:0 6px;font-size:10px;line-height:18px;background:transparent;border-color:var(--border-subtle);box-shadow:none}
 .genbar{position:sticky;bottom:0;display:flex;align-items:center;gap:8px;padding:10px 12px;
   background:var(--bg-surface);border-top:1px solid var(--border-subtle);margin-top:auto;

@@ -297,7 +297,7 @@ def test_download_pause_and_retry(env, monkeypatch, tmp_path):
             break
         assert st != "paused", f"重试后不应停在 paused（历史：{seen}）"
         time.sleep(0.1)
-    assert d.get(r["id"])["status"] in ("queued", "downloading", "done", "failed")
+    assert d.get(r["id"])["status"] in ("queued", "downloading", "installing", "done", "failed")
 
 
 def test_disk_space_guard(env, monkeypatch, tmp_path):

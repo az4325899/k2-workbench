@@ -1200,11 +1200,10 @@ def set_param(p: dict):
              (json.dumps(v, ensure_ascii=False), *ids))
         layer = "task"
     elif scope == "batch" and bid:
-        cur = DB.q("SELECT overrides FROM batches WHERE id=?", (bid,), one=True)
-        data = json.loads(cur["overrides"]) if cur and cur.get("overrides") else {}
-        data[k] = v
-        DB.x("UPDATE batches SET overrides=?, updated_at=? WHERE id=?",
-             (json.dumps(data, ensure_ascii=False), now(), bid))
+        # 原子写单个键：并发调用（如连续写 ratio/outW/outH）不会互相覆盖
+        DB.x("UPDATE batches SET overrides=json_set(COALESCE(overrides,'{}'), ?, json(?)), "
+             "updated_at=? WHERE id=?",
+             ("$." + k, json.dumps(v, ensure_ascii=False), now(), bid))
         layer = "batch"
     else:
         ov = {}

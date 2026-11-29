@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 常驻提示词编辑器：直接输入 → 建任务 → 入队（与批量导入共用同一套冻结/调度）
-import { onMounted, ref, watch } from 'vue'
-import { S, say, refresh, pullState } from '../stores/useApp'
+import { computed, onMounted, ref, watch } from 'vue'
+import { S, say, refresh, pullState, writeSetting } from '../stores/useApp'
 import { api } from '../api'
 
 const open = ref(localStorage.getItem('ks_composerOpen') !== '0')
@@ -10,7 +10,10 @@ const height = ref(Number(localStorage.getItem('ks_composerH') || 300))
 const prompt = ref('')
 const neg = ref('')
 const count = ref(1)
-const ratio = ref('')
+const ratio = computed({
+  get: () => String((S.settings as any).ratio || ''),
+  set: (v: string) => writeSetting('ratio', v),
+})
 const busy = ref(false)
 const modal = ref(false)
 
