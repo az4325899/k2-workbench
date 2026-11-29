@@ -5,7 +5,7 @@ import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from
 import Icon from '../components/Icon.vue'
 import Viewer from './Viewer.vue'
 import InspectorDetail from '../inspector/InspectorDetail.vue'
-import { S, say } from '../stores/useApp'
+import { S, say, sayAction } from '../stores/useApp'
 import { api, type ImageRow } from '../api'
 
 type Layout = 'auto' | 'big' | 'masonry' | 'single'
@@ -175,22 +175,38 @@ async function fav(im: ImageRow, e?: Event) {
   im.rating = r.image.rating
   im.fav = r.image.fav
 }
+const selRating = computed(() => {
+  if (!sel.size) return -1
+  const set = [...sel].map(id => Number(rows.value.find(r => r.id === id)?.rating || 0))
+  return set.every(v => v === set[0]) ? set[0] : -1
+})
+const selFavAll = computed(() => sel.size > 0 && [...sel].every(id => !!rows.value.find(r => r.id === id)?.fav))
+
 async function bulkRate(n: number) {
   if (!sel.size) return
-  await api.rateMany([...sel], { rating: n })
-  rows.value.forEach(r => { if (sel.has(r.id)) r.rating = n })
-  say(`已批量评为 ${n} 星（${sel.size} 张）`)
+  const n0 = sel.size
+  try {
+    await api.rateMany([...sel], { rating: n })
+    rows.value.forEach(r => { if (sel.has(r.id)) r.rating = n })
+    say(n ? `已把 ${n0} 张评为 ${n} 星` : `已清除 ${n0} 张的星级`)
+  } catch (e: any) { say('评分失败：' + e.message) }
 }
 async function bulkFav() {
   if (!sel.size) return
-  await api.rateMany([...sel], { fav: true })
-  rows.value.forEach(r => { if (sel.has(r.id)) r.fav = 1 })
-  say(`已收藏 ${sel.size} 张`)
+  const n0 = sel.size
+  try {
+    await api.rateMany([...sel], { fav: true })
+    rows.value.forEach(r => { if (sel.has(r.id)) r.fav = 1 })
+    say(`已收藏 ${n0} 张`)
+  } catch (e: any) { say('收藏失败：' + e.message) }
 }
 async function exportSel() {
   if (!sel.size) return
-  const r = await api.exportImgs([...sel])
-  say(`已导出 ${r.exported} 张 → ${r.dest}`)
+  try {
+    const r = await api.exportImgs([...sel])
+    const name = String(r.dest).split(/[\\/]/).pop() || ''
+    sayAction(`已导出 ${r.exported} 张到 ${name}`, '打开目录', () => api.openPath(r.dest))
+  } catch (e: any) { say('导出失败：' + e.message) }
 }
 
 const delBox = ref<{ ids: number[]; mode: 'trash' | 'record' | 'purge' } | null>(null)
@@ -505,9 +521,10 @@ const ratioOpts = computed(() => {
     <div v-if="sel.size" class="gsel">
       <b class="mono">已选 {{ sel.size }}</b>
       <span class="grp mono">评分</span>
-      <button v-for="n in 5" :key="n" class="ghost tiny" :title="`批量 ${n} 星`" @click="bulkRate(n)">★{{ n }}</button>
-      <button class="ghost tiny" title="清除星级" @click="bulkRate(0)">☆0</button>
-      <button class="ghost tiny" title="收藏选中" @click="bulkFav">♥</button>
+      <button v-for="n in 5" :key="n" class="ghost tiny" :class="{ on: selRating === n }"
+              :title="`批量 ${n} 星`" @click="bulkRate(n)">★{{ n }}</button>
+      <button class="ghost tiny" :class="{ on: selRating === 0 }" title="清除星级" @click="bulkRate(0)">☆0</button>
+      <button class="ghost tiny" :class="{ on: selFavAll }" title="收藏选中" @click="bulkFav">♥</button>
       <span class="sepv"></span>
       <button class="tiny" @click="exportSel">导出原图</button>
       <button class="tiny" :disabled="sel.size !== 1" :title="sel.size !== 1 ? '仅单张可用' : '复用这张作品的配置'"
@@ -526,6 +543,7 @@ const ratioOpts = computed(() => {
                   :class="{ sel: sel.has(im.id), cur: im.id === S.detailId }"
                   @mouseenter="hoverId = im.id" @click="onCardClick(im, $event)" @dblclick="openViewer(im)" @contextmenu="openCtx(im, $event)">
             <button class="pick" :class="{ on: sel.has(im.id) }" @click.stop="toggleSel(im, $event)">{{ sel.has(im.id) ? '✓' : '' }}</button>
+            <span v-if="im.rating" class="rstars">{{ '★'.repeat(im.rating) }}</span>
             <img :src="`/api/thumb?id=${im.id}`" loading="lazy" alt="" :style="{ marginBottom: gap + 'px' }" />
 
             <div v-if="hoverId === im.id" class="ratebar" @click.stop>
@@ -541,6 +559,7 @@ const ratioOpts = computed(() => {
                   :class="{ sel: sel.has(im.id), cur: im.id === S.detailId, crop }"
                   @mouseenter="hoverId = im.id" @click="onCardClick(im, $event)" @dblclick="openViewer(im)" @contextmenu="openCtx(im, $event)">
             <button class="pick" :class="{ on: sel.has(im.id) }" @click.stop="toggleSel(im, $event)">{{ sel.has(im.id) ? '✓' : '' }}</button>
+            <span v-if="im.rating" class="rstars">{{ '★'.repeat(im.rating) }}</span>
             <img :src="`/api/thumb?id=${im.id}`" loading="lazy" alt="" />
             <div class="ov">
               <span class="mono">#{{ String(im.task_id).padStart(3, '0') }}</span>
@@ -676,6 +695,7 @@ const ratioOpts = computed(() => {
 .gsel b{color:var(--accent);font-weight:600}
 .gsel .grp{color:var(--text-group);font-size:10.5px}
 .gsel button{font-size:11.5px;padding:2px 8px;white-space:nowrap}
+.gsel .on{color:var(--accent);border-color:rgba(210,245,120,.45)}
 .gsel .danger{color:var(--danger);border-color:rgba(215,124,124,.45)}
 .sepv{width:1px;height:14px;background:var(--border-default);flex:0 0 auto}
 

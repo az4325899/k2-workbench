@@ -16,7 +16,7 @@ import QueueWorkspace from './workspaces/QueueWorkspace.vue'
 import SettingsPanel from './components/SettingsPanel.vue'
 import MatrixWorkspace from './workspaces/MatrixWorkspace.vue'
 import CommandPalette from './components/CommandPalette.vue'
-import { S, boot, pullState, say, loadScope } from './stores/useApp'
+import { S, boot, pullState, say, loadScope, toast, dismissToast } from './stores/useApp'
 import { api } from './api'
 import { connectWS, setClientId } from './stores/useProgress'
 import { ref } from 'vue'
@@ -186,6 +186,12 @@ function startDrag(which: 'left' | 'right', e: PointerEvent) {
       <Inspector v-else />
     </template>
     <StatusBar />
+
+    <div v-if="toast.show" class="toast" role="status">
+      <span class="tmsg">{{ toast.msg }}</span>
+      <button v-if="toast.action" class="tact" @click="toast._fn && toast._fn(); dismissToast()">{{ toast.action }}</button>
+      <button class="tclose" title="关闭" @click="dismissToast()">×</button>
+    </div>
   </div>
   <!-- 窄屏项目抽屉：折叠后可重新呼出 -->
   <div v-if="!S.wide && S.panel" class="panel-mask" @click.self="S.panel = false">
@@ -209,6 +215,17 @@ function startDrag(which: 'left' | 'right', e: PointerEvent) {
 @media (max-width:1439px){
   .shell{grid-template-columns:var(--nav-w,176px) minmax(0,1fr) var(--right-w,320px)}
 }
+.toast{position:fixed;right:16px;bottom:42px;z-index:120;display:flex;align-items:center;gap:10px;
+  max-width:min(560px,72vw);padding:8px 10px 8px 12px;background:var(--bg-elevated);
+  border:1px solid var(--border-default);border-left:2px solid var(--accent);border-radius:6px;
+  box-shadow:0 16px 40px #000c;font-size:12px;color:var(--text-primary);animation:tin .16s var(--ease)}
+@keyframes tin{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.toast .tmsg{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.toast .tact{padding:2px 8px;font-size:11px;background:transparent;border:1px solid var(--border-selected);
+  color:var(--accent);box-shadow:none;flex:none}
+.toast .tact:hover{background:var(--bg-hover)}
+.toast .tclose{padding:0 4px;background:transparent;border:0;box-shadow:none;color:var(--text-group);flex:none;font-size:13px}
+.toast .tclose:hover{color:var(--text-primary)}
 .rz{position:absolute;top:44px;bottom:30px;width:5px;cursor:col-resize;z-index:20}
 .rz:hover{background:rgba(210,245,120,.25)}
 .rz-l{left:calc(var(--nav-w,176px) + var(--left-w,196px) - 3px)}

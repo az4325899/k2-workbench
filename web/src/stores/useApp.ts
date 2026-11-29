@@ -44,11 +44,30 @@ export const S = reactive({
   scopeData: null as ScopeView | null,
 })
 
+/** 全局轻提示：右下角浮出，3.2s 自动消失；可带一个操作按钮 */
+export const toast = reactive({
+  msg: '', show: false, action: '', _fn: null as null | (() => void),
+})
+let toastTimer: number | undefined
 export function say(msg: string) {
   const t = new Date().toLocaleTimeString('zh-CN', { hour12: false })
   S.log.push(`[${t}] ${msg}`)
   if (S.log.length > 300) S.log.shift()
+  toast.msg = msg
+  toast.action = ''
+  toast._fn = null
+  toast.show = true
+  if (toastTimer) clearTimeout(toastTimer)
+  toastTimer = window.setTimeout(() => { toast.show = false }, 3200)
 }
+export function sayAction(msg: string, action: string, fn: () => void) {
+  say(msg)
+  toast.action = action
+  toast._fn = fn
+  if (toastTimer) clearTimeout(toastTimer)
+  toastTimer = window.setTimeout(() => { toast.show = false }, 8000)
+}
+export function dismissToast() { toast.show = false }
 
 export async function boot() {
   const d = await api.boot()
