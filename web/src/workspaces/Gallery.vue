@@ -51,6 +51,7 @@ const stageW = ref(1200)
 const sel = reactive<Set<number>>(new Set())
 const focus = ref(0)
 const hoverId = ref(0)
+const moreOpen = ref(false)
 const viewerIdx = ref(-1)
 
 const PAGE = 120
@@ -376,6 +377,7 @@ onUnmounted(() => { unsubScroll?.(); if (timer) clearTimeout(timer) })
 function clearFilters() {
   Object.assign(f, { q: '', name: '', lora: '', unet: '', rating: 0, fav: false, ratio: '', source: '', tag: '', days: 0 })
 }
+const moreCount = computed(() => [f.name, f.lora, f.ratio, f.source, f.tag, f.days].filter(Boolean).length)
 const activeFilters = computed(() => [f.q, f.name, f.lora, f.unet, f.rating, f.fav, f.ratio, f.source, f.tag, f.days]
   .filter(Boolean).length)
 const shortName = (v: string) => (v || '').replace(/\.(safetensors|gguf|ckpt)$/i, '')
@@ -440,8 +442,8 @@ const ratioOpts = computed(() => {
     <!-- 筛选栏（独立一行，横向滚动，不换行不竖排文字） -->
     <div class="gfilter">
       <input v-model="f.q" class="w180" placeholder="提示词 / 名称" aria-label="搜索提示词" />
-      <input v-model="f.name" class="w140" placeholder="作品名称" aria-label="作品名称" />
-      <input v-model="f.lora" class="w140" placeholder="LoRA 名称" aria-label="LoRA 名称" />
+      
+      
       <select v-model="f.unet" aria-label="模型" class="w180">
         <option value="">全部模型（{{ facets.models.length }}）</option>
         <option v-for="m in facets.models" :key="m.v" :value="m.v">{{ shortName(m.v) }} · {{ m.n }}</option>
@@ -459,29 +461,36 @@ const ratioOpts = computed(() => {
       </select>
       <button class="ghost chipbtn" :class="{ on: f.fav }" title="只看收藏"
               @click="f.fav = !f.fav"><Icon n="heart" :s="13" /> 收藏</button>
-      <select v-model="f.ratio" aria-label="比例" class="w100">
-        <option value="">全部比例</option>
-        <option v-for="r in ratioOpts" :key="r.v" :value="r.v">{{ r.v }}<template v-if="r.n"> · {{ r.n }}</template></option>
-      </select>
-      <select v-model="f.source" aria-label="生成来源" class="w120">
-        <option value="">全部来源</option>
-        <option v-for="o in sourceOpts" :key="o.v" :value="o.v">{{ o.t }}<template v-if="o.n"> · {{ o.n }}</template></option>
-      </select>
-      <input v-model="f.tag" class="w120" list="g-tags" placeholder="标签" aria-label="标签" />
+      
+      
+      
       <datalist id="g-tags">
         <option v-for="t in facets.tags" :key="t.v" :value="t.v">{{ t.n }}</option>
       </datalist>
-      <select v-model.number="f.days" aria-label="日期" class="w120">
+      
+      <button class="ghost chipbtn" :class="{ on: moreOpen }" title="更多筛选条件"
+              @click="moreOpen = !moreOpen">更多筛选<span v-if="moreCount" class="mono"> {{ moreCount }}</span></button>
+      <button class="ghost chipbtn" :disabled="!activeFilters" title="清除全部筛选" @click="clearFilters">
+        清除<span v-if="activeFilters" class="mono"> {{ activeFilters }}</span>
+      </button>
+      <button class="chipbtn" :disabled="loading" @click="load(true)">{{ loading ? '读取中…' : '刷新' }}</button>
+    </div>
+
+    <div v-show="moreOpen" class="gfilter gmore">
+      <input v-model="f.name" class="w140" placeholder="作品名称" aria-label="作品名称" />
+      <input v-model="f.lora" class="w140" placeholder="LoRA 名称" aria-label="LoRA 名称" /><select v-model="f.ratio" aria-label="比例" class="w100">
+        <option value="">全部比例</option>
+        <option v-for="r in ratioOpts" :key="r.v" :value="r.v">{{ r.v }}<template v-if="r.n"> · {{ r.n }}</template></option>
+      </select><select v-model="f.source" aria-label="生成来源" class="w120">
+        <option value="">全部来源</option>
+        <option v-for="o in sourceOpts" :key="o.v" :value="o.v">{{ o.t }}<template v-if="o.n"> · {{ o.n }}</template></option>
+      </select><input v-model="f.tag" class="w120" list="g-tags" placeholder="标签" aria-label="标签" /><select v-model.number="f.days" aria-label="日期" class="w120">
         <option :value="0">全部时间</option>
         <option :value="1">今天</option>
         <option :value="7">近 7 天</option>
         <option :value="30">近 30 天</option>
         <option :value="365">近一年</option>
       </select>
-      <button class="ghost chipbtn" :disabled="!activeFilters" title="清除全部筛选" @click="clearFilters">
-        清除<span v-if="activeFilters" class="mono"> {{ activeFilters }}</span>
-      </button>
-      <button class="chipbtn" :disabled="loading" @click="load(true)">{{ loading ? '读取中…' : '刷新' }}</button>
     </div>
 
     <!-- 多选操作条（与筛选栏独立） -->
@@ -510,6 +519,11 @@ const ratioOpts = computed(() => {
                   @mouseenter="hoverId = im.id" @click="selectOnly(im)" @dblclick="openViewer(im)" @contextmenu="openCtx(im, $event)">
             <button class="pick" :class="{ on: sel.has(im.id) }" @click.stop="toggleSel(im, $event)">{{ sel.has(im.id) ? '✓' : '' }}</button>
             <img :src="`/api/thumb?id=${im.id}`" loading="lazy" alt="" :style="{ marginBottom: gap + 'px' }" />
+
+            <div v-if="hoverId === im.id" class="ratebar" @click.stop>
+              <button v-for="n in 5" :key="n" :class="{ on: (im.rating || 0) >= n }"
+                      :title="`${n} 星`" @click.stop="rate(im, n, $event)">★</button>
+            </div>
           </figure>
         </div>
 

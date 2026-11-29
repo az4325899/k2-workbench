@@ -134,7 +134,7 @@ function readKreaMeta(file: File): Promise<any | null> {
   })
 }
 
-const leftW = ref(Number(localStorage.getItem('ks_leftW') || 240))
+const leftW = ref(Number(localStorage.getItem('ks_leftW') || 196))
 const rightW = ref(Number(localStorage.getItem('ks_rightW') || 320))
 
 function applyNarrow() {
@@ -203,7 +203,7 @@ function startDrag(which: 'left' | 'right', e: PointerEvent) {
   box-shadow:16px 0 40px #000a}
 .panel-drawer :deep(.proj){width:100%;height:100%;border-right:0}
 .shell{height:100vh;display:grid;
-  grid-template-columns:var(--nav-w,176px) var(--left-w,240px) minmax(0,1fr) var(--right-w,320px);
+  grid-template-columns:var(--nav-w,176px) var(--left-w,196px) minmax(0,1fr) var(--right-w,320px);
   grid-template-rows:44px minmax(0,1fr) 30px}
 .shell.lora,.shell.queue,.shell.matrix,.shell.gallery,.shell.library{grid-template-columns:var(--nav-w,176px) minmax(0,1fr)}
 @media (max-width:1439px){
@@ -211,6 +211,6 @@ function startDrag(which: 'left' | 'right', e: PointerEvent) {
 }
 .rz{position:absolute;top:44px;bottom:30px;width:5px;cursor:col-resize;z-index:20}
 .rz:hover{background:rgba(210,245,120,.25)}
-.rz-l{left:calc(var(--nav-w,176px) + var(--left-w,240px) - 3px)}
+.rz-l{left:calc(var(--nav-w,176px) + var(--left-w,196px) - 3px)}
 .rz-r{right:calc(var(--right-w,320px) - 3px)}
 </style>

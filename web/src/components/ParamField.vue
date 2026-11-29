@@ -9,8 +9,9 @@ export type ParamCfg = {
 
 const props = defineProps<{
   modelValue: number; cfg: ParamCfg; label: string; unit?: string; disabled?: boolean
+  overridden?: boolean
 }>()
-const emit = defineEmits<{ 'update:modelValue': [v: number] }>()
+const emit = defineEmits<{ 'update:modelValue': [v: number]; unlock: [] }>()
 
 const wide = ref(false)
 const editing = ref(false)
@@ -81,6 +82,7 @@ watch(() => props.modelValue, () => { if (!editing.value) txt.value = String(pro
 <template>
   <div class="pf" :class="{ off: disabled }" @mouseenter="hover = true" @mouseleave="hover = false">
     <label class="lbl">
+      <i v-if="overridden" class="ov" title="已被上层覆盖，点击恢复继承" @click.stop="emit('unlock')"></i>
       <span>{{ label }}</span>
       <span class="tools">
         <template v-if="hover">
@@ -103,8 +105,8 @@ watch(() => props.modelValue, () => { if (!editing.value) txt.value = String(pro
 </template>
 
 <style scoped>
-.pf{display:flex;flex-direction:column;gap:4px}
-.lbl{display:flex;justify-content:space-between;align-items:baseline;gap:6px;font-size:12px;color:var(--text-secondary);
+.pf{display:flex;flex-direction:column;gap:4px;position:relative}
+.lbl{display:flex;justify-content:space-between;position:relative;align-items:baseline;gap:6px;font-size:12px;color:var(--text-secondary);
   min-height:16px}
 .rec{font-size:10px;color:var(--text-group)}
 .warn{font-size:10px;color:var(--warning)}
@@ -123,5 +125,8 @@ watch(() => props.modelValue, () => { if (!editing.value) txt.value = String(pro
   color:var(--text-group)}
 .tiny:hover{color:var(--text-primary);background:var(--bg-hover)}
 .tiny.on{color:var(--accent)}
+.ov{position:absolute;left:-9px;top:5px;width:4px;height:4px;border-radius:50%;background:var(--accent);
+  cursor:pointer;opacity:.9}
+.ov:hover{box-shadow:0 0 0 3px rgba(210,245,120,.18)}
 .off{opacity:.5;pointer-events:none}
 </style>

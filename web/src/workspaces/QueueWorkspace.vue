@@ -7,7 +7,8 @@ import { api, type Task } from '../api'
 const issues = ref<Task[]>([])
 const counts = ref<Record<string, number>>({})
 const total = ref(0)
-const filter = ref<'all' | 'failed' | 'interrupted' | 'save_failed'>('all')
+const filter = ref<'recent' | 'all' | 'failed' | 'interrupted' | 'save_failed'>('all')
+const allTasks = ref<Task[]>([])
 const busy = ref(false)
 const showLog = ref(false)
 const logs = ref<any[]>([])
@@ -24,13 +25,22 @@ async function load() {
   issues.value = r.issues
   counts.value = r.counts
   total.value = r.total
+  try {
+    const t = await api.tasks(S.batch)
+    allTasks.value = (t.items || []).slice().reverse()
+  } catch { allTasks.value = [] }
+  // 没有异常时默认展示「全部任务」，避免空屏
+  const bad = (r.counts.failed || 0) + (r.counts.save_failed || 0) + (r.counts.interrupted || 0)
+  if (!bad && filter.value === 'all') filter.value = 'recent'
 }
 onMounted(load)
 watch(() => S.batch, load)
 
-const shown = computed(() => filter.value === 'all'
-  ? issues.value
-  : issues.value.filter(t => t.status === filter.value))
+const shown = computed(() => {
+  if (filter.value === 'recent') return allTasks.value
+  if (filter.value === 'all') return issues.value
+  return issues.value.filter(t => t.status === filter.value)
+})
 
 const chips = computed(() => {
   const c = counts.value
@@ -98,7 +108,7 @@ async function resaveOne(id: number) {
     </div>
 
     <div class="filters">
-      <button v-for="f in [{ k: 'all', t: '全部异常' }, { k: 'failed', t: '失败' }, { k: 'interrupted', t: '中断' }, { k: 'save_failed', t: '待补存' }]"
+      <button v-for="f in [{ k: 'recent', t: '全部任务' }, { k: 'all', t: '异常' }, { k: 'failed', t: '失败' }, { k: 'interrupted', t: '中断' }, { k: 'save_failed', t: '待补存' }]"
               :key="f.k" class="ghost" :class="{ on: filter === f.k }" @click="filter = f.k as any">{{ f.t }}</button>
       <div class="grow"></div>
       <span class="mono">{{ shown.length }} 条</span>
@@ -132,8 +142,8 @@ async function resaveOne(id: number) {
         </tbody>
       </table>
       <div v-else class="empty">
-        <b>没有异常任务</b>
-        <span>失败、中断或待补存的任务会出现在这里</span>
+        <b>{{ filter === 'recent' ? '这个批次还没有任务' : '没有异常任务' }}</b>
+        <span>{{ filter === 'recent' ? '写下提示词并生成后，任务会出现在这里' : '失败、中断或待补存的任务会出现在这里' }}</span>
       </div>
     </div>
   </main>

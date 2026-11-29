@@ -158,6 +158,38 @@ const KNOWN: Record<string, string> = {
   'qwen_image_vae.safetensors': 'Qwen-Image VAE',
 }
 
+const isOverridden = (k: string) => {
+  const d = S.scopeData
+  if (!d) return false
+  if (S.scope === 'task') return !!((d.tasks?.[0]?.overrides || {}) as any)[k]
+  if (S.scope === 'batch') return !!(d.batch as any)?.[k]
+  return false
+}
+async function unlock(k: string) {
+  if (S.scope !== 'task' || !S.selTasks.size) {
+    say('切到「任务」作用域并勾选任务后，才能恢复继承')
+    return
+  }
+  try {
+    await api.unlock([...S.selTasks], [k])
+    await loadScope()
+    say(`已恢复 ${k} 的继承`)
+  } catch (e: any) { say('恢复失败：' + e.message) }
+}
+const loraSummary = computed(() => {
+  const m = String(eff('loraMode') || 'none')
+  if (m === 'none') return '无'
+  if (m === 'fixed') return `固定 · ${((eff('loraFixed') || []) as any[]).length} 个`
+  const lo = Number(eff('loraMin') ?? 0), hi = Number(eff('loraMax') ?? 0)
+  return `随机 · ${lo}–${hi}`
+})
+const squeezed = computed(() => {
+  const m = String(eff('loraMode') || 'none')
+  if (!['random', 'custom_pool'].includes(m)) return false
+  const hi = Number(eff('loraMax') ?? 0), w = Number(eff('loraWMax') ?? 0), cap = Number(eff('loraWSumMax') ?? 0)
+  return hi > 0 && w > 0 && cap > 0 && hi * w > cap + 1e-9
+})
+
 const est = computed(() => S.tasks.filter(t => ['pending', 'draft'].includes(t.status)).length)
 
 async function gen() {
@@ -266,17 +298,20 @@ async function applyPreset(n: string) {
 
         <div class="two">
           <ParamField :model-value="eff('upSteps')" :cfg="cfgOf('upSteps')" label="二段步数"
-                      @update:model-value="(v: number) => put('upSteps', v)" />
+                      @update:model-value="(v: number) => put('upSteps', v)"
+                      :overridden="isOverridden('upSteps')" @unlock="unlock('upSteps')" />
           <div class="hint" v-if="Number(eff('up') || 1) > 1 && Number(eff('upSteps') || 0) < 4"
                style="color:#E3C77A;grid-column:1/-1">
             二段步数 &lt; 4 会把放大插值的网格纹固化 → 成图发糊，建议 8 步
           </div>
           <ParamField :model-value="eff('upDen')" :cfg="cfgOf('upDen')" label="二段 denoise"
-                      @update:model-value="(v: number) => put('upDen', v)" />
+                      @update:model-value="(v: number) => put('upDen', v)"
+                      :overridden="isOverridden('upDen')" @unlock="unlock('upDen')" />
         </div>
         <div style="margin-top:8px">
           <ParamField :model-value="eff('upCfg') ?? eff('cfg')" :cfg="cfgOf('upCfg')" label="二段 CFG"
-                      @update:model-value="(v: number) => put('upCfg', v)" />
+                      @update:model-value="(v: number) => put('upCfg', v)"
+                      :overridden="isOverridden('upCfg')" @unlock="unlock('upCfg')" />
         </div>
         <div style="margin-top:8px">
           <SearchSelect :model-value="eff('upSampler') || eff('sampler')" :options="samplersAdv"
@@ -296,12 +331,14 @@ async function applyPreset(n: string) {
           <template v-if="advOpen">
             <div style="margin-top:8px">
               <ParamField :model-value="eff('pxScale')" :cfg="cfgOf('pxScale')" label="基图倍率（自动模式生效）" unit="×"
-                          @update:model-value="(v: number) => put('pxScale', v)" />
+                          @update:model-value="(v: number) => put('pxScale', v)"
+                      :overridden="isOverridden('pxScale')" @unlock="unlock('pxScale')" />
             </div>
             <div style="margin-top:8px">
               <ParamField :model-value="Number(eff('upMax') ?? 2816)"
                           :cfg="{ min: 1024, max: 4096, step: 64, precision: 0, common: [1536, 3072], def: 2816 }"
-                          label="长边上限" unit="px" @update:model-value="(v: number) => put('upMax', v)" />
+                          label="长边上限" unit="px" @update:model-value="(v: number) => put('upMax', v)"
+                      :overridden="isOverridden('upMax')" @unlock="unlock('upMax')" />
             </div>
           </template>
         </div>
@@ -312,12 +349,15 @@ async function applyPreset(n: string) {
       <div class="grp">采样</div>
       <div class="pad">
         <ParamField :model-value="eff('steps')" :cfg="cfgOf('steps')" label="步数"
-                    @update:model-value="(v: number) => put('steps', v)" />
+                    @update:model-value="(v: number) => put('steps', v)"
+                      :overridden="isOverridden('steps')" @unlock="unlock('steps')" />
         <div class="two" style="margin-top:8px">
           <ParamField :model-value="eff('cfg')" :cfg="cfgOf('cfg')" label="CFG"
-                      @update:model-value="(v: number) => put('cfg', v)" />
+                      @update:model-value="(v: number) => put('cfg', v)"
+                      :overridden="isOverridden('cfg')" @unlock="unlock('cfg')" />
           <ParamField :model-value="eff('denoise')" :cfg="cfgOf('denoise')" label="denoise"
-                      @update:model-value="(v: number) => put('denoise', v)" />
+                      @update:model-value="(v: number) => put('denoise', v)"
+                      :overridden="isOverridden('denoise')" @unlock="unlock('denoise')" />
         </div>
         <div style="margin-top:8px">
           <SearchSelect :model-value="eff('sampler')" :options="samplers" :stale="S.caps.stale"
@@ -335,7 +375,7 @@ async function applyPreset(n: string) {
     </section>
 
     <section>
-      <div class="grp">LoRA 挂载<button class="ghost tiny" style="float:right" @click="loraOpen = !loraOpen">{{ loraOpen ? '收起' : '展开' }}</button></div>
+      <div class="grp">LoRA 挂载<span class="gsum mono">{{ loraSummary }}</span><button class="ghost tiny" style="float:right" @click="loraOpen = !loraOpen">{{ loraOpen ? '收起' : '展开' }}</button></div>
       <div class="pad" v-show="loraOpen">
         <Seg :model-value="eff('loraMode')"
              :options="[{ v: 'none', t: '无' }, { v: 'fixed', t: '固定' }, { v: 'random', t: '随机' }, { v: 'custom_pool', t: '自选池' }]"
@@ -364,9 +404,11 @@ async function applyPreset(n: string) {
           </div>
           <div class="two" style="margin-top:6px">
             <ParamField :model-value="eff('loraMin')" :cfg="{ min: 0, max: 6, step: 1, precision: 0, def: 1 }"
-                        label="每图最少" @update:model-value="(v: number) => put('loraMin', v)" />
+                        label="每图最少" @update:model-value="(v: number) => put('loraMin', v)"
+                      :overridden="isOverridden('loraMin')" @unlock="unlock('loraMin')" />
             <ParamField :model-value="eff('loraMax')" :cfg="{ min: 0, max: 6, step: 1, precision: 0, def: 2 }"
-                        label="最多" @update:model-value="(v: number) => put('loraMax', v)" />
+                        label="最多" @update:model-value="(v: number) => put('loraMax', v)"
+                      :overridden="isOverridden('loraMax')" @unlock="unlock('loraMax')" />
           </div>
           <div style="margin-top:8px">
             <RangeField :min="0.05" :max="1.5" :step="0.01" label="随机权重区间"
@@ -374,6 +416,15 @@ async function applyPreset(n: string) {
                         lo-label="下限" hi-label="上限"
                         @update:lo="(v: number) => put('loraWMin', v)"
                         @update:hi="(v: number) => put('loraWMax', v)" />
+          </div>
+          <div style="margin-top:8px">
+            <ParamField :model-value="Number(eff('loraWSumMax') ?? 1.8)"
+                        :cfg="{ min: 0.4, max: 4, step: 0.1, precision: 1, def: 1.8 }"
+                        label="合计权重上限" @update:model-value="(v: number) => put('loraWSumMax', v)"
+                      :overridden="isOverridden('loraWSumMax')" @unlock="unlock('loraWSumMax')" />
+          </div>
+          <div class="hint" v-if="squeezed" style="margin-top:6px;color:var(--warning)">
+            最多 {{ eff('loraMax') }} 个 × 单重上限 {{ eff('loraWMax') }} 超过合计上限，抽到的权重会被等比压扁
           </div>
           <button style="margin-top:8px;width:100%" @click="S.picker = true">从资产库挑选</button>
         </div>
@@ -385,7 +436,8 @@ async function applyPreset(n: string) {
       <div class="pad" v-show="postOpen">
         <ParamField :model-value="Number(eff('sharpen') ?? 30)"
                     :cfg="sharpenCfg"
-                    label="锐化" unit="%" @update:model-value="(v: number) => put('sharpen', v)" />
+                    label="锐化" unit="%" @update:model-value="(v: number) => put('sharpen', v)"
+                      :overridden="isOverridden('sharpen')" @unlock="unlock('sharpen')" />
         <div class="hint" style="margin-top:4px">保存时对成图做 UnsharpMask 后处理，0 = 关闭</div>
       </div>
     </section>
@@ -438,6 +490,7 @@ section{border-bottom:1px solid var(--border-subtle)}
 .whrow input{flex:1;min-width:0;height:24px;font-size:12px;font-variant-numeric:tabular-nums}
 .whrow .x{color:var(--text-group);font-size:11px}
 .segline{margin-top:8px}
+.gsum{float:right;margin-right:6px;font-weight:400;color:var(--text-secondary);letter-spacing:0}
 .adv{margin-top:10px;padding-top:8px;border-top:1px dashed var(--border-subtle)}
 .tiny{padding:0 6px;font-size:10px;line-height:18px;background:transparent;border-color:var(--border-subtle);box-shadow:none}
 .genbar{position:sticky;bottom:0;display:flex;align-items:center;gap:8px;padding:10px 12px;

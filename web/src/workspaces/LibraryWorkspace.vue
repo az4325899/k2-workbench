@@ -204,7 +204,7 @@ onMounted(async () => {
     </header>
 
     <!-- 标签库 -->
-    <div v-if="tab === 'tags'" class="lbody">
+    <div v-if="tab === 'tags'" class="lbody" :class="{ noedit: !editing }">
       <aside class="cats">
         <div class="ch">分类</div>
         <button class="cat" :class="{ on: !activeCat }" @click="activeCat = 0">
@@ -238,13 +238,13 @@ onMounted(async () => {
           <button v-for="t in shownTags" :key="t.id" class="chip" :class="{ edit: editing?.id === t.id }"
                   :title="`${t.name_cn}\n${t.fragment || ''}\n${t.guide || ''}`" @click="editing = { ...t }">
             <i v-if="t.fav" class="fav">♥</i>{{ t.name_cn }}
-            <span class="catn mono">{{ cats.find(c => c.id === t.category_id)?.name || '' }}</span>
+            <span v-if="!activeCat" class="catn mono">{{ cats.find(c => c.id === t.category_id)?.name || '' }}</span>
           </button>
           <div v-if="!shownTags.length" class="empty">没有匹配的标签</div>
         </div>
       </section>
 
-      <aside class="editp">
+      <aside v-if="editing" class="editp">
         <template v-if="editing">
           <div class="eh">编辑标签</div>
           <label class="fl">中文名称<input v-model="editing.name_cn" /></label>
@@ -339,6 +339,7 @@ onMounted(async () => {
 .ell{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
 .lbody{flex:1;display:grid;grid-template-columns:210px minmax(0,1fr) 300px;min-height:0}
+.lbody.noedit{grid-template-columns:210px minmax(0,1fr)}
 .cats{border-right:1px solid var(--border-subtle);background:var(--bg-app);display:flex;flex-direction:column;
   padding:8px 6px;gap:2px;min-height:0;overflow-y:auto}
 .ch{font-size:10.5px;color:var(--text-group);letter-spacing:.06em;padding:2px 6px 6px}

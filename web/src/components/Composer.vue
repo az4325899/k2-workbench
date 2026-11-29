@@ -16,19 +16,38 @@ const ratio = computed({
 })
 const busy = ref(false)
 const modal = ref(false)
+const undoTip = ref(false)
+let undoSnap: { p: string; n: string; s: any } | null = null
+let undoTimer: number | undefined
 
 const emit = defineEmits<{ inspire: [tab: string, text: string] }>()
 defineProps<{ hideTools?: boolean }>()
 const source = ref<any>(null)
-function fill(text: string, negative: string, origin: any) {
-  // 内容完全相同就不必确认（画廊复用同一张作品时不该弹窗）
+function replaceDraft(text: string, negative: string, src: any) {
   const same = prompt.value === text && neg.value === (negative || '')
-  if (!same && (prompt.value.trim() || neg.value.trim()) && !confirm('替换当前编辑器草稿？')) return false
+  if (!same && (prompt.value.trim() || neg.value.trim())) {
+    undoSnap = { p: prompt.value, n: neg.value, s: source.value }
+    undoTip.value = true
+    if (undoTimer) clearTimeout(undoTimer)
+    undoTimer = window.setTimeout(() => { undoTip.value = false }, 9000)
+  }
   open.value = true
   prompt.value = text
   neg.value = negative
-  source.value = origin
+  source.value = src
   return true
+}
+function undoReplace() {
+  if (!undoSnap) return
+  prompt.value = undoSnap.p
+  neg.value = undoSnap.n
+  source.value = undoSnap.s
+  undoSnap = null
+  undoTip.value = false
+  say('已恢复原草稿')
+}
+function fill(text: string, negative: string, origin: any) {
+  return replaceDraft(text, negative, origin)
 }
 
 const draftKey = () => 'ks_draft_' + S.batch
@@ -84,10 +103,7 @@ function clearAll() {
 function useHistory() {
   if (!S.detailId) return say('先在画布点选一张作品')
   api.imageDetail(S.detailId).then(d => {
-    if ((prompt.value.trim() || neg.value.trim()) && !confirm('会覆盖当前草稿，继续？')) return
-    source.value = d.created_from || null
-    prompt.value = d.prompts?.raw || d.prompts?.final || ''
-    neg.value = d.prompts?.negative || ''
+    replaceDraft(d.prompts?.raw || d.prompts?.final || '', d.prompts?.negative || '', d.created_from || null)
     say('已填入该作品的原始提示词')
   })
 }
@@ -116,6 +132,11 @@ defineExpose({ fill, copyPrompt, clearAll, useHistory, openModal: () => (modal.v
     </div>
 
     <div v-if="open" class="body">
+      <div v-if="undoTip" class="undoTip">
+        <span>已替换原草稿</span>
+        <button class="ghost tiny" @click="undoReplace">撤销</button>
+        <button class="ghost tiny" @click="undoTip = false">知道了</button>
+      </div>
       <textarea v-model="prompt" class="ta mono" placeholder="输入正向提示词，Ctrl+Enter 生成"
                 @keydown.ctrl.enter.prevent.stop="generate"></textarea>
       <div v-if="negOpen" class="negrow">
@@ -155,6 +176,9 @@ defineExpose({ fill, copyPrompt, clearAll, useHistory, openModal: () => (modal.v
 .grow{flex:1}
 .tiny{padding:0 6px;font-size:10.5px;line-height:18px;background:transparent;border-color:var(--border-subtle);box-shadow:none}
 .body{flex:1;min-height:0;display:flex;flex-direction:column;gap:6px;padding:0 10px 8px}
+.undoTip{display:flex;align-items:center;gap:8px;padding:2px 8px;font-size:11px;color:var(--text-secondary);
+  background:rgba(210,245,120,.06);border:1px solid rgba(210,245,120,.2);border-radius:3px}
+.undoTip button{flex:none}
 .ta{flex:1;min-height:48px;resize:none;font-size:12.5px;line-height:1.55}
 .negrow{flex:0 0 auto}
 .neg{opacity:.9}
