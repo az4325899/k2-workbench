@@ -842,6 +842,138 @@ def _vtag(v: Any) -> str:
     return t[:12] or "v"
 
 
+# ------------------------------------------------------------------ LoRA 按底模整理
+_ORGANIZE_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "lora_organize.json")
+
+
+def _safetensors_meta(path: str) -> dict:
+    """读 safetensors 头部 JSON 的 __metadata__（只读前几 MB，失败返回空）。"""
+    import struct
+    try:
+        with open(path, "rb") as f:
+            n = struct.unpack("<Q", f.read(8))[0]
+            if n <= 0 or n > 50_000_000:
+                return {}
+            return (json.loads(f.read(n).decode("utf-8", "replace")) or {}).get("__metadata__") or {}
+    except Exception:
+        return {}
+
+
+def _base_of(name: str, meta: dict) -> str:
+    """从元数据或文件名推断底模，归一成简短标签。"""
+    raw = ""
+    for k in ("ss_base_model_version", "base_model", "ss_sd_model_name", "modelspec.architecture",
+              "ss_network_module"):
+        v = meta.get(k)
+        if isinstance(v, str) and v.strip():
+            raw = v.strip()
+            break
+    low = (raw or name).lower()
+    for tag, words in (("krea2", ("krea",)), ("flux", ("flux",)), ("sdxl", ("sdxl", "xl_")),
+                       ("sd15", ("sd15", "sd_v1", "1.5")), ("qwen", ("qwen",)),
+                       ("pony", ("pony",)), ("illustrious", ("illustrious", "noob"))):
+        if any(w in low for w in words):
+            return tag
+    return "unknown"
+
+
+@app.get("/api/lora/organize")
+def assets_organize_preview():
+    """预览：按底模把 loras 根目录下的模型分进子目录（不改文件）。"""
+    root = core.LORA_DIR
+    if not os.path.isdir(root):
+        raise HTTPException(404, "找不到 LoRA 目录")
+    groups: dict[str, list[str]] = {}
+    for f in sorted(os.listdir(root)):
+        p = os.path.join(root, f)
+        if not os.path.isfile(p) or not f.lower().endswith((".safetensors", ".pt", ".ckpt")):
+            continue
+        tag = _base_of(f, _safetensors_meta(p) if f.lower().endswith(".safetensors") else {})
+        groups.setdefault(tag, []).append(f)
+    moves = [{"from": f, "to": os.path.join(tag, f), "base": tag}
+             for tag, files in groups.items() if tag != "unknown" for f in files]
+    return ok(root=root, groups={k: len(v) for k, v in groups.items()}, moves=moves,
+              unknown=groups.get("unknown", []))
+
+
+@app.post("/api/lora/organize/apply")
+def assets_organize_apply(p: dict | None = None):
+    """执行整理：移动到 <LORA_DIR>/<底模>/ 下；写撤销日志。运行中拒绝。"""
+    if SCH.mode not in ("idle",):
+        raise HTTPException(409, "正在生成，等队列空闲后再整理（避免移动正在加载的文件）")
+    prev = assets_organize_preview()
+    moves = prev.get("moves") or []
+    if not moves:
+        return ok(moved=0, skipped=0, note="没有可整理的文件")
+    root = core.LORA_DIR
+    done, skip = [], []
+    for m in moves:
+        src = os.path.join(root, m["from"])
+        dst = os.path.join(root, m["to"])
+        if not os.path.isfile(src) or os.path.exists(dst):
+            skip.append(m["to"])
+            continue
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        try:
+            os.replace(src, dst)
+            done.append({"from": m["from"], "to": m["to"]})
+        except Exception:
+            skip.append(m["to"])
+    if done:
+        log = {"at": now(), "root": root, "moves": done}
+        history = []
+        try:
+            with open(_ORGANIZE_LOG, encoding="utf-8") as f:
+                history = json.load(f)
+        except Exception:
+            history = []
+        history.append(log)
+        with open(_ORGANIZE_LOG, "w", encoding="utf-8") as f:
+            json.dump(history[-20:], f, ensure_ascii=False, indent=1)
+        core.lora_lib(force=True)
+    return ok(moved=len(done), skipped=len(skip), skipped_list=skip[:20])
+
+
+@app.post("/api/lora/organize/undo")
+def assets_organize_undo(p: dict | None = None):
+    """撤销最近一次整理：把文件移回根目录。"""
+    if SCH.mode not in ("idle",):
+        raise HTTPException(409, "正在生成，等队列空闲后再撤销")
+    try:
+        with open(_ORGANIZE_LOG, encoding="utf-8") as f:
+            history = json.load(f)
+    except Exception:
+        raise HTTPException(404, "没有整理记录")
+    if not history:
+        raise HTTPException(404, "没有整理记录")
+    log = history.pop()
+    root = log.get("root") or core.LORA_DIR
+    back, fail = [], []
+    for m in reversed(log.get("moves") or []):
+        src = os.path.join(root, m["to"])
+        dst = os.path.join(root, m["from"])
+        if not os.path.isfile(src) or os.path.exists(dst):
+            fail.append(m["from"])
+            continue
+        try:
+            os.replace(src, dst)
+            back.append(m["from"])
+        except Exception:
+            fail.append(m["from"])
+    # 清空留下的空目录
+    for d in {os.path.dirname(os.path.join(root, m["to"])) for m in log.get("moves") or []}:
+        try:
+            if os.path.isdir(d) and not os.listdir(d):
+                os.rmdir(d)
+        except Exception:
+            pass
+    with open(_ORGANIZE_LOG, "w", encoding="utf-8") as f:
+        json.dump(history, f, ensure_ascii=False, indent=1)
+    if back:
+        core.lora_lib(force=True)
+    return ok(restored=len(back), failed=len(fail))
+
+
 @app.post("/api/png/apply")
 def png_apply(p: dict):
     """浏览器已解析出元数据时，直接校验并应用（拖入 PNG 用）。"""

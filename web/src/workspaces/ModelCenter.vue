@@ -152,6 +152,32 @@ const aSamples = ref('')
 const aSel = ref<any>(null)
 const edit = ref<any>({})
 const scanning = ref(false)
+const orgOpen = ref(false)
+const orgBusy = ref(false)
+const orgPreview = ref<any>(null)
+async function openOrganize() {
+  orgOpen.value = true
+  orgPreview.value = null
+  try { orgPreview.value = await api.loraOrganizePreview() } catch (e: any) { say('读取失败：' + e.message) }
+}
+async function applyOrganize() {
+  orgBusy.value = true
+  try {
+    const r = await api.loraOrganizeApply()
+    say(`已整理 ${r.moved} 个模型${r.skipped ? `，跳过 ${r.skipped}` : ''}`)
+    orgOpen.value = false
+    await scan()
+  } catch (e: any) { say('整理失败：' + e.message) } finally { orgBusy.value = false }
+}
+async function undoOrganize() {
+  orgBusy.value = true
+  try {
+    const r = await api.loraOrganizeUndo()
+    say(`已还原 ${r.restored} 个模型${r.failed ? `，失败 ${r.failed}` : ''}`)
+    orgOpen.value = false
+    await scan()
+  } catch (e: any) { say(e.message) } finally { orgBusy.value = false }
+}
 /* 多选：勾选框精确选，Shift+点击选区间；批量动作只作用于选中的资产 */
 const picked = reactive<Set<number>>(new Set())
 const lastPickId = ref(0)
@@ -549,6 +575,7 @@ watch(period, () => search(true))
               <option value="none">无样图</option>
             </select>
           </div>
+          <button class="ghost" title="按底模把 LoRA 分进子目录（可撤销）" @click="openOrganize">整理</button>
           <button :disabled="scanning" @click="scan">{{ scanning ? '扫描中…' : '扫描并反查' }}</button>
         </div>
         <div v-if="picked.size" class="bulkstrip">
@@ -684,6 +711,29 @@ watch(period, () => search(true))
         </div>
       </div>
     </div>
+    <div v-if="orgOpen" class="mask" @click.self="orgOpen = false">
+      <div class="dlg">
+        <h4>按底模整理 LoRA</h4>
+        <p class="mono dim">{{ orgPreview?.root }}</p>
+        <div v-if="orgPreview" class="orggroups">
+          <span v-for="(n, k) in orgPreview.groups" :key="k" class="chip mono">{{ k }} · {{ n }}</span>
+        </div>
+        <p class="hint">
+          将把 {{ orgPreview?.moves?.length || 0 }} 个模型移进对应子目录；文件名不变，ComfyUI 仍能按名找到。整理后可一键撤销。
+        </p>
+        <div v-if="orgPreview?.moves?.length" class="orglist scroll">
+          <div v-for="m in orgPreview.moves.slice(0, 40)" :key="m.from" class="mono">{{ m.from }} → {{ m.to }}</div>
+        </div>
+        <div class="acts">
+          <button class="ghost" @click="orgOpen = false">取消</button>
+          <button class="ghost" :disabled="orgBusy" @click="undoOrganize">撤销上次整理</button>
+          <button class="primary" :disabled="orgBusy || !orgPreview?.moves?.length" @click="applyOrganize">
+            {{ orgBusy ? '处理中…' : '开始整理' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
   </main>
 </template>
 

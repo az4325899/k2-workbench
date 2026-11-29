@@ -154,6 +154,9 @@ export const api = {
   exportBatch: (id: number) => j<any>('/api/batch/export?id=' + id),
   deleteBatch: (id: number, mode: 'keep' | 'files' = 'keep') => j('/api/batch/delete', { id, mode }),
   deleteBatches: (ids: number[], mode: 'keep' | 'files' = 'keep') => j<{ deleted: number[]; blocked: any[] }>('/api/batch/delete_bulk', { ids, mode }),
+  loraOrganizePreview: () => j<{ root: string; groups: Record<string, number>; moves: any[]; unknown: string[] }>('/api/lora/organize'),
+  loraOrganizeApply: () => j<{ moved: number; skipped: number; note?: string }>('/api/lora/organize/apply', {}),
+  loraOrganizeUndo: () => j<{ restored: number; failed: number }>('/api/lora/organize/undo', {}),
   metaFromFile: async (file: File, apply = false, batch = 0, scope = 'batch') => {
     const fd = new FormData()
     fd.append('file', file)
