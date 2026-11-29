@@ -176,6 +176,24 @@ async function unlock(k: string) {
     say(`已恢复 ${k} 的继承`)
   } catch (e: any) { say('恢复失败：' + e.message) }
 }
+const loraModeView = computed(() => {
+  const m = String(eff('loraMode') || 'none')
+  return m === 'custom_pool' ? 'random' : m   // 旧数据兼容：自选池已并入随机
+})
+const legacyPool = computed(() =>
+  String(eff('loraMode')) === 'custom_pool' || String(eff('loraPool')) === 'custom')
+const legacyPicks = computed(() => ((eff('loraPicks') || []) as string[]))
+async function migrateLegacyPool() {
+  const picks = legacyPicks.value
+  if (!picks.length) { await put('loraMode', 'none'); say('自选清单为空，已切到「无」'); return }
+  const cur = ((eff('loraFixed') || []) as any[]).slice()
+  const has = new Set(cur.map((x: any) => x.name))
+  const next = cur.concat(picks.filter(n => !has.has(n)).map(n => ({ name: n, weight: 0.6, clipWeight: 0 })))
+  await put('loraFixed', next)
+  await put('loraMode', 'fixed')
+  await put('loraPool', 'all_krea')
+  say(`已把 ${picks.length} 个自选 LoRA 转为固定列表`)
+}
 const loraSummary = computed(() => {
   const m = String(eff('loraMode') || 'none')
   if (m === 'none') return '无'
@@ -381,21 +399,24 @@ async function applyPreset(n: string) {
     <section>
       <div class="grp">LoRA 挂载<span class="gsum mono">{{ loraSummary }}</span><button class="ghost tiny" style="float:right" @click="loraOpen = !loraOpen">{{ loraOpen ? '收起' : '展开' }}</button></div>
       <div class="pad" v-show="loraOpen">
-        <Seg :model-value="eff('loraMode')"
-             :options="[{ v: 'none', t: '无' }, { v: 'fixed', t: '固定' }, { v: 'random', t: '随机' }, { v: 'custom_pool', t: '自选池' }]"
+        <Seg :model-value="loraModeView"
+             :options="[{ v: 'none', t: '无' }, { v: 'fixed', t: '固定' }, { v: 'random', t: '随机' }]"
              @update:model-value="(v: string) => put('loraMode', v)" />
 
+        <div v-if="legacyPool" class="hint" style="margin-top:6px;color:var(--warning)">
+          「自选池」已移除。该批次仍在用自选清单（{{ legacyPicks.length }} 个），
+          <button class="ghost tiny" style="margin-left:2px" @click="migrateLegacyPool">转为固定列表</button>
+        </div>
         <div v-if="eff('loraMode') === 'fixed'" style="margin-top:8px">
           <LoraStack :list="(eff('loraFixed') || []) as any[]"
                      @commit="(v: any[]) => put('loraFixed', v)" @add="S.picker = true" />
         </div>
 
-        <div v-else-if="['random', 'custom_pool'].includes(eff('loraMode'))" style="margin-top:8px">
+        <div v-else-if="['random', 'custom_pool'].includes(String(eff('loraMode')))" style="margin-top:8px">
           <div class="field">
             <label class="lbl">候选池</label>
             <select :value="eff('loraPool')" @change="put('loraPool', ($event.target as HTMLSelectElement).value)">
               <option value="all_krea">全部 Krea LoRA</option>
-              <option value="custom">自选清单</option>
               <option value="category">按分类随机</option>
               <option value="all">全部 LoRA</option>
             </select>

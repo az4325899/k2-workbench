@@ -50,6 +50,13 @@ function remove(i: number) {
   commit(next)
   say('已移除 LoRA')
 }
+function startDrag(i: number, e: DragEvent) {
+  dragIdx.value = i
+  if (e.dataTransfer) {
+    e.dataTransfer.effectAllowed = 'move'
+    e.dataTransfer.setData('text/plain', String(i))
+  }
+}
 function onDrop(i: number) {
   if (dragIdx.value < 0 || dragIdx.value === i) return
   const next = local.value.slice()
@@ -70,13 +77,14 @@ function key(i: number, e: KeyboardEvent) {
   <div class="stack">
     <div v-for="(l, i) in local" :key="l.name" class="lrow"
          :class="{ off: l.on === false, drag: dragIdx === i }"
-         draggable="true" @dragstart="dragIdx = i" @dragover.prevent @drop="onDrop(i)" @dragend="dragIdx = -1">
-      <span class="grip" title="拖拽调整执行顺序">⋮⋮</span>
+         @dragover.prevent @drop="onDrop(i)">
+      <span class="grip" draggable="true" title="拖住这里调整执行顺序"
+            @dragstart="startDrag(i, $event)" @dragend="dragIdx = -1">⋮⋮</span>
       <img v-if="imgOf(l.name)" class="thumb" :src="imgOf(l.name)" alt="" />
       <span v-else class="thumb empty"></span>
 
       <div class="main">
-        <div class="top">
+        <div class="top" draggable="false" @dragstart.stop.prevent>
           <span class="nm" :title="l.name">{{ S.notes[l.name]?.zh || l.name.replace('.safetensors', '') }}</span>
           <button class="ghost tiny" title="恢复推荐权重" @click="resetW(i)">↺</button>
           <input class="w mono" type="number" min="-1" max="3" step="0.01" :value="l.weight"
@@ -86,7 +94,7 @@ function key(i: number, e: KeyboardEvent) {
                   @click="toggleOn(i)"></button>
           <button class="ghost x" title="移除" @click="remove(i)">×</button>
         </div>
-        <div class="slider">
+        <div class="slider" draggable="false" @dragstart.stop.prevent>
           <input type="range" min="0" max="3" step="0.01" :value="l.weight" :disabled="l.on === false"
                  @input="setW(i, +($event.target as HTMLInputElement).value)" @change="commitW" />
         </div>
@@ -118,7 +126,10 @@ function key(i: number, e: KeyboardEvent) {
 .lrow:hover{border-color:var(--border-selected)}
 .lrow.off{opacity:.5}
 .lrow.drag{outline:1px dashed var(--accent)}
-.grip{cursor:grab;color:var(--text-group);font-size:10px;line-height:1;letter-spacing:-1px;user-select:none;padding-top:6px}
+.grip{cursor:grab;color:var(--text-group);font-size:11px;line-height:1;letter-spacing:-1px;user-select:none;
+  padding:2px 1px 2px 0;border-radius:2px;touch-action:none}
+.grip:hover{color:var(--text-primary);background:var(--bg-hover)}
+.grip:active{cursor:grabbing}
 .thumb{width:24px;height:24px;object-fit:cover;border-radius:2px;background:#000;display:block;margin-top:2px}
 .thumb.empty{background:var(--bg-input);box-shadow:inset 0 0 0 1px var(--border-default)}
 .main{min-width:0;display:flex;flex-direction:column;gap:4px}
