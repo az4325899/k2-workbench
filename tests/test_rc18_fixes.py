@@ -291,3 +291,39 @@ def test_comfy_launch_routes(monkeypatch):
     assert st["alive"] is True and "dir" in st and "args" in st
     r = c.post("/api/comfy/start").json()
     assert r["ok"] and r["already"]
+
+
+# ---------------------------------------------------------------- 直出大图模式（upMode）
+def _snap(mode, up=2, up_steps=8):
+    return {"unet": "krea2_turbo_int8_convrot.safetensors", "clip": "c.safetensors",
+            "vae": "v.safetensors", "clipType": "krea2", "steps": 8, "cfg": 1.0,
+            "sampler": "er_sde", "scheduler": "simple", "denoise": 1.0,
+            "up": up, "upMode": mode, "upSteps": up_steps, "upDen": 0.42}
+
+
+def test_direct_mode_generates_at_final_size_without_upscale_nodes():
+    """direct：EmptyLatentImage 直接用最终尺寸，不插入放大与二次采样。"""
+    wf = core.build_workflow(_snap("direct"), "p", "", 7, 640, 960, 1280, 1920, [], "t")
+    assert (wf["6"]["inputs"]["width"], wf["6"]["inputs"]["height"]) == (1280, 1920)
+    types = [v["class_type"] for v in wf.values()]
+    assert "LatentUpscaleBy" not in types
+    assert "VAEDecodeTiled" not in types
+    assert types.count("KSampler") == 1
+    assert wf["9"]["inputs"]["images"] == ["8", 0]
+    assert all(v["inputs"].get("width", 1280) == 1280 for v in wf.values())
+
+
+def test_latent_mode_keeps_two_stage_graph():
+    """latent：基图尺寸不变，二阶段节点齐全（默认行为不能被改坏）。"""
+    wf = core.build_workflow(_snap("latent"), "p", "", 7, 640, 960, 1280, 1920, [], "t")
+    assert (wf["6"]["inputs"]["width"], wf["6"]["inputs"]["height"]) == (640, 960)
+    types = [v["class_type"] for v in wf.values()]
+    assert "LatentUpscaleBy" in types and "VAEDecodeTiled" in types
+    assert types.count("KSampler") == 2
+    assert wf["9"]["inputs"]["images"] == ["14", 0]
+
+
+def test_direct_mode_skips_upscale_step_rule():
+    """direct 不走二阶段采样，就不该被「二段步数 < 4」拦住。"""
+    assert core.validate_upscale(_snap("direct", up_steps=1)) == []
+    assert core.validate_upscale(_snap("latent", up_steps=1))  # latent 仍要报

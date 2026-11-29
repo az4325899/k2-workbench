@@ -234,6 +234,16 @@ async function applyPreset(n: string) {
                :options="[{ v: '1', t: '×1' }, { v: '1.5', t: '×1.5' }, { v: '2', t: '×2' }, { v: '3', t: '×3' }]"
                @update:model-value="(v: string) => put('up', +v)" />
         </div>
+        <div style="margin-top:8px">
+          <Seg :model-value="String(eff('upMode') || 'latent')"
+               :options="[{ v: 'latent', t: '缩放重绘' }, { v: 'direct', t: '直出大图' }]"
+               @update:model-value="(v: string) => put('upMode', v)" />
+        </div>
+        <div class="hint" style="margin-top:6px">
+          {{ String(eff('upMode') || 'latent') === 'direct'
+            ? '按最终尺寸一次生成（单阶段），画质最好；耗时约为基图的 2–3 倍'
+            : '先 latent 放大再低 denoise 重绘，保持构图；denoise 越高噪点越多' }}
+        </div>
         <div class="readout" style="margin-top:8px">
           <span>基础 <b class="mono">{{ sizePlan.w }}×{{ sizePlan.h }}</b></span>
           <span>×{{ sizePlan.up }}</span>
@@ -287,7 +297,7 @@ async function applyPreset(n: string) {
       </div>
     </section>
 
-    <section>
+    <section v-if="String(eff('upMode') || 'latent') !== 'direct'">
       <div class="grp">二阶段放大</div>
       <div class="pad">
         <div class="two">

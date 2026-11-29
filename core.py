@@ -67,6 +67,7 @@ DEFAULTS = {
     "upSteps": 8,
     "upDen": 0.42,
     "upMax": 2816,
+    "upMode": "latent",      # latent=latent 放大后二次采样重绘 | direct=按放大后的尺寸直出（单阶段）
     "pxScale": 1.0,
     "pre": "",
     "post": "",
@@ -1127,6 +1128,9 @@ def build_workflow(snap: dict, prompt: str, neg: str, seed: int, w: int, h: int,
                    fw: int, fh: int, loras: list[dict], prefix: str) -> dict:
     unet = snap.get("unet")
     is_gguf = str(unet).lower().endswith(".gguf")
+    # direct：一次性按放大后的尺寸生成，不插入 latent 放大与二次采样
+    direct = str(snap.get("upMode") or "latent").lower() == "direct"
+    lw, lh = (fw, fh) if direct else (w, h)
     g = {
         "1": {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": unet}} if is_gguf
         else {"class_type": "UNETLoader", "inputs": {"unet_name": unet, "weight_dtype": "default"}},
@@ -1135,7 +1139,7 @@ def build_workflow(snap: dict, prompt: str, neg: str, seed: int, w: int, h: int,
         "4": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": prompt}},
         "5": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": neg}} if float(snap.get("cfg") or 1) > 1.01
         else {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["4", 0]}},
-        "6": {"class_type": "EmptyLatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}},
+        "6": {"class_type": "EmptyLatentImage", "inputs": {"width": lw, "height": lh, "batch_size": 1}},
         "7": {"class_type": "KSampler", "inputs": {
             "model": ["1", 0], "positive": ["4", 0], "negative": ["5", 0], "latent_image": ["6", 0],
             "seed": seed, "steps": int(snap.get("steps", 8)), "cfg": float(snap.get("cfg", 1.0)),
@@ -1164,7 +1168,7 @@ def build_workflow(snap: dict, prompt: str, neg: str, seed: int, w: int, h: int,
         g["5"]["inputs"]["clip"] = co
     g["7"]["inputs"]["model"] = mo
 
-    up = float(snap.get("up") or 1)
+    up = 0.0 if direct else float(snap.get("up") or 1)
     if up > 1:
         g["12"] = {"class_type": "LatentUpscaleBy", "inputs": {
             "samples": ["7", 0], "upscale_method": "nearest-exact",
@@ -1269,7 +1273,7 @@ def validate_upscale(s: dict) -> list[str]:
         us = int(s.get("upSteps") or 0)
     except Exception:
         return errs
-    if up > 1.001 and us < MIN_UP_STEPS:
+    if up > 1.001 and us < MIN_UP_STEPS and str(s.get("upMode") or "latent").lower() != "direct":
         errs.append(f"二阶段放大 ×{up} 但步数只有 {us}（最少 {MIN_UP_STEPS}）："
                     f"1–3 步会在放大后留下网格纹与涂抹，请在「二段」里把步数调到 8")
     if up > 1.001:
