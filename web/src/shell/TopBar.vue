@@ -95,5 +95,6 @@ async function startComfy() {
 .prog.live{color:var(--accent);border-color:rgba(210,245,120,.35)}
 .prog.live i{background:var(--accent)}
 .prog .bar{width:54px;height:3px;background:rgba(255,255,255,.1);border-radius:2px;overflow:hidden}
-.prog .bar b{display:block;height:100%;background:var(--accent);transition:width .3s}
+.prog .bar b{display:block;height:100%;background:rgba(255,255,255,.26);transition:width .3s}
+.prog.live .bar b{background:var(--accent)}
 </style>

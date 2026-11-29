@@ -169,7 +169,7 @@ async function caps(force: number) {
 
         <section>
           <div class="grp">断点续跑</div>
-          <label class="lbl">
+          <label class="lbl chk">
             <input type="checkbox" :checked="s.skipExisting !== false"
                    @change="w('skipExisting', ($event.target as HTMLInputElement).checked)" />
             跳过输出目录里已出过的图
@@ -263,6 +263,7 @@ async function caps(force: number) {
 </template>
 
 <style scoped>
+.lbl.chk{display:inline-flex;align-items:center;gap:6px;width:auto;cursor:pointer;margin:2px 0 4px}
 .mask{position:fixed;inset:0;background:rgba(6,6,7,.6);z-index:90;display:flex;align-items:center;justify-content:center}
 .panel{width:min(560px,92vw);max-height:80vh;background:var(--bg-surface);border:1px solid var(--border-default);
   border-radius:var(--r-lg);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 24px 60px #000b}

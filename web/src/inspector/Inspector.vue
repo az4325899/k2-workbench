@@ -20,6 +20,8 @@ const wfOpen = ref(false)
 const advOpen = ref(false)
 const loraOpen = ref(false)
 const twoOpen = ref(false)
+const modelOpen = ref(false)
+const postOpen = ref(false)
 const eff = (k: string) => {
   const d = S.scopeData
   if (d && d.effective && k in d.effective) return d.effective[k]
@@ -176,7 +178,12 @@ async function applyPreset(n: string) {
 <template>
   <aside class="insp scroll">
     <div class="scopebar">
-      <Seg :model-value="S.scope" :options="scopeOpts" @update:model-value="setScope" />
+      <div class="presets">
+        <button class="ghost tiny" title="少步数、单阶段" @click="applyPreset('speed')">速度</button>
+        <button class="ghost tiny" title="8 步 + 二阶段" @click="applyPreset('balanced')">均衡</button>
+        <button class="ghost tiny" title="12 步 + 直出大图" @click="applyPreset('quality')">画质</button>
+      </div>
+      <Seg class="scopeseg" :model-value="S.scope" :options="scopeOpts" @update:model-value="setScope" />
     </div>
     <div class="scopehint mono">
       {{ S.scope === 'global' ? '作用于所有批次 · 默认值'
@@ -194,7 +201,11 @@ async function applyPreset(n: string) {
                         :labels="KNOWN" @update:model-value="(v: string) => put('unet', v)" />
           <span class="hint mono">{{ eff('unet') }}</span>
         </div>
-        <div class="field" style="margin-top:10px">
+        <button class="ghost tiny" style="margin-top:8px" @click="modelOpen = !modelOpen">
+          {{ modelOpen ? '收起编码器与 VAE' : '编码器与 VAE' }}
+        </button>
+        <template v-if="modelOpen">
+        <div class="field" style="margin-top:8px">
           <label class="lbl">CLIP</label>
           <SearchSelect :model-value="String(eff('clip') || '')" :options="S.models.clip" ckey="clip"
                         :labels="KNOWN" @update:model-value="(v: string) => put('clip', v)" />
@@ -203,11 +214,12 @@ async function applyPreset(n: string) {
           <button class="ghost tiny" @click="wfOpen = true">读取工作流…</button>
           <span class="hint">从 ComfyUI 工作流提取参数</span>
         </div>
-        <div class="field" style="margin-top:10px">
+        <div class="field" style="margin-top:8px">
           <label class="lbl">VAE</label>
           <SearchSelect :model-value="String(eff('vae') || '')" :options="S.models.vae" ckey="vae"
                         :labels="KNOWN" @update:model-value="(v: string) => put('vae', v)" />
         </div>
+        </template>
       </div>
     </section>
 
@@ -233,16 +245,14 @@ async function applyPreset(n: string) {
         </div>
         <div class="segline" v-if="upModeNow !== 'direct'">
           <Seg :model-value="String(upNum)"
-               :options="[{ v: '1', t: '×1' }, { v: '1.5', t: '×1.5' }, { v: '2', t: '×2' }, { v: '3', t: '×3' }]"
+               :options="[{ v: '1.5', t: '×1.5' }, { v: '2', t: '×2' }, { v: '3', t: '×3' }]"
                @update:model-value="(v: string) => put('up', +v)" />
         </div>
-        <div class="readout" style="margin-top:8px">
-          <span>输出 <b class="mono">{{ plan.fw }}×{{ plan.fh }}</b></span>
-          <span class="mono">{{ plan.mp.toFixed(2) }} MP</span>
-        </div>
-        <div class="readout" style="margin-top:6px" v-if="!plan.direct && plan.up > 1.01">
-          <span>先出 <b class="mono">{{ plan.bw }}×{{ plan.bh }}</b></span>
-          <span class="mono">再放大 ×{{ plan.up }}</span>
+        <div class="readout planline" style="margin-top:8px">
+          <span class="mono dim">{{ plan.bw }}×{{ plan.bh }} →</span>
+          <b class="mono">{{ plan.fw }}×{{ plan.fh }}</b>
+          <span class="mono dim">{{ plan.mp.toFixed(2) }} MP</span>
+          <span v-if="!plan.direct && plan.up > 1.01" class="mono dim">×{{ plan.up }}</span>
         </div>
         <div class="hint" style="margin-top:6px">
           {{ plan.direct
@@ -371,8 +381,8 @@ async function applyPreset(n: string) {
     </section>
 
     <section>
-      <div class="grp">后处理</div>
-      <div class="pad">
+      <div class="grp">后处理<button class="ghost tiny" style="float:right" @click="postOpen = !postOpen">{{ postOpen ? '收起' : '展开' }}</button></div>
+      <div class="pad" v-show="postOpen">
         <ParamField :model-value="Number(eff('sharpen') ?? 30)"
                     :cfg="sharpenCfg"
                     label="锐化" unit="%" @update:model-value="(v: number) => put('sharpen', v)" />
@@ -384,11 +394,6 @@ async function applyPreset(n: string) {
       <div class="grp">输出</div>
       <div class="pad">
         <input :value="eff('outDir')" @change="put('outDir', ($event.target as HTMLInputElement).value)" />
-        <div class="row" style="margin-top:8px;gap:4px">
-          <button style="flex:1" @click="applyPreset('speed')">速度</button>
-          <button style="flex:1" @click="applyPreset('balanced')">均衡</button>
-          <button style="flex:1" @click="applyPreset('quality')">画质</button>
-        </div>
       </div>
     </section>
 
@@ -397,7 +402,9 @@ async function applyPreset(n: string) {
     <div class="genbar">
       <div class="est"><span class="mono">待生成</span><b class="mono">{{ est }}</b><span class="mono">张</span></div>
       <button class="ghost" title="刷新" @click="refresh()">↻</button>
-      <button class="primary" style="flex:1" @click="gen">开始生成</button>
+      <button class="ghost" style="flex:1" :disabled="est === 0" :title="est === 0 ? '当前没有待生成的任务' : '运行队列中待生成的任务'" @click="gen">
+        运行队列{{ est ? ' (' + est + ')' : '' }}
+      </button>
     </div>
   </aside>
 </template>
@@ -405,7 +412,9 @@ async function applyPreset(n: string) {
 <style scoped>
 .insp{grid-row:2;width:100%;min-width:0;background:var(--bg-surface);border-left:1px solid var(--border-subtle);
   display:flex;flex-direction:column;overflow:auto}
-.scopebar{padding:10px 12px 6px}
+.scopebar{display:flex;align-items:center;gap:8px;padding:8px 12px 6px}
+.presets{display:flex;gap:2px;flex:none}
+.scopeseg{flex:1;min-width:0}
 .scopehint{padding:0 12px 8px;color:var(--text-group);font-size:10.5px;border-bottom:1px solid var(--border-subtle)}
 .scopehint .mixed{color:var(--warning)}
 section{border-bottom:1px solid var(--border-subtle)}
@@ -418,6 +427,8 @@ section{border-bottom:1px solid var(--border-subtle)}
 .readout{display:flex;justify-content:space-between;font-size:11px;color:var(--text-group);
   padding:5px 8px;background:var(--bg-input);border:1px solid var(--border-subtle);border-radius:var(--r-sm)}
 .readout b{color:var(--text-primary)}
+.planline{gap:6px;align-items:baseline;justify-content:flex-start}
+.planline b{font-size:12px}
 .ratios{display:grid;grid-template-columns:repeat(6,1fr);gap:3px}
 .ratios button{padding:4px 0;font-size:11px;background:var(--bg-input);border:1px solid var(--border-default);
   box-shadow:none;color:var(--text-secondary);border-radius:3px}

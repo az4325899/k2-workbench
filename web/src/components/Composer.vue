@@ -6,7 +6,7 @@ import { api } from '../api'
 
 const open = ref(localStorage.getItem('ks_composerOpen') !== '0')
 const negOpen = ref(false)
-const height = ref(Number(localStorage.getItem('ks_composerH') || 300))
+const height = ref(Math.min(460, Math.max(110, Number(localStorage.getItem('ks_composerH') || 156))))
 const prompt = ref('')
 const neg = ref('')
 const count = ref(1)
@@ -30,7 +30,6 @@ function fill(text: string, negative: string, origin: any) {
   source.value = origin
   return true
 }
-defineExpose({ fill })
 
 const draftKey = () => 'ks_draft_' + S.batch
 function loadDraft() {
@@ -46,13 +45,12 @@ watch([prompt, neg, count, source], () => {
 })
 watch(open, v => localStorage.setItem('ks_composerOpen', v ? '1' : '0'))
 
-const ratios = ['2:3', '3:4', '4:5', '1:1', '16:9', '9:16']
 
 function dragHeight(e: PointerEvent) {
   const y0 = e.clientY
   const h0 = height.value
   const move = (ev: PointerEvent) => {
-    height.value = Math.min(760, Math.max(120, h0 - (ev.clientY - y0)))
+    height.value = Math.min(460, Math.max(110, h0 - (ev.clientY - y0)))
     localStorage.setItem('ks_composerH', String(height.value))
   }
   const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up) }
@@ -64,7 +62,9 @@ async function generate() {
   if (!prompt.value.trim()) return say('先写提示词')
   busy.value = true
   try {
-    const r = await api.compose(S.batch, prompt.value, neg.value, count.value, ratio.value, 'batch', source.value)
+    const scope = S.scope === 'task' && !S.selTasks.size ? 'batch' : S.scope
+    const ids = scope === 'task' ? [...S.selTasks] : []
+    const r = await api.compose(S.batch, prompt.value, neg.value, count.value, ratio.value, scope, source.value, ids)
     say(r.appended ? `已追加 ${r.count} 个任务（当前生成不中断）` : `已创建 ${r.count} 个任务并开始生成`)
     if (r.warn) say('注意：' + r.warn)
     await refresh()
@@ -91,12 +91,13 @@ function useHistory() {
     say('已填入该作品的原始提示词')
   })
 }
+defineExpose({ fill, copyPrompt, clearAll, useHistory, openModal: () => (modal.value = true) })
 </script>
 
 <template>
   <div class="comp" :style="{ height: open ? height + 'px' : '38px' }">
     <div v-if="open" class="grip" title="拖动调整编辑器高度" @pointerdown="dragHeight"></div>
-    <div class="hd">
+    <div v-if="!hideTools" class="hd">
       <button class="ghost tiny" :title="open ? '折叠' : '展开'" @click="open = !open">
         {{ open ? '▾' : '▸' }}
       </button>
@@ -116,7 +117,7 @@ function useHistory() {
 
     <div v-if="open" class="body">
       <textarea v-model="prompt" class="ta mono" placeholder="输入正向提示词，Ctrl+Enter 生成"
-                @keydown.ctrl.enter.prevent="generate"></textarea>
+                @keydown.ctrl.enter.prevent.stop="generate"></textarea>
       <div v-if="negOpen" class="negrow">
         <textarea v-model="neg" class="ta neg mono" placeholder="反向提示词（可留空，使用默认）" rows="2"></textarea>
       </div>
@@ -124,12 +125,6 @@ function useHistory() {
         <button class="ghost tiny" @click="negOpen = !negOpen">{{ negOpen ? '收起反向' : '反向提示词' }}</button>
         <label class="num">张数
           <input v-model.number="count" type="number" min="1" max="32" class="mono" style="width:52px" />
-        </label>
-        <label class="num">比例
-          <select v-model="ratio" class="mono" style="width:76px">
-            <option value="">默认</option>
-            <option v-for="r in ratios" :key="r" :value="r">{{ r }}</option>
-          </select>
         </label>
         <div class="grow"></div>
         <button class="primary" :disabled="busy" @click="generate">
@@ -150,7 +145,7 @@ function useHistory() {
 </template>
 
 <style scoped>
-.comp{position:relative;border-top:1px solid var(--border-subtle);background:var(--bg-surface);
+.comp{position:relative;border:1px solid var(--border-subtle);border-radius:var(--r-md);background:var(--bg-surface);
   display:flex;flex-direction:column;min-height:38px;flex:0 0 auto}
 .grip{position:absolute;top:-3px;left:0;right:0;height:6px;cursor:ns-resize;z-index:2}
 .grip:hover{background:rgba(210,245,120,.18)}

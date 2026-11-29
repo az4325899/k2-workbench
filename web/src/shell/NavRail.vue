@@ -12,7 +12,7 @@ const items = [
   { k: 'matrix', n: 'matrix', t: '风格实验室' },
   { k: 'queue', n: 'queue', t: '任务中心' },
 ]
-const open = ref(localStorage.getItem('ks_navOpen') !== '0')
+const open = ref(localStorage.getItem('ks_navOpen') === '1')
 const width = ref(Number(localStorage.getItem('ks_navW') || 176))
 
 const w = computed(() => (open.value ? width.value : 54))

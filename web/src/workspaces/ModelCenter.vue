@@ -729,7 +729,10 @@ watch(period, () => search(true))
 .explore{display:flex;flex-direction:column;min-width:0;min-height:0}
 .filters{display:flex;gap:6px;align-items:center;padding:8px 12px;flex-wrap:nowrap;overflow-x:auto;
   border-bottom:1px solid var(--border-subtle);font-size:11.5px}
+.filters > *{flex:0 0 auto}
 .filters input,.filters select{height:26px;font-size:11.5px;min-width:0}
+.filters input:not([style]){min-width:180px}
+.filters button,.filters label,.filters b,.filters span{white-space:nowrap;flex:0 0 auto}
 .local-body{grid-template-columns:minmax(0,1fr)}
 .local-body.has-detail{grid-template-columns:minmax(0,1fr) clamp(260px,28vw,380px)}
 .local-filters{flex:none;overflow:visible}

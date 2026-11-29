@@ -1,5 +1,5 @@
 <script setup lang="ts">
-// 模型感知的数值控件：常用范围精细滑轨 + 扩展范围 + 精确输入 + 恢复默认
+// 模型感知的数值控件：单击直接输入 / 拖动超过 4px 才改值
 import { computed, ref, watch } from 'vue'
 
 export type ParamCfg = {
@@ -14,6 +14,7 @@ const emit = defineEmits<{ 'update:modelValue': [v: number] }>()
 
 const wide = ref(false)
 const editing = ref(false)
+const hover = ref(false)
 const txt = ref('')
 
 const lo = computed(() => (wide.value || !props.cfg.common ? props.cfg.min : props.cfg.common[0]))
@@ -34,17 +35,29 @@ function clamp(v: number) {
 }
 function set(v: number) { emit('update:modelValue', clamp(v)) }
 
-function drag(e: PointerEvent) {
-  if (props.disabled) return
+/** 按下先不动作；移动超过 4px 才算拖拽，否则抬手进入精确输入 */
+function down(e: PointerEvent) {
+  if (props.disabled || editing.value) return
   const el = e.currentTarget as HTMLElement
   const r = el.getBoundingClientRect()
+  const x0 = e.clientX, y0 = e.clientY
+  let dragging = false
   const apply = (cx: number) => {
     const k = Math.max(0, Math.min(1, (cx - r.left) / (r.width || 1)))
     set(lo.value + k * (hi.value - lo.value))
   }
-  apply(e.clientX)
-  const move = (ev: PointerEvent) => apply(ev.clientX)
-  const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up) }
+  const move = (ev: PointerEvent) => {
+    if (!dragging) {
+      if (Math.abs(ev.clientX - x0) < 4 && Math.abs(ev.clientY - y0) < 4) return
+      dragging = true
+    }
+    apply(ev.clientX)
+  }
+  const up = () => {
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', up)
+    if (!dragging) begin()
+  }
   window.addEventListener('pointermove', move)
   window.addEventListener('pointerup', up)
 }
@@ -60,52 +73,55 @@ function key(e: KeyboardEvent) {
   if (e.key === 'ArrowUp' || e.key === 'ArrowRight') { e.preventDefault(); set(props.modelValue + st) }
   if (e.key === 'ArrowDown' || e.key === 'ArrowLeft') { e.preventDefault(); set(props.modelValue - st) }
   if (e.key === 'Home') { e.preventDefault(); set(props.cfg.def ?? props.cfg.min) }
+  if (e.key === 'Enter') { e.preventDefault(); begin() }
 }
 watch(() => props.modelValue, () => { if (!editing.value) txt.value = String(props.modelValue) })
 </script>
 
 <template>
-  <div class="pf" :class="{ off: disabled }">
+  <div class="pf" :class="{ off: disabled }" @mouseenter="hover = true" @mouseleave="hover = false">
     <label class="lbl">
       <span>{{ label }}</span>
-      <span v-if="cfg.recommended !== undefined" class="rec mono">推荐 {{ cfg.recommended }}</span>
+      <span class="tools">
+        <template v-if="hover">
+          <button v-if="cfg.common" class="ghost tiny" :class="{ on: wide }" @click="wide = !wide">{{ wide ? '常用' : '扩展' }}</button>
+          <button class="ghost tiny" @click="reset">默认</button>
+        </template>
+        <span v-else-if="cfg.recommended !== undefined" class="rec mono">推荐 {{ cfg.recommended }}</span>
+        <span v-else-if="outOfCommon" class="warn mono">超范围</span>
+      </span>
     </label>
 
-    <div class="track" tabindex="0" @pointerdown="drag" @keydown="key" @dblclick="begin">
+    <div class="track" tabindex="0" @pointerdown="down" @keydown="key">
       <i class="fill" :style="{ width: pct + '%' }"></i>
       <i v-if="cfg.common" class="mark" :style="{ left: ((cfg.recommended as number) !== undefined ? ((Number(cfg.recommended) - lo) / (hi - lo) * 100) : 0) + '%' }"></i>
       <input v-if="editing" class="num mono" v-model="txt" @blur="commit" @keyup.enter="commit"
-             @keydown.esc="editing = false" autofocus />
+             @keydown.esc="editing = false" @keydown.stop autofocus />
       <span v-else class="val mono">{{ modelValue }}<i v-if="unit">{{ unit }}</i></span>
-    </div>
-
-    <div class="under">
-      <span class="mono range">{{ lo }}–{{ hi }}</span>
-      <span v-if="outOfCommon" class="mono warn">超出常用范围</span>
-      <button class="ghost tiny" :class="{ on: wide }" @click="wide = !wide">{{ wide ? '常用' : '扩展' }}</button>
-      <button class="ghost tiny" @click="reset">默认</button>
     </div>
   </div>
 </template>
 
 <style scoped>
 .pf{display:flex;flex-direction:column;gap:4px}
-.lbl{display:flex;justify-content:space-between;align-items:baseline;font-size:12px;color:var(--text-secondary)}
+.lbl{display:flex;justify-content:space-between;align-items:baseline;gap:6px;font-size:12px;color:var(--text-secondary);
+  min-height:16px}
 .rec{font-size:10px;color:var(--text-group)}
+.warn{font-size:10px;color:var(--warning)}
+.tools{display:flex;gap:2px;flex:none}
 .track{position:relative;height:28px;background:var(--bg-input);border:1px solid var(--border-default);
   border-radius:var(--r-sm);display:flex;align-items:center;justify-content:flex-end;padding:0 8px;
   cursor:ew-resize;overflow:hidden;box-shadow:var(--highlight-top);outline:none}
-.track:focus-visible{border-color:var(--accent)}
-.fill{position:absolute;left:0;top:0;bottom:0;background:linear-gradient(90deg,rgba(210,245,120,.10),rgba(210,245,120,.22));
-  border-right:1px solid rgba(210,245,120,.55);transition:width 80ms linear}
+.track:focus-visible{border-color:var(--border-selected)}
+.fill{position:absolute;left:0;top:0;bottom:0;background:rgba(255,255,255,.10);
+  border-right:1px solid rgba(255,255,255,.32);transition:width 80ms linear}
 .mark{position:absolute;top:0;bottom:0;width:1px;background:rgba(255,255,255,.18)}
 .val{position:relative;color:var(--text-primary);font-size:12px}
 .val i{color:var(--text-group);font-style:normal;margin-left:2px}
 .num{position:absolute;inset:1px;width:auto;text-align:right;border:0;background:var(--bg-elevated);padding:0 8px}
-.under{display:flex;align-items:center;gap:6px;font-size:10px;color:var(--text-group)}
-.range{margin-right:auto}
-.warn{color:var(--warning)}
-.tiny{padding:0 5px;font-size:10px;line-height:16px;background:transparent;border-color:var(--border-subtle);box-shadow:none}
-.tiny.on{color:var(--accent);border-color:rgba(210,245,120,.4)}
+.tiny{padding:0 5px;font-size:10px;line-height:15px;background:transparent;border-color:transparent;box-shadow:none;
+  color:var(--text-group)}
+.tiny:hover{color:var(--text-primary);background:var(--bg-hover)}
+.tiny.on{color:var(--accent)}
 .off{opacity:.5;pointer-events:none}
 </style>

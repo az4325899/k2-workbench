@@ -103,21 +103,24 @@ function applyHandoff() {
 <template>
   <main class="wb">
     <header class="wbh">
-      <b class="ttl">创作工作台</b>
-      <span class="wchip mono">{{ S.batches.find(b => b.id === S.batch)?.name || '未选择批次' }}</span>
-      <span class="wchip mono">{{ S.scope === 'global' ? '全局参数' : S.scope === 'batch' ? '批次参数' : '任务参数' }}</span>
-      <span class="state" :class="{ live: running }"><i></i>{{ modeLabel }}</span>
-      <span v-if="S.stat.total" class="mono dim">{{ S.stat.done }}/{{ S.stat.total }} · {{ progress }}%</span>
-      <span v-if="pending" class="mono dim">待生成 {{ pending }}</span>
+      <button class="ghost" title="聚焦提示词编辑器" @click="focusPrompt"><Icon n="edit" :s="14" /> 自由创作</button>
+      <button class="ghost" @click="openPanel('ai')">AI 灵感抽卡</button>
+      <button class="ghost" @click="openPanel('draw')">标签超市</button>
+      <button class="ghost" @click="openPanel('recipe')">创作配方</button>
+      <button class="ghost" title="批量导入" @click="S.drawer = 'import'"><Icon n="upload" :s="14" /> 导入</button>
+      <span class="vsep"></span>
+      <button class="ghost" title="用选中作品填入" @click="composer?.useHistory()">用历史</button>
+      <button class="ghost" @click="composer?.copyPrompt()">复制</button>
+      <button class="ghost" @click="composer?.clearAll()">清空</button>
+      <button class="ghost" @click="composer?.openModal()">长文本</button>
       <div class="grow"></div>
-      <button class="primary" :disabled="busy || running" title="按当前批次参数开始生成" @click="job('run')">
-        <Icon n="play" :s="14" /> 生成
+      <span v-if="pending" class="mono dim">待生成 {{ pending }}</span>
+      <span v-if="running" class="state live"><i></i>{{ modeLabel }} {{ progress }}%</span>
+      <button v-if="S.stat.mode !== 'paused'" :disabled="S.stat.mode !== 'running'" title="暂停" @click="job('pause')">
+        <Icon n="pause" :s="14" />
       </button>
-      <button v-if="S.stat.mode !== 'paused'" :disabled="S.stat.mode !== 'running'" @click="job('pause')">
-        <Icon n="pause" :s="14" /> 暂停
-      </button>
-      <button v-else @click="job('resume')"><Icon n="play" :s="14" /> 继续</button>
-      <button :disabled="S.stat.mode === 'idle'" @click="job('stop')"><Icon n="stop" :s="14" /> 停止</button>
+      <button v-else title="继续" @click="job('resume')"><Icon n="play" :s="14" /></button>
+      <button :disabled="S.stat.mode === 'idle'" title="停止" @click="job('stop')"><Icon n="stop" :s="14" /></button>
     </header>
 
     <div v-if="S.handoff" class="handoff">
@@ -128,20 +131,6 @@ function applyHandoff() {
       <button class="ghost tiny" @click="S.handoff = null">丢弃</button>
       <button class="primary tiny" @click="applyHandoff">填入编辑器</button>
     </div>
-
-    <div class="entries">
-      <button class="ghost" title="聚焦提示词编辑器" @click="focusPrompt"><Icon n="edit" :s="14" /> 自由创作</button>
-      <button @click="openPanel('ai')">AI 灵感抽卡</button>
-      <button class="ghost" @click="openPanel('draw')">标签超市</button>
-      <button class="ghost" @click="openPanel('recipe')">创作配方</button>
-      <button class="ghost" @click="S.drawer = 'import'"><Icon n="upload" :s="14" /> 批量导入</button>
-      <div class="grow"></div>
-      <span class="mono dim">生成参数在右侧检查器；预设与作用域同处</span>
-    </div>
-
-    <section class="editor">
-      <Composer ref="composer" hide-tools :class="{ big: true }" @inspire="onInspire" />
-    </section>
 
     <section class="results" :class="{ shut: !previewOpen }">
       <div class="rh" @click="previewOpen = !previewOpen">
@@ -168,13 +157,17 @@ function applyHandoff() {
       </div>
     </section>
 
+    <section class="editor">
+      <Composer ref="composer" hide-tools :class="{ big: true }" @inspire="onInspire" />
+    </section>
+
     <InspirationDrawer ref="creation" @fill="onFill" />
   </main>
 </template>
 
 <style scoped>
 .wb{grid-row:2;display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--bg-canvas)}
-.wbh{display:flex;align-items:center;gap:8px;padding:6px 12px;background:var(--bg-surface);
+.wbh{display:flex;align-items:center;gap:2px;height:36px;padding:0 10px;background:var(--bg-surface);
   border-bottom:1px solid var(--border-subtle);flex:0 0 auto;flex-wrap:nowrap;overflow-x:auto;white-space:nowrap}
 .wbh > *{flex-shrink:0}
 .ttl{font-size:12.5px;letter-spacing:.02em}
@@ -184,7 +177,8 @@ function applyHandoff() {
 .state i{width:6px;height:6px;border-radius:50%;background:var(--text-group)}
 .state.live{color:var(--accent)}
 .state.live i{background:var(--accent)}
-.wbh button{font-size:11.5px;padding:3px 9px}
+.wbh button{font-size:11.5px;padding:3px 8px}
+.wbh .vsep{width:1px;height:16px;background:var(--border-subtle);margin:0 6px}
 .handoff{display:flex;align-items:center;gap:8px;padding:5px 12px;background:rgba(210,245,120,.05);
   border-bottom:1px solid rgba(210,245,120,.22);font-size:11.5px;flex:0 0 auto}
 .handoff b{color:var(--accent);font-weight:600}
@@ -193,19 +187,19 @@ function applyHandoff() {
   background:var(--bg-surface);flex:0 0 auto;overflow-x:auto;white-space:nowrap}
 .entries > *{flex-shrink:0}
 .entries button{font-size:11.5px;padding:3px 9px}
-.editor{flex:1;min-height:0;display:flex;flex-direction:column;padding:10px 12px 0}
-.editor :deep(.comp){border:1px solid var(--border-subtle);border-radius:var(--r-md);background:var(--bg-surface);flex:1;min-height:0}
+.editor{flex:0 0 auto;display:flex;flex-direction:column;padding:0 12px 8px;min-height:164px}
+.editor :deep(.comp){flex:0 0 auto;min-height:0}
 .editor :deep(.comp .ta){font-size:13px;line-height:1.6}
-.results{flex:0 0 auto;border-top:1px solid var(--border-subtle);background:var(--bg-surface);
-  display:flex;flex-direction:column;max-height:260px;min-height:0}
-.results.shut{max-height:none}
+.results{flex:1 1 auto;border-bottom:1px solid var(--border-subtle);background:var(--bg-canvas);
+  display:flex;flex-direction:column;min-height:0}
+.results.shut{flex:0 0 auto}
 .rh{display:flex;align-items:center;gap:8px;padding:5px 12px;font-size:11.5px;cursor:pointer;flex:0 0 auto}
 .rh b{font-weight:600;color:var(--text-primary)}
-.rbody{display:flex;gap:10px;padding:0 12px 10px;min-height:0;overflow:hidden}
-.live{flex:0 0 148px;max-height:196px}
+.rbody{display:flex;gap:12px;padding:0 12px 12px;min-height:0;overflow:hidden;flex:1}
+.live{flex:0 0 clamp(180px,22vw,280px);max-height:min(52vh,520px)}
 .thumbs{display:flex;gap:8px;overflow-x:auto;min-width:0;padding-bottom:2px}
 .th{margin:0;flex:0 0 auto;cursor:pointer;background:var(--bg-input);box-shadow:inset 0 0 0 1px rgba(255,255,255,.06)}
-.th img{height:150px;width:auto;display:block;object-fit:contain}
+.th img{height:min(46vh,420px);width:auto;display:block;object-fit:contain}
 .th figcaption{font-size:9.5px;color:var(--text-group);padding:2px 4px;text-align:center}
 .th:hover{box-shadow:inset 0 0 0 1px var(--border-selected)}
 .empty{font-size:11.5px;color:var(--text-group);padding:18px 4px}
