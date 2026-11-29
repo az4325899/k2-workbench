@@ -63,7 +63,8 @@ async function job(kind: 'run' | 'pause' | 'resume' | 'stop') {
 
 /* ---------------- 当前结果预览 ---------------- */
 const results = computed(() => S.images.slice(0, 24))
-const pending = computed(() => S.tasks.filter(t => ['pending', 'draft'].includes(t.status)).length)
+const pending = computed(() => S.tasks.filter(t => t.status === 'pending').length)
+const draftN = computed(() => S.tasks.filter(t => t.status === 'draft').length)
 
 function openInGallery(id: number) {
   S.galleryFocus = id
@@ -114,7 +115,9 @@ function applyHandoff() {
       <button class="ghost" @click="composer?.clearAll()">清空</button>
       <button class="ghost" @click="composer?.openModal()">长文本</button>
       <div class="grow"></div>
-      <span v-if="pending" class="mono dim">待生成 {{ pending }}</span>
+      <button v-if="pending" class="ghost tiny" title="点击开始跑队列里的任务" @click="job('run')">待生成 {{ pending }}</button>
+      <button v-if="draftN" class="ghost tiny draftbtn" title="参数体检未通过的任务，去任务中心查看原因"
+              @click="S.ws = 'queue'">待修正 {{ draftN }}</button>
       <span v-if="running" class="state live"><i></i>{{ modeLabel }} {{ progress }}%</span>
       <button v-if="S.stat.mode !== 'paused'" :disabled="S.stat.mode !== 'running'" title="暂停" @click="job('pause')">
         <Icon n="pause" :s="14" />
@@ -178,6 +181,7 @@ function applyHandoff() {
 .state.live{color:var(--accent)}
 .state.live i{background:var(--accent)}
 .wbh button{font-size:11.5px;padding:3px 8px}
+.wbh .draftbtn{color:var(--warning)}
 .wbh .vsep{width:1px;height:16px;background:var(--border-subtle);margin:0 6px}
 .handoff{display:flex;align-items:center;gap:8px;padding:5px 12px;background:rgba(210,245,120,.05);
   border-bottom:1px solid rgba(210,245,120,.22);font-size:11.5px;flex:0 0 auto}

@@ -208,7 +208,8 @@ const squeezed = computed(() => {
   return hi > 0 && w > 0 && cap > 0 && hi * w > cap + 1e-9
 })
 
-const est = computed(() => S.tasks.filter(t => ['pending', 'draft'].includes(t.status)).length)
+const est = computed(() => S.tasks.filter(t => t.status === 'pending').length)
+const draftN = computed(() => S.tasks.filter(t => t.status === 'draft').length)
 
 async function gen() {
   if (!est.value && !S.selTasks.size) return say('没有待生成的任务')
@@ -477,7 +478,10 @@ async function applyPreset(n: string) {
     <WorkflowPanel v-if="wfOpen" @close="wfOpen = false" />
 
     <div class="genbar">
-      <div class="est"><span class="mono">待生成</span><b class="mono">{{ est }}</b><span class="mono">张</span></div>
+      <div class="est" :class="{ clickable: est > 0 }" :title="est ? '点击开始跑队列里的任务' : ''" @click="est && gen()">
+        <span class="mono">待生成</span><b class="mono">{{ est }}</b><span class="mono">张</span>
+        <span v-if="draftN" class="mono draftn" title="参数体检未通过，去任务中心看原因">待修正 {{ draftN }}</span>
+      </div>
       <button class="ghost" title="刷新" @click="refresh()">↻</button>
       <button class="ghost" style="flex:1" :disabled="est === 0" :title="est === 0 ? '当前没有待生成的任务' : '运行队列中待生成的任务'" @click="gen">
         运行队列{{ est ? ' (' + est + ')' : '' }}
@@ -523,4 +527,6 @@ section{border-bottom:1px solid var(--border-subtle)}
   box-shadow:0 -8px 16px rgba(0,0,0,.25)}
 .est{display:flex;align-items:baseline;gap:5px;color:var(--text-group)}
 .est b{color:var(--text-primary);font-size:15px;font-weight:600}
+.est.clickable{cursor:pointer}
+.est .draftn{margin-left:6px;color:var(--warning);font-size:10.5px}
 </style>
