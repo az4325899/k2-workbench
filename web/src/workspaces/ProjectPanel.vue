@@ -5,6 +5,8 @@ import Icon from '../components/Icon.vue'
 import { S, refresh, say } from '../stores/useApp'
 import { api, type Batch } from '../api'
 
+const props = defineProps<{ mode?: 'batch' | 'filter'; activeId?: number }>()
+const emit = defineEmits<{ pick: [id: number] }>()
 const menu = ref<{ x: number; y: number; b: Batch } | null>(null)
 const sel = ref<Set<number>>(new Set())
 const confirmBox = ref<{ ids: number[]; mode: 'keep' | 'files'; tasks: number; imgs: number } | null>(null)
@@ -17,6 +19,11 @@ function pick(b: Batch, e: MouseEvent) {
     sel.value.has(b.id) ? sel.value.delete(b.id) : sel.value.add(b.id)
     return
   }
+  if (props.mode === 'filter') {
+    sel.value = new Set([b.id])
+    emit('pick', b.id)
+    return
+  }
   S.batch = b.id
   S.selTasks.clear()
   sel.value = new Set([b.id])
@@ -24,7 +31,7 @@ function pick(b: Batch, e: MouseEvent) {
 }
 function ctx(b: Batch, e: MouseEvent) {
   e.preventDefault()
-  if (!sel.value.has(b.id)) { sel.value = new Set([b.id]); S.batch = b.id }
+  if (!sel.value.has(b.id)) { sel.value = new Set([b.id]); if (props.mode !== 'filter') S.batch = b.id }
   menu.value = { x: e.clientX, y: e.clientY, b }
 }
 function closeMenu() { menu.value = null }
@@ -124,7 +131,7 @@ async function add() {
     </div>
 
     <div class="list">
-      <div v-for="b in shown" :key="b.id" class="item" :class="{ on: b.id === S.batch, multi: sel.has(b.id) }"
+      <div v-for="b in shown" :key="b.id" class="item" :class="{ on: b.id === (props.mode === 'filter' ? props.activeId : S.batch), multi: sel.has(b.id) }"
            @click="pick(b, $event)" @contextmenu="ctx(b, $event)">
         <span class="nm">{{ b.name }}<i v-if="(b as any).archived" class="arc">归档</i></span>
         <span class="mono n">{{ b.n_done }}/{{ b.n_tasks }}</span>

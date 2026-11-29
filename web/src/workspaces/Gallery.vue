@@ -5,6 +5,7 @@ import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from
 import Icon from '../components/Icon.vue'
 import Viewer from './Viewer.vue'
 import InspectorDetail from '../inspector/InspectorDetail.vue'
+import ProjectPanel from './ProjectPanel.vue'
 import { S, say, sayAction } from '../stores/useApp'
 import { api, type ImageRow } from '../api'
 
@@ -52,6 +53,8 @@ const sel = reactive<Set<number>>(new Set())
 const focus = ref(0)
 const hoverId = ref(0)
 const moreOpen = ref(false)
+function pickBatch(id: number) { f.batch = id; load(true) }
+function pickAllBatches() { f.batch = 0; load(true) }
 const viewerIdx = ref(-1)
 
 const PAGE = 120
@@ -472,10 +475,6 @@ const ratioOpts = computed(() => {
         <option value="">全部模型（{{ facets.models.length }}）</option>
         <option v-for="m in facets.models" :key="m.v" :value="m.v">{{ shortName(m.v) }} · {{ m.n }}</option>
       </select>
-      <select v-model.number="f.batch" aria-label="批次" class="w160">
-        <option :value="0">全部批次</option>
-        <option v-for="b in S.batches" :key="b.id" :value="b.id">{{ b.name }}</option>
-      </select>
       <span class="vf"></span>
       <select v-model.number="f.rating" aria-label="星级" class="w110">
         <option :value="0">全部星级</option>
@@ -535,7 +534,12 @@ const ratioOpts = computed(() => {
       <button class="tiny ghost" @click="sel.clear()">取消选择</button>
     </div>
 
-    <div class="gbody">
+    <div class="gsplit">
+      <aside class="gproj">
+        <button class="allbtn" :class="{ on: !f.batch }" @click="pickAllBatches">全部批次</button>
+        <ProjectPanel mode="filter" :active-id="f.batch" @pick="pickBatch" />
+      </aside>
+      <div class="gbody">
       <div ref="stageEl" class="gstage scroll" @scroll="onScroll">
         <!-- 瀑布流 -->
         <div v-if="layout === 'masonry'" class="mason" :style="{ columnCount: cols, columnGap: gap + 'px' }">
@@ -589,6 +593,7 @@ const ratioOpts = computed(() => {
         <div class="dresizer" title="拖动调整详情宽度" @pointerdown="addDetailWidth"></div>
         <InspectorDetail embedded />
       </aside>
+      </div>
     </div>
 
     <div v-if="ctx" class="ctxmenu" :style="{ left: ctx.x + 'px', top: ctx.y + 'px' }" @click.stop>
@@ -699,7 +704,14 @@ const ratioOpts = computed(() => {
 .gsel .danger{color:var(--danger);border-color:rgba(215,124,124,.45)}
 .sepv{width:1px;height:14px;background:var(--border-default);flex:0 0 auto}
 
-.gbody{flex:1;display:flex;min-height:0}
+.gsplit{flex:1;display:flex;min-height:0;min-width:0}
+.gproj{flex:0 0 196px;display:flex;flex-direction:column;min-height:0;border-right:1px solid var(--border-subtle);
+  background:var(--bg-surface)}
+.gproj .allbtn{flex:none;margin:8px 8px 4px;padding:4px 8px;font-size:11.5px;background:transparent;
+  border:1px solid var(--border-default);box-shadow:none;color:var(--text-secondary)}
+.gproj .allbtn.on{background:var(--bg-selected);color:var(--text-primary)}
+.gproj :deep(.proj){border-right:0;flex:1;min-height:0}
+.gbody{flex:1;display:flex;min-height:0;min-width:0}
 .gstage{flex:1;min-width:0;padding:14px 16px 28px}
 .grid{display:grid;align-items:start}
 .mason{column-gap:10px}

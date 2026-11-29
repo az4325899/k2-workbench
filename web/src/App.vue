@@ -140,8 +140,6 @@ function startDrag(which: 'left' | 'right', e: PointerEvent) {
   <div class="shell" :class="S.ws">
     <TopBar @import="S.drawer = 'import'" />
     <NavRail />
-    <ProjectPanel v-if="wide && S.ws === 'work'" />
-    <div v-if="wide && S.ws === 'work'" class="rz rz-l" @pointerdown="startDrag('left', $event)"></div>
     <Workbench v-if="S.ws === 'work'" />
     <Gallery v-else-if="S.ws === 'gallery'" />
     <LibraryWorkspace v-else-if="S.ws === 'library'" />
@@ -177,7 +175,7 @@ function startDrag(which: 'left' | 'right', e: PointerEvent) {
   box-shadow:16px 0 40px #000a}
 .panel-drawer :deep(.proj){width:100%;height:100%;border-right:0}
 .shell{height:100vh;display:grid;
-  grid-template-columns:var(--nav-w,176px) var(--left-w,196px) minmax(0,1fr) var(--right-w,320px);
+  grid-template-columns:var(--nav-w,176px) minmax(0,1fr) var(--right-w,320px);
   grid-template-rows:44px minmax(0,1fr) 30px}
 .shell.lora,.shell.queue,.shell.matrix,.shell.gallery,.shell.library{grid-template-columns:var(--nav-w,176px) minmax(0,1fr)}
 @media (max-width:1439px){

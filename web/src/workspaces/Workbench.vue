@@ -6,7 +6,7 @@ import Icon from '../components/Icon.vue'
 import Composer from '../components/Composer.vue'
 import InspirationDrawer from '../components/InspirationDrawer.vue'
 import Viewfinder from '../components/Viewfinder.vue'
-import { S, say, pullState, refresh } from '../stores/useApp'
+import { S, say, pullState, refresh, loadScope } from '../stores/useApp'
 import { api } from '../api'
 import { P } from '../stores/useProgress'
 
@@ -46,6 +46,14 @@ const runningTask = computed(() => {
   return t || { id: 0, name: '正在生成', ratio: '2:3', prompt: '' }
 })
 
+async function switchBatch(id: number) {
+  if (!id || id === S.batch) return
+  S.batch = id
+  localStorage.setItem('ks_batch', String(id))
+  S.selTasks.clear()
+  await refresh()
+  await loadScope()
+}
 async function job(kind: 'run' | 'pause' | 'resume' | 'stop') {
   if (kind === 'run' && busy.value) return
   busy.value = true
@@ -104,6 +112,11 @@ function applyHandoff() {
 <template>
   <main class="wb">
     <header class="wbh">
+      <select class="batchsel" :value="S.batch" title="生成目标批次（批次管理在作品画廊）"
+              @change="switchBatch(+($event.target as HTMLSelectElement).value)">
+        <option v-for="b in S.batches" :key="b.id" :value="b.id">{{ b.name }}</option>
+      </select>
+      <span class="vsep"></span>
       <button class="ghost" title="聚焦提示词编辑器" @click="focusPrompt"><Icon n="edit" :s="14" /> 自由创作</button>
       <button class="ghost" @click="openPanel('ai')">AI 灵感抽卡</button>
       <button class="ghost" @click="openPanel('draw')">标签超市</button>
@@ -182,6 +195,7 @@ function applyHandoff() {
 .state.live i{background:var(--accent)}
 .wbh button{font-size:11.5px;padding:3px 8px}
 .wbh .draftbtn{color:var(--warning)}
+.wbh .batchsel{width:172px;height:24px;font-size:11.5px;padding:0 22px 0 8px;flex:none}
 .wbh .vsep{width:1px;height:16px;background:var(--border-subtle);margin:0 6px}
 .handoff{display:flex;align-items:center;gap:8px;padding:5px 12px;background:rgba(210,245,120,.05);
   border-bottom:1px solid rgba(210,245,120,.22);font-size:11.5px;flex:0 0 auto}
