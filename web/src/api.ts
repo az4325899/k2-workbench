@@ -154,6 +154,16 @@ export const api = {
   exportBatch: (id: number) => j<any>('/api/batch/export?id=' + id),
   deleteBatch: (id: number, mode: 'keep' | 'files' = 'keep') => j('/api/batch/delete', { id, mode }),
   deleteBatches: (ids: number[], mode: 'keep' | 'files' = 'keep') => j<{ deleted: number[]; blocked: any[] }>('/api/batch/delete_bulk', { ids, mode }),
+  metaFromFile: async (file: File, apply = false, batch = 0, scope = 'batch') => {
+    const fd = new FormData()
+    fd.append('file', file)
+    const qs = `?apply=${apply ? 1 : 0}&batch=${batch}&scope=${scope}`
+    const r = await fetch('/api/meta/from-file' + qs, { method: 'POST', body: fd })
+    const d = await r.json().catch(() => ({}))
+    if (!r.ok) throw new Error((d as any).detail || `解析失败（${r.status}）`)
+    return d as { ok: boolean; source: string; patch: Record<string, any>; warn: string[];
+                  applied: boolean; prompt: string; negative: string; size: number[]; seed?: number }
+  },
   pngApply: (meta: any, batch: number, apply: boolean, scope = 'batch') =>
     j<{ patch: Settings; warn: string[]; applied: boolean }>('/api/png/apply', { meta, batch, apply, scope }),
   regenWith: (id: number, batch: number, loras: any[], seed?: number) =>

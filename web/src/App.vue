@@ -85,54 +85,22 @@ async function onDrop(e: DragEvent) {
   e.preventDefault()
   if (!f.name.toLowerCase().endsWith('.png')) return say('只支持拖入 PNG')
   try {
-    const meta = await readKreaMeta(f)
-    if (!meta) return say('这个 PNG 没有 krea_studio 元数据')
-    const r = await api.pngApply(meta, S.batch, true, S.scope === 'global' ? 'global' : 'batch')
-    if (r.warn.length) say('已解析，但存在缺失：' + r.warn.join('；') + '（未自动应用）')
-    else { await loadScope(); say(`已回填 ${Object.keys(r.patch).length} 项参数（seed ${meta.seed ?? '-'}）`) }
+    // 四种来源统一由后端解析：studio / A1111 / ComfyUI / NovelAI
+    const scope = S.scope === 'global' ? 'global' : 'batch'
+    const r = await api.metaFromFile(f, false, S.batch, scope)
+    const label = ({ studio: '本工作台', a1111: 'A1111 / Forge', comfyui: 'ComfyUI', novelai: 'NovelAI' } as any)[r.source] || r.source
+    if (r.warn.length) {
+      say(`识别为 ${label}，但缺少：${r.warn.join('；')}（未自动应用）`)
+      return
+    }
+    const applied = await api.metaFromFile(f, true, S.batch, scope)
+    await loadScope()
+    if (r.prompt) S.handoff = { prompt: r.prompt, neg: r.negative, seed: r.seed ?? null, label: `来自 ${label} 的图` }
+    say(`已回填 ${Object.keys(applied.patch).length} 项参数（${label}，seed ${r.seed ?? '-'}）` +
+        (r.prompt ? '，提示词在顶部交接条' : ''))
   } catch (err: any) { say('回填失败：' + err.message) }
 }
 
-/** 读 PNG 里的 iTXt krea_studio 块（本项目写入时不压缩） */
-function readKreaMeta(file: File): Promise<any | null> {
-  return new Promise((resolve, reject) => {
-    const fr = new FileReader()
-    fr.onerror = () => reject(new Error('读取失败'))
-    fr.onload = () => {
-      try {
-        const buf = new Uint8Array(fr.result as ArrayBuffer)
-        const dv = new DataView(buf.buffer)
-        let off = 8
-        while (off + 8 <= buf.length) {
-          const len = dv.getUint32(off)
-          const type = String.fromCharCode(buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7])
-          const data = buf.subarray(off + 8, off + 8 + len)
-          if (type === 'iTXt') {
-            let p = 0
-            while (p < data.length && data[p] !== 0) p++
-            const key = new TextDecoder().decode(data.subarray(0, p))
-            p += 1
-            const compFlag = data[p]; p += 1
-            p += 1   // compression method，未使用
-            while (p < data.length && data[p] !== 0) p++
-            p += 1
-            while (p < data.length && data[p] !== 0) p++
-            p += 1
-            if (compFlag === 1) return resolve(null)  // 压缩块暂不支持
-            const val = new TextDecoder().decode(data.subarray(p))
-            if (key === 'krea_studio') {
-              const js = JSON.parse(val)
-              return resolve(js.krea_studio || js)
-            }
-          }
-          off += 12 + len
-        }
-        resolve(null)
-      } catch (err) { reject(err) }
-    }
-    fr.readAsArrayBuffer(file)
-  })
-}
 
 const leftW = ref(Number(localStorage.getItem('ks_leftW') || 196))
 const rightW = ref(Number(localStorage.getItem('ks_rightW') || 320))

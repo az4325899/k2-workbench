@@ -23,6 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import core
+import meta_reader
 from core import DB, SCH, notes, lora_lib, parse_prompts, now, jload, LORA_NOTES, SAMPLES
 
 app = FastAPI(title="Krea Studio", version="2.1.0")
@@ -876,6 +877,78 @@ def png_apply(p: dict):
     return {"ok": True, "patch": patch, "warn": warn, "applied": bool(p.get("apply") and not warn)}
 
 
+@app.post("/api/meta/from-file")
+async def meta_from_file(file: UploadFile = File(...), apply: int = 0, batch: int = 0, scope: str = "batch"):
+    """上传一张 PNG，解析 studio / A1111 / ComfyUI / NovelAI 元数据并给出可应用参数。"""
+    import tempfile
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(400, "空文件")
+    up = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "uploads")
+    os.makedirs(up, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(suffix=os.path.splitext(file.filename or "")[1] or ".png", dir=up)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+        fm = meta_reader.read_png_meta(tmp)
+    finally:
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+
+    src = fm.get("source") or "unknown"
+    if src == "unknown":
+        raise HTTPException(400, "这张图没有可识别的生成参数（支持 studio / A1111 / ComfyUI / NovelAI）")
+
+    warn: list[str] = []
+    patch: dict = {}
+    unets = core.comfy_models("unet", "unet_name", "UNETLoader")
+    lib = core.lora_lib()
+
+    model = (fm.get("model") or "").strip()
+    if model:
+        base = os.path.basename(model.replace("\\", "/"))
+        hit = next((u for u in unets if base and (base.lower() in u.lower() or u.lower() in base.lower())), "")
+        if hit:
+            patch["unet"] = hit
+        else:
+            warn.append(f"缺少 UNet：{base}")
+    for k in ("steps", "cfg", "sampler", "scheduler", "seed"):
+        v = fm.get(k)
+        if v not in (None, "", 0):
+            patch[k] = v
+    loras = []
+    for name, w in (fm.get("loras") or []):
+        base = os.path.basename(str(name).replace("\\", "/"))
+        hit = next((x for x in lib if base.lower() in x.lower() or x.lower() in base.lower()), "")
+        if hit:
+            loras.append({"name": hit, "weight": round(float(w), 3), "clipWeight": 0})
+        else:
+            warn.append(f"缺少 LoRA：{base}")
+    if loras:
+        patch["loraMode"] = "fixed"
+        patch["loraFixed"] = loras
+
+    applied = False
+    if apply and not warn and patch:
+        bid = int(batch or 0)
+        if scope == "global":
+            DB.set_settings(patch)
+            applied = True
+        elif bid:
+            cur = DB.q("SELECT overrides FROM batches WHERE id=?", (bid,), one=True)
+            data = json.loads(cur["overrides"]) if cur and cur.get("overrides") else {}
+            data.update(patch)
+            DB.x("UPDATE batches SET overrides=?, updated_at=? WHERE id=?",
+                 (json.dumps(data, ensure_ascii=False), now(), bid))
+            applied = True
+
+    return ok(source=src, patch=patch, warn=warn, applied=applied,
+              prompt=fm.get("prompt") or "", negative=fm.get("negative") or "",
+              size=[fm.get("width"), fm.get("height")], seed=fm.get("seed"))
+
+
 @app.post("/api/png/import")
 def png_import(p: dict):
     """拖入历史 PNG：读 iTXt 元数据 → 校验 → 返回可直接应用的参数（不自动覆盖）。"""
@@ -1072,6 +1145,27 @@ def image_detail(id: int):
             created_from = json.loads(im["task_source"])
     except Exception:
         created_from = {"origin": "unknown", "raw_error": True}
+    # 外部工具来源（A1111 / ComfyUI / NovelAI）：只读解析，用于展示与缺模型提示
+    _fm = None
+    try:
+        if im.get("path") and os.path.isfile(im["path"]):
+            fm = meta_reader.read_png_meta(im["path"])
+            if fm.get("source") in ("a1111", "comfyui", "novelai"):
+                unets = core.comfy_models("unet", "unet_name", "UNETLoader")
+                fm["missing"] = meta_reader.missing_models(fm, unets, core.lora_lib())
+                _fm = {
+                    "source": fm["source"], "model": fm.get("model") or "",
+                    "loras": [{"name": n, "weight": w} for n, w in (fm.get("loras") or [])],
+                    "steps": fm.get("steps"), "cfg": fm.get("cfg"),
+                    "sampler": fm.get("sampler") or "", "scheduler": fm.get("scheduler") or "",
+                    "seed": fm.get("seed"),
+                    "size": [fm.get("width"), fm.get("height")],
+                    "prompt": fm.get("prompt") or "", "negative": fm.get("negative") or "",
+                    "missing": fm.get("missing") or [],
+                }
+    except Exception as e:
+        _fm = {"source": "unknown", "error": str(e), "missing": []}
+
     detail = {
         "image": {k: im.get(k) for k in ("id", "task_id", "batch_id", "w", "h", "seed", "path", "thumb",
                                          "rating", "fav", "seconds", "created_at", "meta_ok")},
@@ -1102,6 +1196,7 @@ def image_detail(id: int):
         "workflow": snap.get("workflow") or {},
         "created_from": created_from,
         "meta_ok": im.get("meta_ok"),
+        "file_meta": _fm,
         "snapshot_source": snap_src,
         "missing": sorted([k for k, v in {
             "unet": snap.get("unet"), "steps": snap.get("steps"), "sampler": snap.get("sampler"),
