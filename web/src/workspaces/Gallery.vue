@@ -149,6 +149,14 @@ function toggleSel(im: ImageRow, e?: MouseEvent) {
   sel.has(im.id) ? sel.delete(im.id) : sel.add(im.id)
   lastPick.value = im.id
 }
+function onCardClick(im: ImageRow, e: MouseEvent) {
+  // Ctrl / ⌘ + 左键：切换该图的多选状态，不动详情与当前浏览位置
+  if (e.ctrlKey || e.metaKey) {
+    toggleSel(im, e)
+    return
+  }
+  selectOnly(im)
+}
 function selectOnly(im: ImageRow) {
   S.detailId = im.id
   S.inspMode = 'detail'
@@ -516,7 +524,7 @@ const ratioOpts = computed(() => {
         <div v-if="layout === 'masonry'" class="mason" :style="{ columnCount: cols, columnGap: gap + 'px' }">
           <figure v-for="im in rows" :key="im.id" :data-gid="im.id" class="card"
                   :class="{ sel: sel.has(im.id), cur: im.id === S.detailId }"
-                  @mouseenter="hoverId = im.id" @click="selectOnly(im)" @dblclick="openViewer(im)" @contextmenu="openCtx(im, $event)">
+                  @mouseenter="hoverId = im.id" @click="onCardClick(im, $event)" @dblclick="openViewer(im)" @contextmenu="openCtx(im, $event)">
             <button class="pick" :class="{ on: sel.has(im.id) }" @click.stop="toggleSel(im, $event)">{{ sel.has(im.id) ? '✓' : '' }}</button>
             <img :src="`/api/thumb?id=${im.id}`" loading="lazy" alt="" :style="{ marginBottom: gap + 'px' }" />
 
@@ -531,7 +539,7 @@ const ratioOpts = computed(() => {
         <div v-else class="grid" :style="gridStyle">
           <figure v-for="im in rows" :key="im.id" :data-gid="im.id" class="card"
                   :class="{ sel: sel.has(im.id), cur: im.id === S.detailId, crop }"
-                  @mouseenter="hoverId = im.id" @click="selectOnly(im)" @dblclick="openViewer(im)" @contextmenu="openCtx(im, $event)">
+                  @mouseenter="hoverId = im.id" @click="onCardClick(im, $event)" @dblclick="openViewer(im)" @contextmenu="openCtx(im, $event)">
             <button class="pick" :class="{ on: sel.has(im.id) }" @click.stop="toggleSel(im, $event)">{{ sel.has(im.id) ? '✓' : '' }}</button>
             <img :src="`/api/thumb?id=${im.id}`" loading="lazy" alt="" />
             <div class="ov">
