@@ -74,10 +74,10 @@ DEFAULTS = {
     "loraMode": "random",       # none | fixed | random | custom_pool | core_aux | combo
     "loraPool": "all_krea",     # all_krea | custom | category | workflow | all
     "loraCategory": "官方风格",
-    "loraMin": 1,
+    "loraMin": 2,
     "loraMax": 3,
-    "loraWMin": 0.3,
-    "loraWMax": 0.85,
+    "loraWMin": 0.45,
+    "loraWMax": 0.60,
     "loraWSumMax": 1.8,
     "loraFixed": [],            # [{name, weight, clipWeight}]
     "loraPicks": [],            # custom pool

@@ -2303,14 +2303,23 @@ def api_vram():
         raise HTTPException(500, str(e))
 
 
+PRESETS = {
+    # LoRA 随机池：wMax×loraMax 尽量不超过 loraWSumMax，避免抽到的权重被等比压扁
+    "speed": {"steps": 8, "up": 1, "upSteps": 6, "upDen": 0.35, "pxScale": 0.9,
+              "upMode": "latent", "loraMin": 1, "loraMax": 2,
+              "loraWMin": 0.40, "loraWMax": 0.60, "loraWSumMax": 1.20},
+    "balanced": {"steps": 8, "up": 2, "upSteps": 8, "upDen": 0.42, "pxScale": 1.0,
+                 "upMode": "latent", "loraMin": 2, "loraMax": 3,
+                 "loraWMin": 0.45, "loraWMax": 0.60, "loraWSumMax": 1.80},
+    "quality": {"steps": 12, "up": 2, "upSteps": 10, "upDen": 0.45, "pxScale": 1.1,
+                "upMode": "direct", "loraMin": 2, "loraMax": 3,
+                "loraWMin": 0.45, "loraWMax": 0.56, "loraWSumMax": 1.70},
+}
+
+
 @app.post("/api/preset")
 def preset(r: PresetReq):
-    presets = {
-        "speed": {"steps": 8, "up": 1, "upSteps": 6, "upDen": 0.35, "pxScale": 0.9},
-        "balanced": {"steps": 8, "up": 2, "upSteps": 8, "upDen": 0.42, "pxScale": 1.0},
-        "quality": {"steps": 12, "up": 2, "upSteps": 10, "upDen": 0.45, "pxScale": 1.1},
-    }
-    patch = presets.get(r.name)
+    patch = PRESETS.get(r.name)
     if not patch:
         raise HTTPException(400, "未知预设")
     DB.set_settings(patch)

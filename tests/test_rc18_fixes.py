@@ -327,3 +327,13 @@ def test_direct_mode_skips_upscale_step_rule():
     """direct 不走二阶段采样，就不该被「二段步数 < 4」拦住。"""
     assert core.validate_upscale(_snap("direct", up_steps=1)) == []
     assert core.validate_upscale(_snap("latent", up_steps=1))  # latent 仍要报
+
+
+def test_presets_keep_lora_pool_from_being_squeezed():
+    """预设里的 LoRA 随机池：抽满也不会被总权重上限压扁（否则实际权重低于下限）。"""
+    import app as app_mod
+    for name in ("speed", "balanced", "quality"):
+        p = app_mod.PRESETS[name]
+        assert p["loraMax"] * p["loraWMax"] <= p["loraWSumMax"] + 1e-9, name
+        assert p["loraWMin"] < p["loraWMax"] <= 0.62, name
+        assert "upMode" in p and p["upMode"] in ("latent", "direct"), name
