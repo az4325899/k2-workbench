@@ -1644,6 +1644,7 @@ class Scheduler:
         """scope_ids 非空时只执行这些任务（选中生成），运行中可被 run_batch 追加扩展。"""
         lib = lora_lib()
         nt = notes()
+        empty_rounds = 0
         try:
             while True:
                 with self.lock:
@@ -1672,7 +1673,14 @@ class Scheduler:
                         "AND COALESCE(attempts, 0) < ? ORDER BY idx LIMIT 1",
                         (batch_id, max(1, max_retry)), one=True)
                 if not row:
-                    break
+                    # 竞态：run_batch 追加任务时线程可能正准备退出。
+                    # 空转三次（约 600ms）仍无任务才真正结束，避免新任务落空。
+                    empty_rounds += 1
+                    if empty_rounds >= 3:
+                        break
+                    time.sleep(0.2)
+                    continue
+                empty_rounds = 0
                 # 断点续跑：必须有证据（同任务同参数已有作品且文件有效）才跳过
                 try:
                     st = DB.get_settings()

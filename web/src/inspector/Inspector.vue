@@ -7,7 +7,7 @@ import RangeField from '../components/RangeField.vue'
 import SearchSelect from '../components/SearchSelect.vue'
 import LoraStack from './LoraStack.vue'
 import WorkflowPanel from '../components/WorkflowPanel.vue'
-import { S, writeSetting, say, refresh, loadScope } from '../stores/useApp'
+import { S, writeSetting, say, refresh, loadScope, pullState } from '../stores/useApp'
 import { api } from '../api'
 
 const scopeOpts = computed(() => [
@@ -193,11 +193,15 @@ const squeezed = computed(() => {
 const est = computed(() => S.tasks.filter(t => ['pending', 'draft'].includes(t.status)).length)
 
 async function gen() {
+  if (!est.value && !S.selTasks.size) return say('没有待生成的任务')
   try {
     const ids = [...S.selTasks]
     const r = await api.run(S.batch, ids.length ? ids : undefined)
-    say(r.ok ? (ids.length ? `开始生成选中的 ${ids.length} 个任务` : `开始生成（${est.value} 张待跑）`) : '无法开始：' + r.error)
-  } catch (e: any) { say('生成失败：' + e.message) }
+    if (!r.ok) { say('无法开始：' + r.error); return }
+    say(r.appended ? `已追加 ${r.appended} 个任务到当前队列` : `已开始生成 ${est.value} 张（${ids.length ? '选中任务' : '整个批次'}）`)
+    await pullState()
+    await refresh()
+  } catch (e: any) { say('运行队列失败：' + e.message) }
 }
 async function applyPreset(n: string) {
   const r = await api.preset(n)

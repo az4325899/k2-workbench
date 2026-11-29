@@ -135,7 +135,7 @@ export const api = {
   delBatch: (id: number) => j('/api/batch/delete', { id }),
   settings: (patch: Settings) => j('/api/settings', patch),
   run: (batch: number, ids?: number[], mode: 'append' | 'switch' = 'append') =>
-    j<{ ok: boolean; error?: string; switching?: number[]; note?: string }>('/api/run', { batch, ids, mode }),
+    j<{ ok: boolean; error?: string; switching?: number[]; note?: string; appended?: number; frozen?: number }>('/api/run', { batch, ids, mode }),
   pause: () => j('/api/pause', {}),
   resume: () => j('/api/resume', {}),
   stop: (interrupt = false) => j<{ note?: string }>('/api/stop', { interrupt }),

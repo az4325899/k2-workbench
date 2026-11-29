@@ -12,6 +12,13 @@ const allTasks = ref<Task[]>([])
 const busy = ref(false)
 const showLog = ref(false)
 const logs = ref<any[]>([])
+const STATUS_TEXT: Record<string, string> = {
+  draft: '草稿', pending: '等待', submitting: '提交中', submitted: '已提交',
+  running: '生成中', saving: '保存中', completed: '完成', failed: '失败',
+  interrupted: '中断', save_failed: '待补存', cancelled: '已取消',
+  recovery_required: '需人工确认', unknown: '未知',
+}
+const stText = (v: string) => STATUS_TEXT[v] || v
 
 async function loadLog() {
   try {
@@ -132,7 +139,7 @@ async function resaveOne(id: number) {
           <tr v-for="t in shown" :key="t.id">
             <td class="mono">{{ t.id }}</td>
             <td class="nm">{{ t.name }}</td>
-            <td><span class="st" :class="t.status">{{ t.status }}</span></td>
+            <td><span class="st" :class="t.status">{{ stText(t.status) }}</span></td>
             <td class="mono why">{{ t.save_error || t.error || '—' }}</td>
             <td>
               <button v-if="t.status === 'save_failed'" class="ghost mini" @click="resaveOne(t.id)">补存</button>
