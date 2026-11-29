@@ -730,14 +730,15 @@ watch(period, () => search(true))
 .filters{display:flex;gap:6px;align-items:center;padding:8px 12px;flex-wrap:nowrap;overflow-x:auto;
   border-bottom:1px solid var(--border-subtle);font-size:11.5px}
 .filters > *{flex:0 0 auto}
-.filters input,.filters select{height:26px;font-size:11.5px;min-width:0}
-.filters input:not([style]){min-width:180px}
+.filters input,.filters select{height:26px;font-size:11.5px;width:auto;min-width:0}
+.filters input:not([style]){width:220px;min-width:180px}
+.filters select{width:auto;max-width:180px}
 .filters button,.filters label,.filters b,.filters span{white-space:nowrap;flex:0 0 auto}
 .local-body{grid-template-columns:minmax(0,1fr)}
 .local-body.has-detail{grid-template-columns:minmax(0,1fr) clamp(260px,28vw,380px)}
 .local-filters{flex:none;overflow:visible}
 .local-filter-fields{display:flex;align-items:center;gap:6px;flex:1 1 auto;min-width:0;overflow-x:auto;padding:2px}
-.local-filter-fields input{width:auto;flex:1 0 132px}
+.local-filter-fields input{width:auto;flex:0 1 220px;min-width:132px}
 .local-filter-fields select{width:auto;max-width:124px;flex:none}
 .local-filters button{flex:none;white-space:nowrap}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(178px,1fr));gap:10px;padding:10px 12px;
