@@ -1485,7 +1485,9 @@ class Scheduler:
 
     def run_batch(self, batch_id: int, task_ids=None, mode: str = "append"):
         with self.lock:
-            if self.thread and self.thread.is_alive():
+            alive = bool(self.thread and self.thread.is_alive()
+                         and self.mode in ("running", "paused", "draining"))
+            if alive:
                 # switch：切换派发范围（当前任务照常跑完并保存，之后只跑选中任务）
                 if task_ids and mode == "switch":
                     return self.switch_scope(task_ids)
@@ -1674,9 +1676,13 @@ class Scheduler:
                         (batch_id, max(1, max_retry)), one=True)
                 if not row:
                     # 竞态：run_batch 追加任务时线程可能正准备退出。
-                    # 空转三次（约 600ms）仍无任务才真正结束，避免新任务落空。
+                    # 空转 10 次（约 2s）仍无任务才结束；退出前先置 idle，
+                    # 让同时进来的 run_batch 看到「线程不可用」并另起一个。
                     empty_rounds += 1
-                    if empty_rounds >= 3:
+                    if empty_rounds >= 10:
+                        with self.lock:
+                            if self.mode != "paused":
+                                self.mode = "idle"
                         break
                     time.sleep(0.2)
                     continue

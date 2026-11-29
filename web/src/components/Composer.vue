@@ -88,6 +88,11 @@ async function generate() {
     if (r.warn) say('注意：' + r.warn)
     await refresh()
     await pullState()
+    // 自愈：任务已建但调度没起来（线程恰好退出的竞态），补一次运行
+    const pend = S.tasks.filter((t: any) => ['pending', 'draft'].includes(t.status)).length
+    if (pend && S.stat.mode === 'idle') {
+      try { await api.run(S.batch); await pullState() } catch { /* 忽略，队列按钮可手动补 */ }
+    }
   } catch (e: any) { say('生成失败：' + e.message) }
   finally { busy.value = false }
 }
