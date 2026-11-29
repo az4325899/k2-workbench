@@ -50,8 +50,10 @@ button.primary:hover{background:var(--accent-hover)}
 button.ghost{background:transparent;border-color:transparent;box-shadow:none;color:var(--text-secondary)}
 button.ghost:hover{background:var(--bg-hover);color:var(--text-primary)}
 input:not([type=checkbox]):not([type=radio]):not([type=range]),select,textarea{font:inherit;color:var(--text-primary);background:var(--bg-input);
-  border:1px solid var(--border-default);border-radius:var(--r-sm);padding:5px 8px;width:100%;
+  border:1px solid var(--border-default);border-radius:var(--r-sm);padding:5px 8px;
   box-shadow:var(--highlight-top);transition:border-color var(--dur) var(--ease)}
+/* 默认占满容器，但特异性归零：任何 .w120 这类工具类都能覆盖 */
+:where(input:not([type=checkbox]):not([type=radio]):not([type=range]),select,textarea){width:100%}
 input[type=checkbox],input[type=radio]{width:13px;height:13px;min-width:13px;flex:0 0 13px;margin:0 6px 0 0;
   padding:0;accent-color:var(--accent);vertical-align:-2px;cursor:pointer}
 label:has(> input[type=checkbox]),label:has(> input[type=radio]){display:inline-flex;align-items:center;

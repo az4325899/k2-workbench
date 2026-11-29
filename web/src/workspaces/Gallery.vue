@@ -660,9 +660,10 @@ const ratioOpts = computed(() => {
 .chipbtn:disabled{opacity:.45}
 
 /* 多选条 */
-.gsel{display:flex;align-items:center;gap:6px;padding:5px 12px;background:var(--bg-elevated);
-  border-bottom:1px solid var(--border-subtle);font-size:11.5px;flex:0 0 auto;flex-wrap:nowrap;
-  overflow-x:auto;white-space:nowrap}
+.gsel{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;margin:8px 12px 0;
+  background:var(--bg-surface);border:1px solid var(--border-default);border-radius:6px;
+  box-shadow:0 10px 28px #00000088;font-size:11.5px;flex:0 0 auto;align-self:flex-start;
+  width:fit-content;max-width:calc(100% - 24px);flex-wrap:nowrap;overflow-x:auto;white-space:nowrap}
 .gsel > *{flex-shrink:0}
 .gsel b{color:var(--accent);font-weight:600}
 .gsel .grp{color:var(--text-group);font-size:10.5px}
