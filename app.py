@@ -859,19 +859,26 @@ def _safetensors_meta(path: str) -> dict:
         return {}
 
 
+_BASE_WORDS = (("krea2", ("krea",)), ("flux", ("flux",)), ("qwen", ("qwen",)),
+               ("sd15", ("sd15", "sd_v1", "_v1-5", "v1.5")), ("sdxl", ("sdxl", "xl_", "_xl")),
+               ("pony", ("pony",)), ("illustrious", ("illustrious", "noob")))
+
+
 def _base_of(name: str, meta: dict) -> str:
-    """从元数据或文件名推断底模，归一成简短标签。"""
+    """推断底模：文件名里的显式模型名优先，其次看 safetensors 元数据。"""
+    low_name = name.lower()
+    for tag, words in _BASE_WORDS:
+        if any(w in low_name for w in words):
+            return tag
     raw = ""
-    for k in ("ss_base_model_version", "base_model", "ss_sd_model_name", "modelspec.architecture",
-              "ss_network_module"):
+    for k in ("ss_base_model_version", "base_model", "ss_sd_model_name",
+              "modelspec.architecture", "ss_network_module"):
         v = meta.get(k)
         if isinstance(v, str) and v.strip():
             raw = v.strip()
             break
-    low = (raw or name).lower()
-    for tag, words in (("krea2", ("krea",)), ("flux", ("flux",)), ("sdxl", ("sdxl", "xl_")),
-                       ("sd15", ("sd15", "sd_v1", "1.5")), ("qwen", ("qwen",)),
-                       ("pony", ("pony",)), ("illustrious", ("illustrious", "noob"))):
+    low = raw.lower()
+    for tag, words in _BASE_WORDS:
         if any(w in low for w in words):
             return tag
     return "unknown"

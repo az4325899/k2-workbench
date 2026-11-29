@@ -716,7 +716,7 @@ watch(period, () => search(true))
         <h4>按底模整理 LoRA</h4>
         <p class="mono dim">{{ orgPreview?.root }}</p>
         <div v-if="orgPreview" class="orggroups">
-          <span v-for="(n, k) in orgPreview.groups" :key="k" class="chip mono">{{ k }} · {{ n }}</span>
+          <span v-for="(n, k) in orgPreview.groups" :key="k" class="chip mono">{{ k }} · {{ n }}<template v-if="k === 'unknown'">（不整理）</template></span>
         </div>
         <p class="hint">
           将把 {{ orgPreview?.moves?.length || 0 }} 个模型移进对应子目录；文件名不变，ComfyUI 仍能按名找到。整理后可一键撤销。
