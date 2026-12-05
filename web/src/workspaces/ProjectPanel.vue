@@ -19,6 +19,8 @@ useDialogFocus(computed(() => !!confirmBox.value), deletePanel, () => {
 const showArchived = ref(false)
 
 const shown = computed(() => S.batches.filter(b => showArchived.value || !b.archived))
+/** 有作品数就显示张数；旧后端没有该字段时退回任务进度 */
+const countOf = (b: Batch) => b.n_images == null ? `${b.n_done}/${b.n_tasks}` : `${b.n_images} 张`
 
 async function useForCreation(id: number) {
   closeMenu()
@@ -166,7 +168,7 @@ async function add() {
            @click="pick(b, $event)" @contextmenu="ctx(b, $event)">
         <span class="nm">{{ b.name }}<i v-if="b.archived" class="arc">归档</i>
           <i v-if="props.mode === 'filter' && b.id === S.batch" class="arc">创作目标</i></span>
-        <span class="mono n">{{ b.n_done }}/{{ b.n_tasks }}</span>
+        <span class="mono n" :title="`已完成 ${b.n_done} / 任务 ${b.n_tasks}`">{{ countOf(b) }}</span>
         <button v-if="props.mode === 'filter' && b.id === props.activeId && b.id !== S.batch"
                 class="ghost tiny" @click.stop="useForCreation(b.id)">用于创作</button>
       </div>

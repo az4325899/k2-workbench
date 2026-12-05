@@ -1,5 +1,5 @@
 // 统一 API 客户端：所有请求走同源（Python 托管时自带，开发时由 vite proxy 转发）
-export type Batch = { id: number; name: string; n_tasks: number; n_done: number; archived?: number }
+export type Batch = { id: number; name: string; n_tasks: number; n_done: number; n_images?: number; archived?: number }
 export type BatchDeletePreview = {
   items: { id: number; name: string; tasks: number; images: number; active: number; error: string }[]
   totals: { tasks: number; images: number; active: number; blocked: number }

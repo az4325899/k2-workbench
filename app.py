@@ -152,7 +152,8 @@ def _models_bundle() -> dict:
 def bootstrap():
     projs = DB.q("SELECT * FROM projects ORDER BY id")
     bats = DB.q("SELECT b.*, (SELECT COUNT(*) FROM tasks t WHERE t.batch_id=b.id) n_tasks,"
-                " (SELECT COUNT(*) FROM tasks t WHERE t.batch_id=b.id AND status='completed') n_done"
+                " (SELECT COUNT(*) FROM tasks t WHERE t.batch_id=b.id AND status='completed') n_done,"
+                " (SELECT COUNT(*) FROM images i WHERE i.batch_id=b.id) n_images"
                 " FROM batches b ORDER BY b.id DESC")
     bundle = _models_bundle()
     lib = lora_lib()
