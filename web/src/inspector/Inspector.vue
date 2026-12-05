@@ -357,7 +357,13 @@ async function applyPreset(n: string) {
     </section>
 
     <section>
-      <div class="grp">输出尺寸</div>
+      <div class="grp size-heading">
+        <span>输出尺寸</span>
+        <output class="mono size-value" :class="{ blocked: plan.blocked }" aria-label="预计最终尺寸"
+                :title="`预计最终尺寸 · ${plan.mp.toFixed(2)} MP · ${ratioLabel(plan.fw, plan.fh, ratioNow)}`">
+          {{ plan.fw }} × {{ plan.fh }}
+        </output>
+      </div>
       <div class="pad">
         <div class="ratios">
           <button v-for="o in RATIOS" :key="o.v" :class="{ on: outW > 0 && outH > 0 && outW === o.w && outH === o.h }"
@@ -387,15 +393,9 @@ async function applyPreset(n: string) {
                :options="[{ v: '2', t: '2 次' }, { v: '3', t: '3 次' }, { v: '4', t: '4 次' }]"
                @update:model-value="(v: string) => put('upPasses', +v)" />
         </div>
-        <div class="hint" v-if="passExtra" style="margin-top:2px">
-          追加 {{ passExtra }} 轮：每轮 ×{{ passFactor.toFixed(2) }} 放大后重绘（denoise {{ Number(eff('upPassDenoise') ?? 0.3) }}，{{ Number(eff('upPassSteps') ?? 8) }} 步）
-        </div>
-        <div class="readout planline" style="margin-top:8px">
-          <span class="mono dim">{{ plan.bw }}×{{ plan.bh }} →</span>
-          <b class="mono">{{ plan.fw }}×{{ plan.fh }}</b>
-          <span class="mono dim">{{ plan.mp.toFixed(2) }} MP</span>
-          <span class="mono dim">{{ ratioLabel(plan.fw, plan.fh, ratioNow) }}</span>
-          <span v-if="!plan.direct && plan.up > 1.01" class="mono dim">×{{ plan.up }}</span>
+        <div class="hint mono size-meta">
+          <span v-if="plan.bw !== plan.fw || plan.bh !== plan.fh">首采 {{ plan.bw }} × {{ plan.bh }} · </span>
+          {{ ratioLabel(plan.fw, plan.fh, ratioNow) }} · {{ plan.mp.toFixed(2) }} MP
         </div>
         <div class="hint" style="margin-top:6px">
           {{ plan.direct
@@ -407,58 +407,62 @@ async function applyPreset(n: string) {
           追加后长边 {{ Math.max(plan.fw, plan.fh) }}px 超过上限 {{ plan.capP }}px，生成会被拒绝：
           把每轮倍数降到 {{ suggestFactor }} 以下，或把采样轮次改回 {{ upPassesNow - 1 }} 次
         </div>
-        <div class="two" v-if="passExtra" style="margin-top:8px">
-          <ParamField :model-value="eff('upPassFactor') ?? 1.35"
-                      :cfg="{ min: 1.05, max: 2, step: 0.05, precision: 2, common: [1.2, 1.6], def: 1.35 }"
-                      label="每轮倍数" unit="×"
-                      @update:model-value="(v: number) => put('upPassFactor', v)"
-                      :overridden="isOverridden('upPassFactor')" @unlock="unlock('upPassFactor')" />
-          <ParamField :model-value="eff('upPassDenoise') ?? 0.3"
-                      :cfg="{ min: 0.05, max: 0.9, step: 0.01, precision: 2, common: [0.2, 0.4], def: 0.3 }"
-                      label="追加 denoise"
-                      @update:model-value="(v: number) => put('upPassDenoise', v)"
-                      :overridden="isOverridden('upPassDenoise')" @unlock="unlock('upPassDenoise')" />
-        </div>
-        <div v-if="passExtra" style="margin-top:6px">
-          <ParamField :model-value="eff('upPassSteps') ?? 8"
-                      :cfg="{ min: 4, max: 30, step: 1, precision: 0, common: [6, 12], def: 8 }"
-                      label="追加步数"
-                      @update:model-value="(v: number) => put('upPassSteps', v)"
-                      :overridden="isOverridden('upPassSteps')" @unlock="unlock('upPassSteps')" />
-        </div>
-        <div class="adv" v-if="upModeNow !== 'direct'" style="margin-top:10px;padding-top:8px;border-top:1px dashed var(--border-subtle)">
-          <button class="ghost tiny" @click="twoOpen = !twoOpen">{{ twoOpen ? '收起二段参数' : '二段参数：步数 / denoise / 采样器' }}</button>
-          <template v-if="twoOpen">
-
-        <div class="two">
-          <ParamField :model-value="eff('upSteps')" :cfg="cfgOf('upSteps')" label="二段步数"
-                      @update:model-value="(v: number) => put('upSteps', v)"
-                      :overridden="isOverridden('upSteps')" @unlock="unlock('upSteps')" />
-          <div class="hint" v-if="Number(eff('up') || 1) > 1 && Number(eff('upSteps') || 0) < 4"
-               style="color:#E3C77A;grid-column:1/-1">
-            二段步数 &lt; 4 会把放大插值的网格纹固化 → 成图发糊，建议 8 步
+        <div class="adv" v-if="upModeNow !== 'direct' || passExtra">
+          <button class="ghost tiny" :aria-expanded="twoOpen" @click="twoOpen = !twoOpen">
+            {{ twoOpen ? '收起重采样参数' : '重采样参数' }}
+          </button>
+          <div v-if="twoOpen" class="resample-fields">
+            <template v-if="passExtra">
+              <div class="two">
+                <ParamField :model-value="eff('upPassFactor') ?? 1.35"
+                            :cfg="{ min: 1.05, max: 2, step: 0.05, precision: 2, common: [1.2, 1.6], def: 1.35 }"
+                            label="每轮倍数" unit="×"
+                            @update:model-value="(v: number) => put('upPassFactor', v)"
+                            :overridden="isOverridden('upPassFactor')" @unlock="unlock('upPassFactor')" />
+                <ParamField :model-value="eff('upPassDenoise') ?? 0.3"
+                            :cfg="{ min: 0.05, max: 0.9, step: 0.01, precision: 2, common: [0.2, 0.4], def: 0.3 }"
+                            label="追加 denoise"
+                            @update:model-value="(v: number) => put('upPassDenoise', v)"
+                            :overridden="isOverridden('upPassDenoise')" @unlock="unlock('upPassDenoise')" />
+              </div>
+              <div style="margin-top:6px">
+                <ParamField :model-value="eff('upPassSteps') ?? 8"
+                            :cfg="{ min: 4, max: 30, step: 1, precision: 0, common: [6, 12], def: 8 }"
+                            label="追加步数"
+                            @update:model-value="(v: number) => put('upPassSteps', v)"
+                            :overridden="isOverridden('upPassSteps')" @unlock="unlock('upPassSteps')" />
+              </div>
+            </template>
+            <template v-if="upModeNow !== 'direct'">
+              <div class="two" :class="{ 'second-stage': passExtra }">
+                <ParamField :model-value="eff('upSteps')" :cfg="cfgOf('upSteps')" label="二段步数"
+                            @update:model-value="(v: number) => put('upSteps', v)"
+                            :overridden="isOverridden('upSteps')" @unlock="unlock('upSteps')" />
+                <div class="hint" v-if="Number(eff('up') || 1) > 1 && Number(eff('upSteps') || 0) < 4"
+                     style="color:#E3C77A;grid-column:1/-1">
+                  二段步数 &lt; 4 会把放大插值的网格纹固化 → 成图发糊，建议 8 步
+                </div>
+                <ParamField :model-value="eff('upDen')" :cfg="cfgOf('upDen')" label="二段 denoise"
+                            @update:model-value="(v: number) => put('upDen', v)"
+                            :overridden="isOverridden('upDen')" @unlock="unlock('upDen')" />
+              </div>
+              <div style="margin-top:8px">
+                <ParamField :model-value="eff('upCfg') ?? eff('cfg')" :cfg="cfgOf('upCfg')" label="二段 CFG"
+                            @update:model-value="(v: number) => put('upCfg', v)"
+                            :overridden="isOverridden('upCfg')" @unlock="unlock('upCfg')" />
+              </div>
+              <div style="margin-top:8px">
+                <SearchSelect :model-value="eff('upSampler') || eff('sampler')" :options="samplersAdv"
+                              :stale="S.caps.stale" ckey="upSampler" label="二段采样器"
+                              @update:model-value="(v: string) => put('upSampler', v)" />
+              </div>
+              <div style="margin-top:8px">
+                <SearchSelect :model-value="eff('upScheduler') || eff('scheduler')" :options="schedAdv"
+                              :stale="S.caps.stale" ckey="upScheduler" label="二段调度器"
+                              @update:model-value="(v: string) => put('upScheduler', v)" />
+              </div>
+            </template>
           </div>
-          <ParamField :model-value="eff('upDen')" :cfg="cfgOf('upDen')" label="二段 denoise"
-                      @update:model-value="(v: number) => put('upDen', v)"
-                      :overridden="isOverridden('upDen')" @unlock="unlock('upDen')" />
-        </div>
-        <div style="margin-top:8px">
-          <ParamField :model-value="eff('upCfg') ?? eff('cfg')" :cfg="cfgOf('upCfg')" label="二段 CFG"
-                      @update:model-value="(v: number) => put('upCfg', v)"
-                      :overridden="isOverridden('upCfg')" @unlock="unlock('upCfg')" />
-        </div>
-        <div style="margin-top:8px">
-          <SearchSelect :model-value="eff('upSampler') || eff('sampler')" :options="samplersAdv"
-                        :stale="S.caps.stale" ckey="upSampler" label="二段采样器"
-                        @update:model-value="(v: string) => put('upSampler', v)" />
-        </div>
-        <div style="margin-top:8px">
-          <SearchSelect :model-value="eff('upScheduler') || eff('scheduler')" :options="schedAdv"
-                        :stale="S.caps.stale" ckey="upScheduler" label="二段调度器"
-                        @update:model-value="(v: string) => put('upScheduler', v)" />
-        </div>
-      
-          </template>
         </div>
         <div class="adv">
           <button class="ghost tiny" @click="advOpen = !advOpen">{{ advOpen ? '收起高级' : '高级尺寸' }}</button>
@@ -623,11 +627,10 @@ section{border-bottom:1px solid var(--border-subtle)}
 .lbl{font-size:var(--fs-12);color:var(--text-secondary)}
 .lock{float:right;font-style:normal;font-size:var(--fs-10);color:var(--accent);cursor:pointer;
   border:1px solid rgba(210,245,120,.35);border-radius:3px;padding:0 4px}
-.readout{display:flex;justify-content:space-between;font-size:var(--fs-11);color:var(--text-group);
-  padding:5px 8px;background:var(--bg-input);border:1px solid var(--border-subtle);border-radius:var(--r-sm)}
-.readout b{color:var(--text-primary)}
-.planline{gap:6px;align-items:baseline;justify-content:flex-start}
-.planline b{font-size:var(--fs-12)}
+.size-heading{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+.size-value{font-size:var(--fs-13);font-weight:600;color:var(--text-primary);white-space:nowrap}
+.size-value.blocked{color:var(--warning)}
+.size-meta,.resample-fields,.second-stage{margin-top:8px}
 .ratios{display:grid;grid-template-columns:repeat(6,1fr);gap:3px}
 .ratios button{padding:4px 0;font-size:var(--fs-11);background:var(--bg-input);border:1px solid var(--border-default);
   box-shadow:none;color:var(--text-secondary);border-radius:3px}

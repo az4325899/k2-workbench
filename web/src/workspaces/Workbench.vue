@@ -13,16 +13,28 @@ import { P } from '../stores/useProgress'
 const composer = ref<InstanceType<typeof Composer> | null>(null)
 const creation = ref<InstanceType<typeof InspirationDrawer> | null>(null)
 const previewOpen = ref(localStorage.getItem('ks_wb_preview') !== '0')
-/** 结果缩略图尺寸：与画廊同一套手感，滑到最大就是单张大图预览 */
-function defaultThumbW() {
-  const vw = typeof window !== 'undefined' ? window.innerWidth : 1920
-  return Math.min(260, Math.max(168, Math.round(vw / 12)))
-}
 const savedThumbW = Number(localStorage.getItem('ks_wb_thumbW') || 0)
-const thumbW = ref(savedThumbW ? Math.min(420, Math.max(140, savedThumbW)) : defaultThumbW())
+const manualThumbW = ref(Number.isFinite(savedThumbW) && savedThumbW ? Math.min(420, Math.max(140, savedThumbW)) : 0)
+const viewportW = ref(window.innerWidth)
+const thumbW = computed({
+  get: () => manualThumbW.value || Math.min(300, Math.max(190, Math.round(viewportW.value / 11))),
+  set: value => {
+    manualThumbW.value = value
+    localStorage.setItem('ks_wb_thumbW', String(value))
+  },
+})
+const thumbs = ref<HTMLElement>()
+const thumbsW = ref(0)
+const thumbGap = 8
+const columnCapacity = computed(() => Math.max(1, Math.floor((thumbsW.value + thumbGap) / (thumbW.value + thumbGap))))
+const columns = computed(() => Math.max(1, Math.min(columnCapacity.value, results.value.length)))
+const singleRow = computed(() => results.value.length > 0 && results.value.length <= columnCapacity.value && !S.resultsError)
 const thumbsStyle = computed(() => ({
-  gridTemplateColumns: `repeat(auto-fill, minmax(${thumbW.value}px, 1fr))`,
+  '--thumb-gap': `${thumbGap}px`,
+  gridTemplateColumns: results.value.length ? `repeat(${columns.value}, min(${thumbW.value}px, 100%))` : 'minmax(0, 1fr)',
 }))
+const thumbsObserver = new ResizeObserver(([entry]) => { thumbsW.value = entry.contentRect.width })
+function syncViewport() { viewportW.value = window.innerWidth }
 /** 放大预览时按作品真实画幅显示，避免 16:9 塞进 3:4 框留大片黑边 */
 const arOf = (im: ImageRow) => im.w && im.h ? `${im.w} / ${im.h}` : '3 / 4'
 const dpr = window.devicePixelRatio || 1
@@ -32,7 +44,6 @@ const thumbSrc = (id: number) => {
   const w = Math.max(thumbW.value >= 260 ? 1280 : 0, Math.min(1600, need))
   return `/api/thumb?id=${id}` + (w ? `&w=${w}` : '')
 }
-watch(thumbW, v => localStorage.setItem('ks_wb_thumbW', String(v)))
 
 function onFill(prompt: string, neg: string, origin: any) {
   const ok = composer.value?.fill(prompt, neg, origin)
@@ -85,7 +96,7 @@ const draftN = computed(() => S.tasks.filter(t => t.status === 'draft').length)
 const cn = computed(() => (S.stat.counts || {}) as Record<string, number>)
 const nOf = (...keys: string[]) => keys.reduce((a, k) => a + (cn.value[k] || 0), 0)
 const stats = computed(() => [
-  { k: 'wait', label: '等待', n: nOf('pending'), filter: 'pending' },
+  { k: 'wait', label: '等待', n: pending.value, filter: 'pending' },
   { k: 'run', label: '执行', n: nOf('submitting', 'submitted', 'running', 'saving'), filter: 'active' },
   { k: 'done', label: '完成', n: nOf('completed'), filter: 'completed' },
   { k: 'bad', label: '待处理', n: nOf('failed', 'interrupted', 'save_failed', 'recovery_required'), filter: 'issues' },
@@ -188,12 +199,16 @@ watch(() => S.stat.done, (n, prev) => { if (n !== prev) refresh() })
 function onVisible() { if (document.visibilityState === 'visible') refresh() }
 
 onMounted(() => {
+  if (thumbs.value) thumbsObserver.observe(thumbs.value)
+  window.addEventListener('resize', syncViewport)
   window.addEventListener('ks:restore-creation', restoreCreation)
   window.addEventListener('ks:wb-focus', focusPrompt as any)
   document.addEventListener('visibilitychange', onVisible)
   refresh()
 })
 onUnmounted(() => {
+  thumbsObserver.disconnect()
+  window.removeEventListener('resize', syncViewport)
   window.removeEventListener('ks:restore-creation', restoreCreation)
   window.removeEventListener('ks:wb-focus', focusPrompt as any)
   document.removeEventListener('visibilitychange', onVisible)
@@ -226,10 +241,12 @@ function applyHandoff() {
         <button class="ghost" @click="openPanel('draw')">标签超市</button>
         <button class="ghost" @click="openPanel('recipe')">创作配方</button>
       </div>
-      <div class="queue-tools" role="group" aria-label="运行控制">
-        <button class="primary tiny" :disabled="busy || !!S.stateError || running || !pending"
+      <div class="queue-tools" role="group" aria-label="队列控制">
+        <span v-if="running" class="state"><i></i>{{ modeLabel }} {{ progress }}%</span>
+        <span v-else class="queue-status mono">待生成 {{ pending }}</span>
+        <button class="queue-run tiny" :disabled="busy || !!S.stateError || running || !pending"
                 :title="pending ? `运行当前批次队列（${pending} 个待生成）` : '没有待生成任务：先写提示词，或批量导入'"
-                @click="job('run')">{{ pending ? `开始生成 ${pending}` : '开始生成' }}</button>
+                @click="job('run')">运行队列</button>
         <button v-if="S.stat.mode !== 'paused'" class="ghost ic" title="暂停派发（当前这张会跑完）"
                 :disabled="busy || !!S.stateError || S.stat.mode !== 'running'" @click="job('pause')">
           <Icon n="pause" :s="14" />
@@ -243,7 +260,6 @@ function applyHandoff() {
         </button>
         <button v-if="draftN" class="ghost tiny draftbtn" title="查看待修正任务"
                 @click="S.queueFilter = 'needs_fix'; S.ws = 'queue'">待修正 {{ draftN }}</button>
-        <span v-if="running" class="state"><i></i>{{ modeLabel }} {{ progress }}%</span>
       </div>
     </header>
 
@@ -279,7 +295,7 @@ function applyHandoff() {
           <Viewfinder :ratio="runningTask.ratio || '2:3'" :step="P.step" :total="P.total"
                       :preview="P.preview" :label="runningTask.name" />
         </div>
-        <div class="thumbs" :class="{ big: thumbW >= 260, sparse: !!results.length && results.length < 12 }" :style="thumbsStyle">
+        <div ref="thumbs" class="thumbs" :class="{ big: thumbW >= 260, 'single-row': singleRow }" :style="thumbsStyle">
           <figure v-for="im in results" :key="im.id" class="th"
                   :class="{ on: reusedImage === im.id }"
                   :style="{ '--ar': arOf(im) }"
@@ -317,6 +333,9 @@ function applyHandoff() {
 .create-tools{flex:1;min-width:0;height:100%;overflow-x:auto;scrollbar-width:thin}
 .create-tools > *,.queue-tools{flex:none}
 .queue-tools{padding-left:6px;border-left:1px solid var(--border-subtle)}
+.queue-status{margin:0 4px;color:var(--text-secondary);font-size:var(--fs-10-5)}
+.queue-tools .queue-run{background:var(--bg-input);border-color:var(--border-default);color:var(--text-primary);box-shadow:none}
+.queue-tools .queue-run:hover:not(:disabled){background:var(--bg-hover);border-color:var(--border-selected)}
 .ttl{font-size:var(--fs-12-5);letter-spacing:.02em}
 .wchip{font-size:var(--fs-10-5);color:var(--text-secondary);background:var(--bg-input);border:1px solid var(--border-subtle);
   border-radius:2px;padding:1px 6px;max-width:220px;overflow:hidden;text-overflow:ellipsis}
@@ -352,10 +371,9 @@ function applyHandoff() {
 .qchip.bad b{color:var(--danger)}
 .rbody{display:flex;gap:12px;padding:0 12px 12px;min-height:0;overflow:hidden;flex:1}
 .live{flex:0 0 clamp(150px,16vw,220px);min-height:0;max-height:100%;overflow:hidden}
-.thumbs.sparse{align-content:center}
-.thumbs{flex:1;min-width:0;min-height:0;overflow-y:auto;display:grid;align-content:start;
-  grid-auto-rows:max-content;grid-template-columns:repeat(auto-fill,minmax(148px,1fr));
-  gap:8px;padding:0 2px 4px}
+.thumbs{flex:1;min-width:0;min-height:0;overflow:auto;scrollbar-gutter:stable both-edges;
+  display:grid;align-content:start;grid-auto-rows:max-content;gap:var(--thumb-gap);padding:4px 2px}
+.thumbs.single-row{align-content:safe center;justify-content:center}
 .th{position:relative;margin:0;cursor:pointer;background:var(--bg-input);overflow:hidden;border-radius:2px;
   box-shadow:inset 0 0 0 1px rgba(255,255,255,.06);aspect-ratio:3/4}
 .th:focus-visible{outline:2px solid var(--text-primary);outline-offset:1px}

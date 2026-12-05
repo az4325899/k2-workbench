@@ -6,7 +6,11 @@ import { api } from '../api'
 
 const open = ref(localStorage.getItem('ks_composerOpen') !== '0')
 const negOpen = ref(false)
-const height = ref(Math.min(460, Math.max(110, Number(localStorage.getItem('ks_composerH') || 156))))
+const minHeight = 144
+const defaultHeight = 176
+const maxHeight = 460
+const height = ref(Math.min(maxHeight, Math.max(minHeight, Number(localStorage.getItem('ks_composerH')) || defaultHeight)))
+let drag: { id: number; y: number; height: number } | undefined
 const prompt = ref('')
 const neg = ref('')
 const count = ref(1)
@@ -265,16 +269,30 @@ watch([prompt, neg, count, source], () => {
 watch(open, v => localStorage.setItem('ks_composerOpen', v ? '1' : '0'))
 
 
-function dragHeight(e: PointerEvent) {
-  const y0 = e.clientY
-  const h0 = height.value
-  const move = (ev: PointerEvent) => {
-    height.value = Math.min(460, Math.max(110, h0 - (ev.clientY - y0)))
-    localStorage.setItem('ks_composerH', String(height.value))
+function setHeight(value: number) {
+  height.value = Math.min(maxHeight, Math.max(minHeight, value))
+  localStorage.setItem('ks_composerH', String(height.value))
+}
+function startResize(event: PointerEvent) {
+  if (event.button !== 0 || drag) return
+  const handle = event.currentTarget as HTMLElement
+  handle.focus()
+  handle.setPointerCapture(event.pointerId)
+  drag = { id: event.pointerId, y: event.clientY, height: height.value }
+}
+function resizeEditor(event: PointerEvent) {
+  if (drag?.id === event.pointerId) setHeight(drag.height + drag.y - event.clientY)
+}
+function endResize(event: PointerEvent) {
+  if (drag?.id === event.pointerId) drag = undefined
+}
+function resizeWithKeys(event: KeyboardEvent) {
+  const values: Record<string, number> = {
+    ArrowUp: height.value + 16, ArrowDown: height.value - 16, Home: minHeight, End: maxHeight,
   }
-  const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up) }
-  window.addEventListener('pointermove', move)
-  window.addEventListener('pointerup', up)
+  if (!Object.hasOwn(values, event.key)) return
+  event.preventDefault()
+  setHeight(values[event.key]!)
 }
 
 const submitError = ref('')
@@ -350,8 +368,13 @@ defineExpose({ fill, focusPrompt, fillFromResult })
 </script>
 
 <template>
-  <div class="comp" :style="{ height: open ? height + 'px' : '38px' }">
-    <div v-if="open" class="grip" title="拖动调整编辑器高度" @pointerdown="dragHeight"></div>
+  <div class="comp" :style="{ '--composer-height': (open ? height : 38) + 'px' }">
+    <div v-if="open" class="grip" role="separator" tabindex="0" aria-orientation="horizontal"
+         aria-label="调整提示词编辑器高度" aria-controls="workbench-prompt-body"
+         :aria-valuemin="minHeight" :aria-valuemax="maxHeight" :aria-valuenow="height"
+         title="拖动调整高度，双击恢复默认"
+         @pointerdown="startResize" @pointermove="resizeEditor" @lostpointercapture="endResize"
+         @keydown="resizeWithKeys" @dblclick="setHeight(defaultHeight)"></div>
     <div class="hd">
       <button class="ghost tiny" :aria-expanded="open" @click="open = !open">{{ open ? '收起编辑器' : '展开编辑器' }}</button>
       <span class="mono dim">提示词草稿</span>
@@ -410,27 +433,29 @@ defineExpose({ fill, focusPrompt, fillFromResult })
       </div>
     </div>
 
-    <div v-if="open" class="body">
-      <div v-if="reuse" class="reuseBar">
-        <span>作品 #{{ reuse.id }}：已回填提示词与参数，种子随机</span>
-        <button class="ghost tiny" :disabled="undoBusy" @click="restoreParams">{{ undoBusy ? '还原中…' : '还原原参数' }}</button>
-        <div class="grow"></div>
-        <span class="mono dim">继续放大</span>
-        <button class="ghost tiny" :disabled="!!upBusy" title="在原图基础上追加 1 轮放大重采样"
-                @click="upscaleFrom(3)">{{ upBusy === 3 ? '入队中…' : '采样到 3 次' }}</button>
-        <button class="ghost tiny" :disabled="!!upBusy" title="在原图基础上追加 2 轮放大重采样，更大也更慢"
-                @click="upscaleFrom(4)">{{ upBusy === 4 ? '入队中…' : '采样到 4 次' }}</button>
-      </div>
-      <div v-if="undoTip" class="undoTip">
-        <span>{{ undoMsg }}</span>
-        <button class="ghost tiny" @click="undoReplace">撤销</button>
-        <button class="ghost tiny" @click="undoTip = false">知道了</button>
-      </div>
-      <textarea ref="positiveField" v-model="prompt" class="ta mono" aria-label="正向提示词"
-                placeholder="输入正向提示词，Ctrl+Enter 生成" title="支持 {红|蓝} 随机、__通配符__（data/wildcards/*.txt）；权重 (word:1.2) 原样传给 ComfyUI" @keydown="editorShortcut"></textarea>
-      <div v-if="negOpen" class="negrow">
-        <textarea ref="negativeField" v-model="neg" class="ta neg mono" aria-label="反向提示词" placeholder="反向提示词（可留空，使用默认）"
-                  rows="2" @keydown="editorShortcut"></textarea>
+    <div v-if="open" id="workbench-prompt-body" class="body">
+      <div class="fields">
+        <div v-if="reuse" class="reuseBar">
+          <span>作品 #{{ reuse.id }}：已回填提示词与参数，种子随机</span>
+          <button class="ghost tiny" :disabled="undoBusy" @click="restoreParams">{{ undoBusy ? '还原中…' : '还原原参数' }}</button>
+          <div class="grow"></div>
+          <span class="mono dim">继续放大</span>
+          <button class="ghost tiny" :disabled="!!upBusy" title="在原图基础上追加 1 轮放大重采样"
+                  @click="upscaleFrom(3)">{{ upBusy === 3 ? '入队中…' : '采样到 3 次' }}</button>
+          <button class="ghost tiny" :disabled="!!upBusy" title="在原图基础上追加 2 轮放大重采样，更大也更慢"
+                  @click="upscaleFrom(4)">{{ upBusy === 4 ? '入队中…' : '采样到 4 次' }}</button>
+        </div>
+        <div v-if="undoTip" class="undoTip">
+          <span>{{ undoMsg }}</span>
+          <button class="ghost tiny" @click="undoReplace">撤销</button>
+          <button class="ghost tiny" @click="undoTip = false">知道了</button>
+        </div>
+        <textarea ref="positiveField" v-model="prompt" class="ta mono" aria-label="正向提示词"
+                  placeholder="输入正向提示词，Ctrl+Enter 生成" title="支持 {红|蓝} 随机、__通配符__（data/wildcards/*.txt）；权重 (word:1.2) 原样传给 ComfyUI" @keydown="editorShortcut"></textarea>
+        <div v-if="negOpen" class="negrow">
+          <textarea ref="negativeField" v-model="neg" class="ta neg mono" aria-label="反向提示词" placeholder="反向提示词（可留空，使用默认）"
+                    rows="2" @keydown="editorShortcut"></textarea>
+        </div>
       </div>
       <div v-if="submitError" class="submit-error" role="alert">{{ submitError }}</div>
       <div class="row">
@@ -478,9 +503,11 @@ defineExpose({ fill, focusPrompt, fillFromResult })
 
 <style scoped>
 .comp{position:relative;border:1px solid var(--border-subtle);border-radius:var(--r-md);background:var(--bg-surface);
-  display:flex;flex-direction:column;min-height:38px;flex:0 0 auto}
-.grip{position:absolute;top:-3px;left:0;right:0;height:6px;cursor:ns-resize;z-index:2}
-.grip:hover{background:rgba(210,245,120,.18)}
+  height:var(--composer-height);display:flex;flex-direction:column;min-height:38px;flex:0 0 auto}
+.grip{position:absolute;top:-5px;left:0;right:0;height:10px;cursor:ns-resize;z-index:2;touch-action:none;
+  display:grid;place-items:center}
+.grip::after{content:'';width:40px;height:3px;border-radius:2px;background:var(--text-group)}
+.grip:hover::after,.grip:focus-visible::after{background:var(--text-primary)}
 .hd{display:flex;align-items:center;gap:6px;padding:4px 10px;height:38px;flex:0 0 auto;overflow-x:auto;white-space:nowrap}
 .hd button{flex:none}
 .submit-error{color:var(--danger);font-size:var(--fs-11);line-height:1.4;max-height:3em;overflow:auto;flex:0 0 auto}
@@ -488,13 +515,17 @@ defineExpose({ fill, focusPrompt, fillFromResult })
 .grow{flex:1}
 .tiny{padding:0 6px;font-size:var(--fs-10-5);line-height:18px;background:transparent;border-color:var(--border-subtle);box-shadow:none}
 .body{flex:1;min-height:0;display:flex;flex-direction:column;gap:6px;padding:0 10px 8px}
+.fields{flex:1;min-height:0;display:flex;flex-direction:column;gap:6px;overflow:auto}
+.fields > .ta{min-height:56px}
+.fields > :not(.ta){flex-shrink:0}
 .reuseBar{display:flex;align-items:center;gap:6px;padding:2px 8px;font-size:var(--fs-11);color:var(--text-secondary);
   background:var(--bg-input);border:1px solid var(--border-subtle);border-radius:3px;flex-wrap:wrap}
 .reuseBar button{flex:none}
 .undoTip{display:flex;align-items:center;gap:8px;padding:2px 8px;font-size:var(--fs-11);color:var(--text-secondary);
   background:rgba(210,245,120,.06);border:1px solid rgba(210,245,120,.2);border-radius:3px}
 .undoTip button{flex:none}
-.tagpanel{position:absolute;bottom:calc(100% + 6px);left:0;z-index:30;width:min(620px,96%);max-height:min(62vh,560px);
+.tagpanel{position:absolute;bottom:calc(100% + 6px);left:0;z-index:30;width:min(620px,96%);
+  max-height:min(62vh,560px,max(120px,100dvh - var(--composer-height) - 100px));overflow:auto;
   display:flex;flex-direction:column;gap:6px;padding:8px;background:var(--bg-surface);
   border:1px solid var(--border-default);border-radius:var(--r-md);box-shadow:0 18px 48px #000a}
 .tphead{display:flex;align-items:center;gap:6px;flex:0 0 auto}
