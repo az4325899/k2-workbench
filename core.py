@@ -36,6 +36,7 @@ WS = os.path.dirname(HERE)
 DATA = os.path.join(HERE, "data")
 STATIC = os.path.join(HERE, "static")
 DB = os.environ.get("STUDIO_DB") or os.path.join(DATA, "studio.db")
+SCHEMA_VERSION = 3      # 每次改表结构就 +1；迁移按版本号判断，避免重复 ALTER
 COMFY = os.environ.get("COMFY_URL", "http://127.0.0.1:8188")
 def _detect_comfy() -> str:
     """ComfyUI 根目录：环境变量优先，其次常见安装位置，最后给出通用默认值。"""
@@ -279,6 +280,12 @@ class DBH:
                     c.execute(sql)
                 except Exception:
                     pass
+            # 记录结构版本：老库第一次打开会补到当前版本；后续迁移以它为准
+            try:
+                if c.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+                    c.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            except Exception:
+                pass
             # 回填：老作品补 ratio / aspect（否则比例筛选查不到历史数据）
             try:
                 old_rows = c.execute("SELECT id, w, h, snapshot FROM images "

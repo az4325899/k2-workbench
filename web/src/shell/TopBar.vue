@@ -76,20 +76,20 @@ async function startComfy() {
 <style scoped>
 .top{grid-column:1/-1;display:flex;align-items:center;gap:12px;padding:0 12px;height:44px;
   background:var(--bg-surface);border-bottom:1px solid var(--border-subtle)}
-.brand{font-weight:700;letter-spacing:.12em;font-size:12px;color:var(--text-primary)}
+.brand{font-weight:700;letter-spacing:.12em;font-size:var(--fs-12);color:var(--text-primary)}
 .brand span{color:var(--text-group);margin-left:6px;letter-spacing:.18em}
 .sep{width:1px;height:16px;background:var(--border-default)}
 .railbtn{padding:4px 6px}
-.proj{font-size:12px;color:var(--text-secondary);max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.status{display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text-group)}
+.proj{font-size:var(--fs-12);color:var(--text-secondary);max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.status{display:flex;align-items:center;gap:6px;font-size:var(--fs-11-5);color:var(--text-group)}
 .status i{width:6px;height:6px;border-radius:50%;background:var(--danger)}
 .status.ok i{background:var(--accent)}
 .status.start{background:var(--bg-input);border:1px solid rgba(215,124,124,.45);color:var(--text-secondary);
-  padding:3px 9px;border-radius:var(--r-sm);font-size:11.5px;box-shadow:none;cursor:pointer}
+  padding:3px 9px;border-radius:var(--r-sm);font-size:var(--fs-11-5);box-shadow:none;cursor:pointer}
 .status.start:hover{border-color:var(--accent);color:var(--text-primary);background:var(--bg-hover)}
 .status.start.busy{border-color:rgba(210,245,120,.45);color:var(--accent)}
 .status.start.busy i{background:var(--accent)}
-.prog{display:flex;align-items:center;gap:6px;font-size:11px;padding:3px 9px;background:var(--bg-input);
+.prog{display:flex;align-items:center;gap:6px;font-size:var(--fs-11);padding:3px 9px;background:var(--bg-input);
   border:1px solid var(--border-subtle);border-radius:var(--r-sm);color:var(--text-group);box-shadow:none}
 .prog i{width:6px;height:6px;border-radius:50%;background:var(--text-group)}
 .prog.live{color:var(--accent);border-color:rgba(210,245,120,.35)}

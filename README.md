@@ -98,7 +98,8 @@ python -m uvicorn app:app --host 127.0.0.1 --port 8788
 ## 数据与隐私
 
 - `data/`、`output/`、`uploads/`、`test-results/`、`*.db`、`*.log` 已被 `.gitignore` 排除，**请不要提交**。
-- Civitai / AI 服务的 Key 由后端加密保存（Windows 下 DPAPI），不写进仓库。
+- Civitai / AI 服务的 Key：装了 `keyring` 时存系统钥匙串；否则 Windows 用 DPAPI；再退化到本地 `0600` 文件。任何情况下都不回传明文。可选启用钥匙串：`pip install keyring`。
+- 服务默认只监听 `127.0.0.1`，**没有账号体系与鉴权**；不要用 `--host 0.0.0.0` 把它暴露到局域网或公网。
 - 作品原图在输出目录，数据库只存索引与快照；公开仓库前建议检查 `git status` 和 `git log --stat`，确认没有把个人作品或密钥带进去。
 
 ---

@@ -89,24 +89,24 @@ onUnmounted(() => document.removeEventListener('mousedown', outside))
 
 <style scoped>
 .ss{position:relative;display:flex;flex-direction:column;gap:4px}
-.lbl{display:flex;gap:6px;align-items:baseline;font-size:12px;color:var(--text-secondary)}
-.stale{font-size:9.5px;color:var(--warning);border:1px solid rgba(214,180,119,.4);border-radius:3px;padding:0 3px}
-.bad{font-size:9.5px;color:var(--danger);border:1px solid rgba(215,124,124,.45);border-radius:3px;padding:0 3px}
+.lbl{display:flex;gap:6px;align-items:baseline;font-size:var(--fs-12);color:var(--text-secondary)}
+.stale{font-size:var(--fs-9-5);color:var(--warning);border:1px solid rgba(214,180,119,.4);border-radius:3px;padding:0 3px}
+.bad{font-size:var(--fs-9-5);color:var(--danger);border:1px solid rgba(215,124,124,.45);border-radius:3px;padding:0 3px}
 .selbtn{display:flex;align-items:center;justify-content:space-between;gap:6px;width:100%;height:28px;text-align:left;
   padding:0 8px;background:var(--bg-input);border:1px solid var(--border-default);border-radius:var(--r-sm);
   box-shadow:var(--highlight-top);color:var(--text-primary)}
 .selbtn:hover{border-color:var(--border-selected)}
 .ell{flex:1 1 auto;min-width:0;display:block;height:24px;line-height:24px;
-  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px}
-.caret{color:var(--text-group);font-size:10px}
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--fs-11-5)}
+.caret{color:var(--text-group);font-size:var(--fs-10)}
 .pop{position:absolute;top:calc(100% + 4px);left:0;right:0;z-index:30;max-height:260px;overflow:auto;
   background:var(--bg-elevated);border:1px solid var(--border-default);border-radius:var(--r-md);
   box-shadow:0 16px 40px #000b}
-.search{margin:6px;width:calc(100% - 12px);height:26px;font-size:11.5px}
-.opt{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 9px;font-size:11.5px;cursor:pointer}
+.search{margin:6px;width:calc(100% - 12px);height:26px;font-size:var(--fs-11-5)}
+.opt{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 9px;font-size:var(--fs-11-5);cursor:pointer}
 .opt.on{background:var(--bg-selected)}
 .opt.active .mono{color:var(--accent)}
-.tag{font-size:9.5px;color:var(--text-group);border:1px solid var(--border-subtle);border-radius:3px;padding:0 3px}
-.none{padding:10px;color:var(--text-group);font-size:11px;text-align:center}
+.tag{font-size:var(--fs-9-5);color:var(--text-group);border:1px solid var(--border-subtle);border-radius:3px;padding:0 3px}
+.none{padding:10px;color:var(--text-group);font-size:var(--fs-11);text-align:center}
 .disabled{opacity:.5}
 </style>

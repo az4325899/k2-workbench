@@ -34,7 +34,7 @@ const fmt = (s: number) => s >= 60 ? `${Math.floor(s / 60)}m${String(Math.round(
 </template>
 <style scoped>
 .foot{grid-column:1/-1;height:30px;display:flex;align-items:center;gap:12px;padding:0 12px;
-  background:var(--bg-surface);border-top:1px solid var(--border-subtle);font-size:11.5px;color:var(--text-group)}
+  background:var(--bg-surface);border-top:1px solid var(--border-subtle);font-size:var(--fs-11-5);color:var(--text-group)}
 .bar{width:150px;height:4px;background:var(--bg-input);border-radius:2px;overflow:hidden}
 .bar i{display:block;height:100%;background:rgba(255,255,255,.26);transition:width 140ms var(--ease)}
 .bar.live i{background:var(--accent)}

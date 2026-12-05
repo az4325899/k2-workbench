@@ -350,24 +350,24 @@ function refreshMatrix() {
 .form{display:grid;grid-template-columns:220px 220px minmax(0,1fr);gap:12px;padding:12px;
   border-bottom:1px solid var(--border-subtle)}
 .col{display:flex;flex-direction:column;gap:6px}
-.lbl{font-size:11px;color:var(--text-group)}
+.lbl{font-size:var(--fs-11);color:var(--text-group)}
 .gridwrap{flex:1;overflow:auto;padding:16px}
 .empty{display:flex;flex-direction:column;align-items:center;gap:6px;padding:60px 0;color:var(--text-group)}
-.empty b{color:var(--text-secondary);font-size:14px}
+.empty b{color:var(--text-secondary);font-size:var(--fs-14)}
 .mx-table{border-collapse:separate;border-spacing:6px}
-.axis{font-size:12.5px;color:var(--text-primary);font-weight:500;text-align:center;padding:3px 8px;
+.axis{font-size:var(--fs-12-5);color:var(--text-primary);font-weight:500;text-align:center;padding:3px 8px;
   background:var(--bg-input);border-radius:3px;box-shadow:var(--highlight-top)}
-.corner{color:var(--text-group);font-size:10.5px;font-weight:400;letter-spacing:.04em}
-.zoom{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-group)}
+.corner{color:var(--text-group);font-size:var(--fs-10-5);font-weight:400;letter-spacing:.04em}
+.zoom{display:flex;align-items:center;gap:6px;font-size:var(--fs-11);color:var(--text-group)}
 .zoom input{width:92px}
 .cell{position:relative;background:var(--bg-surface);border-radius:4px;cursor:zoom-in;outline:none;
   box-shadow:inset 0 0 0 1px var(--border-subtle);overflow:hidden}
 .cell:focus-visible{box-shadow:inset 0 0 0 2px var(--accent)}
 .cell img{width:100%;height:100%;object-fit:cover;display:block}
-.cell .ph{display:grid;place-items:center;height:100%;color:var(--text-group);font-size:11px}
+.cell .ph{display:grid;place-items:center;height:100%;color:var(--text-group);font-size:var(--fs-11)}
 .cell.running,.cell.saving{box-shadow:inset 0 0 0 1px rgba(210,245,120,.35)}
 .cell.failed{box-shadow:inset 0 0 0 1px rgba(215,124,124,.4)}
-.retry{position:absolute;right:4px;top:4px;font-size:9.5px;padding:0 4px;background:#000000b0;
+.retry{position:absolute;right:4px;top:4px;font-size:var(--fs-9-5);padding:0 4px;background:#000000b0;
   border:1px solid rgba(215,124,124,.5);color:#E9A5A5;border-radius:2px}
-.lb{position:absolute;left:4px;bottom:3px;font-size:9.5px;color:#fff;background:#000000a0;padding:0 4px;border-radius:2px}
+.lb{position:absolute;left:4px;bottom:3px;font-size:var(--fs-9-5);color:#fff;background:#000000a0;padding:0 4px;border-radius:2px}
 </style>

@@ -61,8 +61,8 @@ const bad = computed(() => props.lo > props.hi)
 
 <style scoped>
 .rf{display:flex;flex-direction:column;gap:5px}
-.lbl{display:flex;justify-content:space-between;font-size:12px;color:var(--text-secondary)}
-.dim{color:var(--text-group);font-size:10.5px}
+.lbl{display:flex;justify-content:space-between;font-size:var(--fs-12);color:var(--text-secondary)}
+.dim{color:var(--text-group);font-size:var(--fs-10-5)}
 .track{position:relative;height:22px;display:flex;align-items:center}
 .rail{position:absolute;left:0;right:0;height:4px;border-radius:2px;background:var(--bg-input);
   box-shadow:inset 0 0 0 1px var(--border-default)}
@@ -71,8 +71,8 @@ const bad = computed(() => props.lo > props.hi)
   border:1px solid var(--border-selected);cursor:ew-resize;box-shadow:var(--highlight-top);touch-action:none}
 .handle:hover{background:var(--accent)}
 .nums{display:grid;grid-template-columns:1fr 1fr;gap:6px}
-.n{display:flex;align-items:center;gap:4px;font-size:10.5px;color:var(--text-group)}
-.n input{height:22px;font-size:11px}
-.err{font-size:10.5px;color:var(--danger)}
+.n{display:flex;align-items:center;gap:4px;font-size:var(--fs-10-5);color:var(--text-group)}
+.n input{height:22px;font-size:var(--fs-11)}
+.err{font-size:var(--fs-10-5);color:var(--danger)}
 .bad .fill{background:rgba(215,124,124,.5)}
 </style>

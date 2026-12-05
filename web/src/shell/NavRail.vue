@@ -78,8 +78,8 @@ button{display:flex;align-items:center;gap:10px;height:36px;padding:0 9px;border
   color:var(--text-group);box-shadow:none;border-radius:var(--r-sm);white-space:nowrap;overflow:hidden}
 button:hover{background:var(--bg-hover);color:var(--text-secondary)}
 button.on{background:var(--bg-selected);color:var(--text-primary);box-shadow:0 0 0 1px var(--border-selected) inset}
-.tgl{color:var(--text-group);font-size:11.5px}
-.txt{font-size:12.5px;overflow:hidden;text-overflow:ellipsis}
+.tgl{color:var(--text-group);font-size:var(--fs-11-5)}
+.txt{font-size:var(--fs-12-5);overflow:hidden;text-overflow:ellipsis}
 .items{display:flex;flex-direction:column;gap:2px;flex:1;margin-top:4px}
 .bottom{display:flex;flex-direction:column;border-top:1px solid var(--border-subtle);padding-top:6px}
 .resizer{position:absolute;top:0;right:-2px;bottom:0;width:4px;cursor:col-resize}

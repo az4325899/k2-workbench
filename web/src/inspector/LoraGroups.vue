@@ -136,31 +136,31 @@ const summary = computed(() => {
 .lg{display:flex;flex-direction:column;gap:8px}
 .lgcard{border:1px solid var(--border-subtle);border-radius:var(--r-sm);padding:6px 8px;background:var(--bg-input)}
 .lgh{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.lgh .cat{width:104px;height:22px;padding:0 4px;font-size:11px}
-.lgh .n{width:40px;height:22px;padding:0 4px;font-size:11px;text-align:right}
+.lgh .cat{width:104px;height:22px;padding:0 4px;font-size:var(--fs-11)}
+.lgh .n{width:40px;height:22px;padding:0 4px;font-size:var(--fs-11);text-align:right}
 .grow{flex:1}
 .lgm{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px}
-.chip{display:inline-flex;align-items:center;gap:4px;height:20px;padding:0 3px 0 7px;font-size:10.5px;
+.chip{display:inline-flex;align-items:center;gap:4px;height:20px;padding:0 3px 0 7px;font-size:var(--fs-10-5);
   background:var(--bg-surface);border:1px solid var(--border-subtle);border-radius:10px;box-shadow:none;color:var(--text-secondary)}
 .chip:hover{border-color:var(--border-default);color:var(--text-primary)}
 .chip.bad{border-color:rgba(215,124,124,.5);color:#D99}
-.chip.bad::after{content:'!';font-size:9px;margin-left:2px}
-.lgwarn{margin-top:6px;padding:3px 6px;font-size:10.5px;color:#D99;background:rgba(215,124,124,.08);
+.chip.bad::after{content:'!';font-size:var(--fs-9);margin-left:2px}
+.lgwarn{margin-top:6px;padding:3px 6px;font-size:var(--fs-10-5);color:#D99;background:rgba(215,124,124,.08);
   border:1px solid rgba(215,124,124,.25);border-radius:3px}
 .lgrow{display:flex;align-items:center;gap:6px}
 .lgrow .srch{flex:1}
-.showall{display:flex;align-items:center;gap:3px;font-size:10px;color:var(--text-group);white-space:nowrap}
+.showall{display:flex;align-items:center;gap:3px;font-size:var(--fs-10);color:var(--text-group);white-space:nowrap}
 .warn{color:var(--warning)}
 .pickrow.bad{color:#B98}
-.pickrow em{font-style:normal;font-size:9px;margin-left:6px;opacity:.75}
+.pickrow em{font-style:normal;font-size:var(--fs-9);margin-left:6px;opacity:.75}
 .chip i{font-style:normal;opacity:.6;padding:0 3px}
 .lgadd{margin-top:6px}
-.lgadd .srch{width:100%;height:22px;font-size:11px}
+.lgadd .srch{width:100%;height:22px;font-size:var(--fs-11)}
 .lglist{max-height:96px;overflow:auto;margin-top:4px;display:flex;flex-direction:column;gap:1px}
-.pickrow{text-align:left;padding:2px 6px;font-size:10.5px;background:transparent;border:1px solid transparent;
+.pickrow{text-align:left;padding:2px 6px;font-size:var(--fs-10-5);background:transparent;border:1px solid transparent;
   border-radius:2px;box-shadow:none;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .pickrow:hover{background:var(--bg-hover);border-color:var(--border-subtle);color:var(--text-primary)}
 .addgrp{width:100%}
-.hint{color:var(--text-group);font-size:10.5px;line-height:1.5;margin:0}
-.dim{color:var(--text-group);font-size:10px}
+.hint{color:var(--text-group);font-size:var(--fs-10-5);line-height:1.5;margin:0}
+.dim{color:var(--text-group);font-size:var(--fs-10)}
 </style>

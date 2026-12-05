@@ -21,6 +21,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "data")
 CACHE_DIR = os.path.join(DATA, "civitai_cache")
 SECRET_FILE = os.path.join(DATA, "secret.dat")
+KEYRING_SERVICE = "studio-civitai"
+KEYRING_USER = "api-key"
 UA = "krea-studio/1.6 (+local use)"
 ALLOWED_HOSTS = ("civitai.com", "www.civitai.com", "image.civitai.com",
                  "civitai-prod.nyc3.digitaloceanspaces.com", "civitai-prod.nyc3.cdn.digitaloceanspaces.com")
@@ -54,9 +56,37 @@ def _dpapi(data: bytes, protect: bool) -> bytes:
         kernel32.LocalFree(blob_out.pbData)
 
 
+def _keyring():
+    """可选依赖：装了 keyring 就用系统钥匙串（Windows 凭据管理器 / macOS Keychain / Secret Service）。"""
+    if os.environ.get("STUDIO_NO_KEYRING"):
+        return None
+    try:
+        import keyring  # type: ignore
+        return keyring
+    except Exception:
+        return None
+
+
 def save_key(key: str) -> None:
     os.makedirs(DATA, exist_ok=True)
     key = (key or "").strip()
+    kr = _keyring()
+    if kr is not None:
+        try:
+            if key:
+                kr.set_password(KEYRING_SERVICE, KEYRING_USER, key)
+            else:
+                try:
+                    kr.delete_password(KEYRING_SERVICE, KEYRING_USER)
+                except Exception:
+                    pass
+            try:
+                os.remove(SECRET_FILE)
+            except OSError:
+                pass
+            return
+        except Exception:
+            pass          # 钥匙串不可用（未解锁/无后端）时退回本地文件
     if not key:
         try:
             os.remove(SECRET_FILE)
@@ -78,6 +108,14 @@ def save_key(key: str) -> None:
 
 
 def load_key() -> str:
+    kr = _keyring()
+    if kr is not None:
+        try:
+            value = kr.get_password(KEYRING_SERVICE, KEYRING_USER)
+            if value:
+                return value
+        except Exception:
+            pass
     try:
         with open(SECRET_FILE, "rb") as f:
             meta = json.loads(base64.b64decode(f.read()))
@@ -94,8 +132,15 @@ def key_state() -> dict:
     k = load_key()
     if not k:
         return {"configured": False}
+    mode = "dpapi" if os.name == "nt" else "plain"
+    if _keyring() is not None:
+        try:
+            if _keyring().get_password(KEYRING_SERVICE, KEYRING_USER):
+                mode = "keyring"
+        except Exception:
+            pass
     return {"configured": True, "hint": "…" + k[-4:] if len(k) > 4 else "已设置",
-            "len": len(k), "mode": "dpapi" if os.name == "nt" else "plain"}
+            "len": len(k), "mode": mode}
 
 
 # ---------------------------------------------------------------- 代理

@@ -156,27 +156,27 @@ const ST: Record<string, string> = {
 .wrap{height:100%;display:flex;flex-direction:column;min-height:0}
 .foot{display:flex;align-items:center;gap:10px;justify-content:space-between}
 .tools{display:flex;gap:4px;align-items:center}
-.tiny{padding:0 6px;font-size:10.5px;line-height:18px;background:transparent;border-color:var(--border-subtle);box-shadow:none}
+.tiny{padding:0 6px;font-size:var(--fs-10-5);line-height:18px;background:transparent;border-color:var(--border-subtle);box-shadow:none}
 .danger{color:var(--danger)}
 .head,.row{display:grid;grid-template-columns:26px 46px 170px minmax(0,1fr) 60px 88px 140px 56px;
   gap:8px;align-items:center}
-.head{padding:7px 12px;font-size:11px;color:var(--text-group);border-bottom:1px solid var(--border-subtle);
+.head{padding:7px 12px;font-size:var(--fs-11);color:var(--text-group);border-bottom:1px solid var(--border-subtle);
   background:var(--bg-surface);position:sticky;top:0;z-index:2}
 .body{flex:1;position:relative;overflow:auto;min-height:0}
 .spacer{position:relative}
-.row{position:absolute;left:0;right:0;height:34px;padding:0 12px;font-size:12px;
+.row{position:absolute;left:0;right:0;height:34px;padding:0 12px;font-size:var(--fs-12);
   border-bottom:1px solid var(--border-subtle);transition:background var(--dur) var(--ease)}
 .row:hover{background:var(--bg-hover)}
 .idx{color:var(--text-group)}
 .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .p{color:var(--text-group);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.st{font-size:10.5px;font-weight:400;padding:1px 6px;border:1px solid var(--border-default);
+.st{font-size:var(--fs-10-5);font-weight:400;padding:1px 6px;border:1px solid var(--border-default);
   border-radius:3px;color:var(--text-group)}
 .st.completed{color:var(--success);border-color:rgba(119,185,154,.4)}
 .st.failed,.st.interrupted,.st.recovery_required{color:var(--danger);border-color:rgba(215,124,124,.4)}
 .st.running,.st.submitted,.st.saving{color:var(--accent);border-color:rgba(210,245,120,.35)}
 .err{color:var(--danger);font-style:normal;margin-left:4px;cursor:help}
-.mini{padding:0 6px;font-size:11px}
+.mini{padding:0 6px;font-size:var(--fs-11)}
 .empty{padding:40px;text-align:center;color:var(--text-group)}
 .foot{padding:6px 12px;border-top:1px solid var(--border-subtle);background:var(--bg-surface)}
 </style>

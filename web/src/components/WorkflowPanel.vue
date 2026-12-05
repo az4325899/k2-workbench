@@ -171,22 +171,22 @@ header{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1
 .split{display:grid;grid-template-columns:280px minmax(0,1fr);flex:1;min-height:0}
 .left{border-right:1px solid var(--border-subtle);display:flex;flex-direction:column;gap:6px;padding:10px;min-height:0}
 .list{overflow:auto;flex:1}
-.it{display:flex;justify-content:space-between;gap:8px;padding:5px 7px;border-radius:3px;font-size:12px;cursor:pointer}
+.it{display:flex;justify-content:space-between;gap:8px;padding:5px 7px;border-radius:3px;font-size:var(--fs-12);cursor:pointer}
 .it:hover{background:var(--bg-hover)}
 .it.on{background:var(--bg-selected)}
 .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .right{padding:12px 14px;overflow:auto}
-.grp{font-size:11px;color:var(--text-group);letter-spacing:.06em;text-transform:uppercase;margin:12px 0 6px}
-.kv{display:grid;grid-template-columns:120px 1fr;gap:3px 8px;font-size:11.5px;color:var(--text-group)}
+.grp{font-size:var(--fs-11);color:var(--text-group);letter-spacing:.06em;text-transform:uppercase;margin:12px 0 6px}
+.kv{display:grid;grid-template-columns:120px 1fr;gap:3px 8px;font-size:var(--fs-11-5);color:var(--text-group)}
 .kv b{color:var(--text-primary);font-weight:500}
-.prompt{font-size:11.5px;line-height:1.5;background:var(--bg-input);padding:6px 8px;border-radius:3px;
+.prompt{font-size:var(--fs-11-5);line-height:1.5;background:var(--bg-input);padding:6px 8px;border-radius:3px;
   max-height:90px;overflow:auto;margin-bottom:6px}
-.opt{display:flex;gap:6px;align-items:center;font-size:11.5px;color:var(--text-secondary)}
+.opt{display:flex;gap:6px;align-items:center;font-size:var(--fs-11-5);color:var(--text-secondary)}
 .opt input{width:auto}
 .row{display:flex;gap:6px;flex-wrap:wrap}
-.tiny{padding:0 8px;font-size:11px;line-height:20px;background:transparent;border-color:var(--border-subtle);box-shadow:none}
+.tiny{padding:0 8px;font-size:var(--fs-11);line-height:20px;background:transparent;border-color:var(--border-subtle);box-shadow:none}
 .tiny.on{color:var(--accent);border-color:rgba(210,245,120,.45)}
-.err{color:var(--danger);font-size:11px;margin:6px 0}
-.warn{color:var(--warning);font-size:11px;margin:4px 0}
+.err{color:var(--danger);font-size:var(--fs-11);margin:6px 0}
+.warn{color:var(--warning);font-size:var(--fs-11);margin:4px 0}
 .pad{padding:14px}
 </style>

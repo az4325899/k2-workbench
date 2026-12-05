@@ -49,7 +49,7 @@ function commit() {
   padding:0 8px;cursor:ew-resize;overflow:hidden;user-select:none;box-shadow:var(--highlight-top)}
 .scrub:hover{border-color:var(--border-selected)}
 .fill{position:absolute;left:0;top:0;bottom:0;background:rgba(255,255,255,.07);}
-.name{position:relative;font-size:12px;color:var(--text-secondary)}
+.name{position:relative;font-size:var(--fs-12);color:var(--text-secondary)}
 .val{position:relative;color:var(--text-primary)}
 .val i{color:var(--text-group);font-style:normal;margin-left:2px}
 .edit{position:absolute;inset:1px;width:auto;padding:0 8px;text-align:right;border:0;background:var(--bg-elevated)}

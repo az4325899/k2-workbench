@@ -106,10 +106,10 @@ watch(() => props.modelValue, () => { if (!editing.value) txt.value = String(pro
 
 <style scoped>
 .pf{display:flex;flex-direction:column;gap:4px;position:relative}
-.lbl{display:flex;justify-content:space-between;position:relative;align-items:baseline;gap:6px;font-size:12px;color:var(--text-secondary);
+.lbl{display:flex;justify-content:space-between;position:relative;align-items:baseline;gap:6px;font-size:var(--fs-12);color:var(--text-secondary);
   min-height:16px}
-.rec{font-size:10px;color:var(--text-group)}
-.warn{font-size:10px;color:var(--warning)}
+.rec{font-size:var(--fs-10);color:var(--text-group)}
+.warn{font-size:var(--fs-10);color:var(--warning)}
 .tools{display:flex;gap:2px;flex:none}
 .track{position:relative;height:28px;background:var(--bg-input);border:1px solid var(--border-default);
   border-radius:var(--r-sm);display:flex;align-items:center;justify-content:flex-end;padding:0 8px;
@@ -118,10 +118,10 @@ watch(() => props.modelValue, () => { if (!editing.value) txt.value = String(pro
 .fill{position:absolute;left:0;top:0;bottom:0;background:rgba(255,255,255,.10);
   border-right:1px solid rgba(255,255,255,.32);transition:width 80ms linear}
 .mark{position:absolute;top:0;bottom:0;width:1px;background:rgba(255,255,255,.18)}
-.val{position:relative;color:var(--text-primary);font-size:12px}
+.val{position:relative;color:var(--text-primary);font-size:var(--fs-12)}
 .val i{color:var(--text-group);font-style:normal;margin-left:2px}
 .num{position:absolute;inset:1px;width:auto;text-align:right;border:0;background:var(--bg-elevated);padding:0 8px}
-.tiny{padding:0 5px;font-size:10px;line-height:15px;background:transparent;border-color:transparent;box-shadow:none;
+.tiny{padding:0 5px;font-size:var(--fs-10);line-height:15px;background:transparent;border-color:transparent;box-shadow:none;
   color:var(--text-group)}
 .tiny:hover{color:var(--text-primary);background:var(--bg-hover)}
 .tiny.on{color:var(--accent)}

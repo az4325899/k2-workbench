@@ -79,12 +79,12 @@ onUnmounted(() => {})
 .pal{width:min(640px,92vw);max-height:64vh;background:var(--bg-surface);border:1px solid var(--border-default);
   border-radius:var(--r-lg);box-shadow:0 24px 64px #000b,var(--highlight-top);display:flex;flex-direction:column;overflow:hidden}
 header{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--border-subtle)}
-header input{border:0;background:transparent;flex:1;font-size:13px}
-header .mono{color:var(--text-group);font-size:10.5px;border:1px solid var(--border-default);border-radius:3px;padding:0 4px}
+header input{border:0;background:transparent;flex:1;font-size:var(--fs-13)}
+header .mono{color:var(--text-group);font-size:var(--fs-10-5);border:1px solid var(--border-default);border-radius:3px;padding:0 4px}
 .list{overflow:auto;padding:6px}
 .item{display:flex;justify-content:space-between;align-items:center;padding:7px 10px;border-radius:var(--r-sm);
-  font-size:12.5px;cursor:pointer}
+  font-size:var(--fs-12-5);cursor:pointer}
 .item.on{background:var(--bg-selected);box-shadow:0 0 0 1px var(--border-selected) inset}
-.hint{color:var(--text-group);font-size:10.5px}
+.hint{color:var(--text-group);font-size:var(--fs-10-5)}
 .none{padding:16px;text-align:center;color:var(--text-group)}
 </style>

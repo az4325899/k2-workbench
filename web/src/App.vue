@@ -168,13 +168,13 @@ function startDrag(e: PointerEvent) {
 .toast{position:fixed;right:16px;bottom:42px;z-index:120;display:flex;align-items:center;gap:10px;
   max-width:min(560px,72vw);padding:8px 10px 8px 12px;background:var(--bg-elevated);
   border:1px solid var(--border-default);border-left:2px solid var(--accent);border-radius:6px;
-  box-shadow:0 16px 40px #000c;font-size:12px;color:var(--text-primary);animation:tin .16s var(--ease)}
+  box-shadow:0 16px 40px #000c;font-size:var(--fs-12);color:var(--text-primary);animation:tin .16s var(--ease)}
 @keyframes tin{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
 .toast .tmsg{min-width:0;overflow-wrap:anywhere;max-height:6em;overflow:auto}
-.toast .tact{padding:2px 8px;font-size:11px;background:transparent;border:1px solid var(--border-selected);
+.toast .tact{padding:2px 8px;font-size:var(--fs-11);background:transparent;border:1px solid var(--border-selected);
   color:var(--accent);box-shadow:none;flex:none}
 .toast .tact:hover{background:var(--bg-hover)}
-.toast .tclose{padding:0 4px;background:transparent;border:0;box-shadow:none;color:var(--text-group);flex:none;font-size:13px}
+.toast .tclose{padding:0 4px;background:transparent;border:0;box-shadow:none;color:var(--text-group);flex:none;font-size:var(--fs-13)}
 .toast .tclose:hover{color:var(--text-primary)}
 .rz{position:absolute;top:44px;bottom:30px;width:5px;cursor:col-resize;z-index:20}
 .rz:hover{background:rgba(210,245,120,.25)}

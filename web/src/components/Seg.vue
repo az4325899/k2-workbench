@@ -12,7 +12,7 @@ const emit = defineEmits<{ 'update:modelValue': [v: string] }>()
 <style scoped>
 .seg{display:flex;gap:2px;padding:2px;background:var(--bg-input);border:1px solid var(--border-default);
   border-radius:var(--r-sm);box-shadow:var(--highlight-top)}
-.seg button{flex:1;border:0;background:transparent;padding:3px 6px;font-size:11.5px;color:var(--text-secondary);
+.seg button{flex:1;border:0;background:transparent;padding:3px 6px;font-size:var(--fs-11-5);color:var(--text-secondary);
   border-radius:3px;box-shadow:none}
 .seg button.on{background:var(--bg-selected);color:var(--text-primary);box-shadow:0 0 0 1px var(--border-selected) inset}
 </style>

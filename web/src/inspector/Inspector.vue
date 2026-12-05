@@ -382,7 +382,7 @@ async function applyPreset(n: string) {
                @update:model-value="(v: string) => put('up', +v)" />
         </div>
         <div class="segline" title="在第 2 次结果的基础上继续放大重采样，轮次越多越大也越慢">
-          <span class="mono dim" style="font-size:10.5px">采样轮次</span>
+          <span class="mono dim" style="font-size:var(--fs-10-5)">采样轮次</span>
           <Seg :model-value="String(upPassesNow)"
                :options="[{ v: '2', t: '2 次' }, { v: '3', t: '3 次' }, { v: '4', t: '4 次' }]"
                @update:model-value="(v: string) => put('upPasses', +v)" />
@@ -610,41 +610,41 @@ async function applyPreset(n: string) {
 .insp{grid-row:2;width:100%;min-width:0;background:var(--bg-surface);border-left:1px solid var(--border-subtle);
   display:flex;flex-direction:column;overflow:auto}
 .scopebar{display:flex;align-items:center;gap:8px;padding:8px 12px 6px}
-.repair-ttl{font-size:12px;font-weight:600;color:var(--text-primary)}
+.repair-ttl{font-size:var(--fs-12);font-weight:600;color:var(--text-primary)}
 .grow{flex:1}
 .presets{display:flex;gap:2px;flex:none}
 .scopeseg{flex:1;min-width:0}
-.scopehint{padding:0 12px 8px;color:var(--text-group);font-size:10.5px;border-bottom:1px solid var(--border-subtle)}
+.scopehint{padding:0 12px 8px;color:var(--text-group);font-size:var(--fs-10-5);border-bottom:1px solid var(--border-subtle)}
 .scopehint .mixed{color:var(--warning)}
 section{border-bottom:1px solid var(--border-subtle)}
 .pad{padding:8px 12px 14px}
 .field{display:flex;flex-direction:column;gap:4px}
 .two{display:grid;grid-template-columns:1fr 1fr;gap:6px}
-.lbl{font-size:12px;color:var(--text-secondary)}
-.lock{float:right;font-style:normal;font-size:10px;color:var(--accent);cursor:pointer;
+.lbl{font-size:var(--fs-12);color:var(--text-secondary)}
+.lock{float:right;font-style:normal;font-size:var(--fs-10);color:var(--accent);cursor:pointer;
   border:1px solid rgba(210,245,120,.35);border-radius:3px;padding:0 4px}
-.readout{display:flex;justify-content:space-between;font-size:11px;color:var(--text-group);
+.readout{display:flex;justify-content:space-between;font-size:var(--fs-11);color:var(--text-group);
   padding:5px 8px;background:var(--bg-input);border:1px solid var(--border-subtle);border-radius:var(--r-sm)}
 .readout b{color:var(--text-primary)}
 .planline{gap:6px;align-items:baseline;justify-content:flex-start}
-.planline b{font-size:12px}
+.planline b{font-size:var(--fs-12)}
 .ratios{display:grid;grid-template-columns:repeat(6,1fr);gap:3px}
-.ratios button{padding:4px 0;font-size:11px;background:var(--bg-input);border:1px solid var(--border-default);
+.ratios button{padding:4px 0;font-size:var(--fs-11);background:var(--bg-input);border:1px solid var(--border-default);
   box-shadow:none;color:var(--text-secondary);border-radius:3px}
 .ratios button.on{background:var(--bg-selected);color:var(--text-primary);border-color:var(--border-selected)}
 .whrow{display:flex;align-items:center;gap:6px;margin-top:8px}
-.whrow label{flex:1;display:flex;align-items:center;gap:5px;font-size:11px;color:var(--text-group)}
-.whrow input{flex:1;min-width:0;height:24px;font-size:12px;font-variant-numeric:tabular-nums}
-.whrow .x{color:var(--text-group);font-size:11px}
+.whrow label{flex:1;display:flex;align-items:center;gap:5px;font-size:var(--fs-11);color:var(--text-group)}
+.whrow input{flex:1;min-width:0;height:24px;font-size:var(--fs-12);font-variant-numeric:tabular-nums}
+.whrow .x{color:var(--text-group);font-size:var(--fs-11)}
 .segline{margin-top:8px}
 .gsum{float:right;margin-right:6px;font-weight:400;color:var(--text-secondary);letter-spacing:0}
 .adv{margin-top:10px;padding-top:8px;border-top:1px dashed var(--border-subtle)}
-.tiny{padding:0 6px;font-size:10px;line-height:18px;background:transparent;border-color:var(--border-subtle);box-shadow:none}
+.tiny{padding:0 6px;font-size:var(--fs-10);line-height:18px;background:transparent;border-color:var(--border-subtle);box-shadow:none}
 .genbar{position:sticky;bottom:0;display:flex;align-items:center;gap:8px;padding:10px 12px;
   background:var(--bg-surface);border-top:1px solid var(--border-subtle);margin-top:auto;
   box-shadow:0 -8px 16px rgba(0,0,0,.25)}
 .est{display:flex;align-items:baseline;gap:5px;color:var(--text-group)}
-.est b{color:var(--text-primary);font-size:15px;font-weight:600}
+.est b{color:var(--text-primary);font-size:var(--fs-15);font-weight:600}
 .cfg-off{margin-top:6px;color:var(--warning);line-height:1.5}
-.est .draftn{margin-left:6px;color:var(--warning);font-size:10.5px}
+.est .draftn{margin-left:6px;color:var(--warning);font-size:var(--fs-10-5)}
 </style>

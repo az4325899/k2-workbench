@@ -317,33 +317,33 @@ function applyHandoff() {
 .create-tools{flex:1;min-width:0;height:100%;overflow-x:auto;scrollbar-width:thin}
 .create-tools > *,.queue-tools{flex:none}
 .queue-tools{padding-left:6px;border-left:1px solid var(--border-subtle)}
-.ttl{font-size:12.5px;letter-spacing:.02em}
-.wchip{font-size:10.5px;color:var(--text-secondary);background:var(--bg-input);border:1px solid var(--border-subtle);
+.ttl{font-size:var(--fs-12-5);letter-spacing:.02em}
+.wchip{font-size:var(--fs-10-5);color:var(--text-secondary);background:var(--bg-input);border:1px solid var(--border-subtle);
   border-radius:2px;padding:1px 6px;max-width:220px;overflow:hidden;text-overflow:ellipsis}
-.state{display:flex;align-items:center;gap:5px;font-size:11px;color:var(--text-primary)}
+.state{display:flex;align-items:center;gap:5px;font-size:var(--fs-11);color:var(--text-primary)}
 .state i{width:6px;height:6px;border-radius:50%;background:var(--accent)}
-.wbh button{font-size:11.5px;padding:3px 8px}
+.wbh button{font-size:var(--fs-11-5);padding:3px 8px}
 .wbh .draftbtn{color:var(--warning)}
-.wbh .batchsel{width:172px;height:24px;font-size:11.5px;padding:0 22px 0 8px;flex:none}
+.wbh .batchsel{width:172px;height:24px;font-size:var(--fs-11-5);padding:0 22px 0 8px;flex:none}
 .wbh .vsep{width:1px;height:16px;background:var(--border-subtle);margin:0 6px}
 .handoff{display:flex;align-items:center;gap:8px;padding:5px 12px;background:rgba(210,245,120,.05);
-  border-bottom:1px solid rgba(210,245,120,.22);font-size:11.5px;flex:0 0 auto}
+  border-bottom:1px solid rgba(210,245,120,.22);font-size:var(--fs-11-5);flex:0 0 auto}
 .handoff b{color:var(--accent);font-weight:600}
 .handoff > *{flex-shrink:0}
 .entries{display:flex;align-items:center;gap:6px;padding:5px 12px;border-bottom:1px solid var(--border-subtle);
   background:var(--bg-surface);flex:0 0 auto;overflow-x:auto;white-space:nowrap}
 .entries > *{flex-shrink:0}
-.entries button{font-size:11.5px;padding:3px 9px}
+.entries button{font-size:var(--fs-11-5);padding:3px 9px}
 .editor{flex:0 0 auto;display:flex;flex-direction:column;padding:4px 12px 8px;min-width:0}
 .editor :deep(.comp){flex:0 0 auto;min-height:0}
-.editor :deep(.comp .ta){font-size:13px;line-height:1.6}
+.editor :deep(.comp .ta){font-size:var(--fs-13);line-height:1.6}
 .results{flex:1 1 auto;border-bottom:1px solid var(--border-subtle);background:var(--bg-canvas);
   display:flex;flex-direction:column;min-height:0}
 .results.shut{flex:0 0 auto}
-.rh{display:flex;align-items:center;gap:8px;padding:5px 12px;font-size:11.5px;cursor:pointer;flex:0 0 auto}
+.rh{display:flex;align-items:center;gap:8px;padding:5px 12px;font-size:var(--fs-11-5);cursor:pointer;flex:0 0 auto}
 .rh b{font-weight:600;color:var(--text-primary)}
 .qsum{display:flex;align-items:center;gap:4px;margin-left:2px}
-.qchip{padding:1px 6px;font-size:10.5px;line-height:16px;background:transparent;border:1px solid var(--border-subtle);
+.qchip{padding:1px 6px;font-size:var(--fs-10-5);line-height:16px;background:transparent;border:1px solid var(--border-subtle);
   border-radius:3px;color:var(--text-group);box-shadow:none;flex:none}
 .qchip b{font-weight:600;color:var(--text-secondary);margin-left:2px}
 .qchip:hover:not(:disabled){border-color:var(--border-selected);color:var(--text-primary)}
@@ -365,14 +365,14 @@ function applyHandoff() {
 .thumbs.big{align-items:start}
 .thumbs.big .th{aspect-ratio:var(--ar, 3 / 4)}
 .thumbs.big .th img{object-fit:cover}
-.th figcaption{position:absolute;left:0;right:0;bottom:0;font-size:10px;color:#e8e8ea;
+.th figcaption{position:absolute;left:0;right:0;bottom:0;font-size:var(--fs-10);color:#e8e8ea;
   padding:2px 5px;background:rgba(0,0,0,.55);text-align:left}
 .th:hover{box-shadow:inset 0 0 0 1px var(--border-selected)}
-.empty{grid-column:1/-1;font-size:11.5px;color:var(--text-group);padding:18px 4px}
-.rng{display:flex;align-items:center;gap:6px;font-size:10.5px;color:var(--text-group);flex:none}
+.empty{grid-column:1/-1;font-size:var(--fs-11-5);color:var(--text-group);padding:18px 4px}
+.rng{display:flex;align-items:center;gap:6px;font-size:var(--fs-10-5);color:var(--text-group);flex:none}
 .rng input[type=range]{width:104px;height:16px}
 .grow{flex:1}
 .dim{color:var(--text-group)}
 .ell{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:340px}
-.tiny{padding:1px 7px;font-size:10.5px;line-height:17px}
+.tiny{padding:1px 7px;font-size:var(--fs-10-5);line-height:17px}
 </style>

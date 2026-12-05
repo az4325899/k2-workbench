@@ -43,8 +43,8 @@ const stepTxt = computed(() => (props.total ? `STEP ${String(props.step).padStar
 .br{right:8px;bottom:8px;border-left:0;border-top:0}
 .hud{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;
   gap:4px;color:#E8E8EC;text-shadow:0 1px 4px #000}
-.hud .mono{font-size:11.5px;letter-spacing:.14em;color:#D8DADF}
-.hud .sub{font-size:10px;color:#9EA3AC;letter-spacing:.06em}
+.hud .mono{font-size:var(--fs-11-5);letter-spacing:.14em;color:#D8DADF}
+.hud .sub{font-size:var(--fs-10);color:#9EA3AC;letter-spacing:.06em}
 .thread{position:absolute;left:0;right:0;bottom:0;height:2px;background:rgba(255,255,255,.07)}
 .thread i{display:block;height:100%;background:var(--accent);transition:width 200ms var(--ease)}
 </style>

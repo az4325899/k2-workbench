@@ -329,10 +329,10 @@ onMounted(async () => {
 .lh{display:flex;align-items:center;gap:10px;padding:6px 12px;background:var(--bg-surface);
   border-bottom:1px solid var(--border-subtle);flex:0 0 auto;flex-wrap:nowrap;overflow-x:auto;white-space:nowrap}
 .lh > *{flex-shrink:0}
-.ttl{font-size:12.5px}
+.ttl{font-size:var(--fs-12-5)}
 .segv{display:flex;gap:2px;background:var(--bg-input);padding:2px;border-radius:var(--r-sm);
   border:1px solid var(--border-default)}
-.segv button{border:0;background:transparent;padding:3px 9px;box-shadow:none;color:var(--text-group);font-size:11.5px}
+.segv button{border:0;background:transparent;padding:3px 9px;box-shadow:none;color:var(--text-group);font-size:var(--fs-11-5)}
 .segv button.on{background:var(--bg-selected);color:var(--text-primary)}
 .grow{flex:1}
 .dim{color:var(--text-group)}
@@ -342,9 +342,9 @@ onMounted(async () => {
 .lbody.noedit{grid-template-columns:210px minmax(0,1fr)}
 .cats{border-right:1px solid var(--border-subtle);background:var(--bg-app);display:flex;flex-direction:column;
   padding:8px 6px;gap:2px;min-height:0;overflow-y:auto}
-.ch{font-size:10.5px;color:var(--text-group);letter-spacing:.06em;padding:2px 6px 6px}
+.ch{font-size:var(--fs-10-5);color:var(--text-group);letter-spacing:.06em;padding:2px 6px 6px}
 .cat{display:flex;align-items:center;gap:6px;justify-content:flex-start;height:28px;padding:0 7px;
-  background:transparent;border:0;box-shadow:none;color:var(--text-secondary);font-size:11.5px;border-radius:var(--r-sm)}
+  background:transparent;border:0;box-shadow:none;color:var(--text-secondary);font-size:var(--fs-11-5);border-radius:var(--r-sm)}
 .cat:hover{background:var(--bg-hover)}
 .cat.on{background:var(--bg-selected);color:var(--text-primary)}
 .cat .catops{margin-left:auto;display:none;gap:2px}
@@ -353,50 +353,50 @@ onMounted(async () => {
   color:var(--text-group)}
 .cat .catops i:hover{background:var(--bg-elevated);color:var(--text-primary)}
 .addcat{display:flex;gap:3px;margin-top:6px;padding:0 2px}
-.addcat input{height:22px;font-size:11px;padding:1px 5px}
+.addcat input{height:22px;font-size:var(--fs-11);padding:1px 5px}
 .addcat button{height:22px;padding:0 6px}
 .tags{display:flex;flex-direction:column;min-height:0}
 .tgbar{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--border-subtle);flex:0 0 auto}
-.srch{height:26px;font-size:11.5px;flex:1;max-width:360px}
-.tgbar button{font-size:11.5px;padding:3px 9px}
+.srch{height:26px;font-size:var(--fs-11-5);flex:1;max-width:360px}
+.tgbar button{font-size:var(--fs-11-5);padding:3px 9px}
 .chips{flex:1;display:flex;flex-wrap:wrap;gap:6px;align-content:flex-start;padding:12px}
-.chip{display:flex;align-items:center;gap:5px;padding:3px 8px;font-size:11.5px;border-radius:var(--r-sm);
+.chip{display:flex;align-items:center;gap:5px;padding:3px 8px;font-size:var(--fs-11-5);border-radius:var(--r-sm);
   background:var(--bg-input);border:1px solid var(--border-subtle);color:var(--text-secondary);box-shadow:none}
 .chip:hover{border-color:var(--border-selected);color:var(--text-primary)}
 .chip.edit{border-color:var(--accent);color:var(--text-primary)}
-.chip .catn{font-size:9.5px;color:var(--text-group)}
+.chip .catn{font-size:var(--fs-9-5);color:var(--text-group)}
 .chip .fav{color:var(--accent);font-style:normal}
 .editp{border-left:1px solid var(--border-subtle);background:var(--bg-surface);padding:10px 12px;
   display:flex;flex-direction:column;gap:7px;min-height:0;overflow-y:auto}
-.eh{font-size:11px;color:var(--text-group);letter-spacing:.06em;text-transform:uppercase}
-.fl{display:flex;flex-direction:column;gap:3px;font-size:10.5px;color:var(--text-group)}
-.fl input,.fl textarea{font-size:11.5px}
+.eh{font-size:var(--fs-11);color:var(--text-group);letter-spacing:.06em;text-transform:uppercase}
+.fl{display:flex;flex-direction:column;gap:3px;font-size:var(--fs-10-5);color:var(--text-group)}
+.fl input,.fl textarea{font-size:var(--fs-11-5)}
 .two{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .acts{display:flex;align-items:center;gap:6px;margin-top:4px}
-.tiny{padding:1px 8px;font-size:10.5px;line-height:18px}
+.tiny{padding:1px 8px;font-size:var(--fs-10-5);line-height:18px}
 .danger{color:var(--danger)}
-.empty{padding:26px 10px;color:var(--text-group);font-size:11.5px;text-align:center}
+.empty{padding:26px 10px;color:var(--text-group);font-size:var(--fs-11-5);text-align:center}
 
 .pbody{flex:1;display:flex;flex-direction:column;min-height:0}
 .pbar{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--border-subtle);
   flex:0 0 auto;flex-wrap:nowrap;overflow-x:auto;white-space:nowrap}
 .pbar > *{flex-shrink:0}
-.pbar button,.pbar .file{font-size:11.5px;padding:3px 9px}
+.pbar button,.pbar .file{font-size:var(--fs-11-5);padding:3px 9px}
 .vf{width:1px;height:14px;background:var(--border-default)}
-.file{font-size:11px;color:var(--text-secondary);border:1px solid var(--border-default);border-radius:var(--r-sm);
+.file{font-size:var(--fs-11);color:var(--text-secondary);border:1px solid var(--border-default);border-radius:var(--r-sm);
   padding:3px 8px;cursor:pointer;background:var(--bg-elevated)}
 .file input{display:none}
 .padd{display:flex;gap:8px;padding:8px 12px;border-bottom:1px solid var(--border-subtle);flex:0 0 auto}
-.padd textarea{flex:1;font-size:11.5px;resize:vertical}
+.padd textarea{flex:1;font-size:var(--fs-11-5);resize:vertical}
 .padd button{padding:0 14px}
 .plist{flex:1;min-height:0;overflow-y:auto;padding:8px 12px 20px;display:flex;flex-direction:column;gap:8px}
 .rbody{flex:1;min-height:0;display:flex;flex-direction:column}
 .prow{border:1px solid var(--border-subtle);border-radius:var(--r-sm);padding:7px 9px;background:var(--bg-surface);
   display:flex;flex-direction:column;gap:5px}
-.ph{display:flex;align-items:center;gap:8px;font-size:11.5px;flex-wrap:nowrap}
+.ph{display:flex;align-items:center;gap:8px;font-size:var(--fs-11-5);flex-wrap:nowrap}
 .ph b{font-weight:600;max-width:340px}
-.ph button{font-size:11px;padding:0 5px}
-.st{font-size:12px;padding:0 2px;color:var(--text-group);background:transparent;border:0;box-shadow:none}
+.ph button{font-size:var(--fs-11);padding:0 5px}
+.st{font-size:var(--fs-12);padding:0 2px;color:var(--text-group);background:transparent;border:0;box-shadow:none}
 .st.on{color:var(--accent)}
-.ptxt{margin:0;font-size:11px;color:var(--text-secondary);line-height:1.55;max-height:60px;overflow:hidden}
+.ptxt{margin:0;font-size:var(--fs-11);color:var(--text-secondary);line-height:1.55;max-height:60px;overflow:hidden}
 </style>

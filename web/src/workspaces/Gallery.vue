@@ -982,40 +982,40 @@ const ratioOpts = computed(() => {
 .gbar{display:flex;align-items:center;gap:10px;padding:6px 12px;background:var(--bg-surface);
   border-bottom:1px solid var(--border-subtle);flex:0 0 auto;flex-wrap:nowrap;overflow-x:auto;white-space:nowrap}
 .gbar > *{flex-shrink:0}
-.ttl{font-size:12.5px}
+.ttl{font-size:var(--fs-12-5)}
 .segv{display:flex;gap:2px;background:var(--bg-input);padding:2px;border-radius:var(--r-sm);
   border:1px solid var(--border-default)}
-.segv button{border:0;background:transparent;padding:3px 8px;box-shadow:none;color:var(--text-group);font-size:11.5px}
+.segv button{border:0;background:transparent;padding:3px 8px;box-shadow:none;color:var(--text-group);font-size:var(--fs-11-5)}
 .segv button.on{background:var(--bg-selected);color:var(--text-primary)}
-.rng{display:flex;align-items:center;gap:5px;font-size:11px;color:var(--text-group)}
+.rng{display:flex;align-items:center;gap:5px;font-size:var(--fs-11);color:var(--text-group)}
 .rng input{width:84px}
-.rng .mono{width:30px;text-align:right;font-size:10px}
-.sorts{width:104px;font-size:11px}
-.gbar button{font-size:11.5px;padding:3px 8px}
+.rng .mono{width:30px;text-align:right;font-size:var(--fs-10)}
+.sorts{width:104px;font-size:var(--fs-11)}
+.gbar button{font-size:var(--fs-11-5);padding:3px 8px}
 .gbar button.on{color:var(--accent)}
 
 /* 筛选栏：横向滚动，任何宽度都不换行 */
 .gfilter{display:flex;align-items:center;gap:6px;padding:6px 12px;background:var(--bg-canvas);
   border-bottom:1px solid var(--border-subtle);flex:0 0 auto;flex-wrap:nowrap;white-space:nowrap;
-  overflow-x:auto;font-size:11.5px}
+  overflow-x:auto;font-size:var(--fs-11-5)}
 .gfilter > *{flex:0 0 auto}
-.gfilter input,.gfilter select{height:26px;font-size:11.5px;min-width:0}
+.gfilter input,.gfilter select{height:26px;font-size:var(--fs-11-5);min-width:0}
 .w180{width:180px}.w160{width:160px}.w140{width:140px}.w120{width:120px}.w110{width:110px}.w100{width:100px}.wcols{width:96px}
 .vf{width:1px;height:14px;background:var(--border-default);flex:0 0 auto}
 .chipbtn{padding:2px 8px;height:26px;background:var(--bg-elevated);border:1px solid var(--border-default);
-  border-radius:var(--r-sm);color:var(--text-secondary);font-size:11.5px}
+  border-radius:var(--r-sm);color:var(--text-secondary);font-size:var(--fs-11-5)}
 .chipbtn.on{color:var(--accent);border-color:rgba(210,245,120,.4)}
 .chipbtn:disabled{opacity:.45}
 
 /* 多选条 */
 .gsel{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;margin:8px 12px 0;
   background:var(--bg-surface);border:1px solid var(--border-default);border-radius:6px;
-  box-shadow:0 10px 28px #00000088;font-size:11.5px;flex:0 0 auto;align-self:flex-start;
+  box-shadow:0 10px 28px #00000088;font-size:var(--fs-11-5);flex:0 0 auto;align-self:flex-start;
   width:fit-content;max-width:calc(100% - 24px);flex-wrap:nowrap;overflow-x:auto;white-space:nowrap}
 .gsel > *{flex-shrink:0}
 .gsel b{color:var(--accent);font-weight:600}
-.gsel .grp{color:var(--text-group);font-size:10.5px}
-.gsel button{font-size:11.5px;padding:2px 8px;white-space:nowrap}
+.gsel .grp{color:var(--text-group);font-size:var(--fs-10-5)}
+.gsel button{font-size:var(--fs-11-5);padding:2px 8px;white-space:nowrap}
 .gsel .on{color:var(--accent);border-color:rgba(210,245,120,.45)}
 .gsel .danger{color:var(--danger);border-color:rgba(215,124,124,.45)}
 .sepv{width:1px;height:14px;background:var(--border-default);flex:0 0 auto}
@@ -1023,7 +1023,7 @@ const ratioOpts = computed(() => {
 .gsplit{flex:1;display:flex;min-height:0;min-width:0}
 .gproj{flex:0 0 196px;display:flex;flex-direction:column;min-height:0;border-right:1px solid var(--border-subtle);
   background:var(--bg-surface)}
-.gproj .allbtn{flex:none;margin:8px 8px 4px;padding:4px 8px;font-size:11.5px;background:transparent;
+.gproj .allbtn{flex:none;margin:8px 8px 4px;padding:4px 8px;font-size:var(--fs-11-5);background:transparent;
   border:1px solid var(--border-default);box-shadow:none;color:var(--text-secondary)}
 .gproj .allbtn.on{background:var(--bg-selected);color:var(--text-primary)}
 .gproj :deep(.proj){border-right:0;flex:1;min-height:0}
@@ -1039,12 +1039,12 @@ const ratioOpts = computed(() => {
 .card:hover{box-shadow:inset 0 0 0 1px var(--border-selected)}
 .card.sel{box-shadow:inset 0 0 0 2px var(--accent)}
 .card.cur{outline:1px solid var(--border-selected);outline-offset:-1px}
-.card .pick{position:absolute;left:6px;top:6px;width:16px;height:16px;padding:0;font-size:11px;line-height:1;
+.card .pick{position:absolute;left:6px;top:6px;width:16px;height:16px;padding:0;font-size:var(--fs-11);line-height:1;
   border-radius:3px;background:#000000a0;border:1px solid rgba(255,255,255,.25);color:var(--accent);z-index:2;
   opacity:0;transition:opacity var(--dur) var(--ease)}
 .card:hover .pick,.pick.on,.pick:focus-visible{opacity:1}
 .card .ov{position:absolute;left:0;right:0;top:0;display:flex;align-items:center;gap:6px;padding:4px 6px;
-  font-size:10px;color:#ddd;background:linear-gradient(rgba(0,0,0,.62),transparent);opacity:0;
+  font-size:var(--fs-10);color:#ddd;background:linear-gradient(rgba(0,0,0,.62),transparent);opacity:0;
   transition:opacity var(--dur) var(--ease)}
 .card:hover .ov,.ov:focus-within{opacity:1}
 .card .ov .dim{color:#9aa0aa}
@@ -1054,13 +1054,13 @@ const ratioOpts = computed(() => {
   padding:14px 4px 3px;background:linear-gradient(transparent,rgba(0,0,0,.7));opacity:0;
   transition:opacity var(--dur) var(--ease)}
 .card:hover .ratebar,.ratebar:focus-within{opacity:1}
-.st{font-size:11px;padding:0 1px;color:#9AA0AA;background:transparent;border:0;box-shadow:none;line-height:1}
+.st{font-size:var(--fs-11);padding:0 1px;color:#9AA0AA;background:transparent;border:0;box-shadow:none;line-height:1}
 .st.on{color:var(--accent)}
-.st.x{font-size:10px;color:var(--text-group)}
-.morebar,.locatebar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;color:var(--text-secondary);font-size:12px}
+.st.x{font-size:var(--fs-10);color:var(--text-group)}
+.morebar,.locatebar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;color:var(--text-secondary);font-size:var(--fs-12)}
 .morebar{justify-content:center;padding:14px}
 .locatebar{margin-bottom:10px}
-.empty{display:flex;flex-direction:column;align-items:center;gap:6px;padding:60px 0;color:var(--text-group);font-size:12px}
+.empty{display:flex;flex-direction:column;align-items:center;gap:6px;padding:60px 0;color:var(--text-group);font-size:var(--fs-12)}
 
 /* 详情面板 */
 .gdetail{position:relative;border-left:1px solid var(--border-subtle);background:var(--bg-surface);
@@ -1070,19 +1070,19 @@ const ratioOpts = computed(() => {
 
 .ctxmenu{position:fixed;z-index:95;background:var(--bg-elevated);border:1px solid var(--border-default);
   border-radius:var(--r-md);padding:4px;min-width:170px;box-shadow:0 16px 40px #000b}
-.ctxmenu button{display:block;width:100%;text-align:left;padding:5px 9px;font-size:12px;background:transparent;
+.ctxmenu button{display:block;width:100%;text-align:left;padding:5px 9px;font-size:var(--fs-12);background:transparent;
   border:0;box-shadow:none;border-radius:3px}
 .ctxmenu button:hover{background:var(--bg-selected)}
 .ctxmenu .danger{color:var(--danger)}
 .mask{position:fixed;inset:0;background:rgba(6,6,7,.6);z-index:92;display:flex;align-items:center;justify-content:center}
 .dlg{width:min(520px,92vw);background:var(--bg-surface);border:1px solid var(--border-default);
   border-radius:var(--r-lg);padding:14px;display:flex;flex-direction:column;gap:8px}
-.dlg h4{margin:0;font-size:13px}
-.dlg p{margin:0;font-size:11.5px;color:var(--text-secondary)}
+.dlg h4{margin:0;font-size:var(--fs-13)}
+.dlg p{margin:0;font-size:var(--fs-11-5);color:var(--text-secondary)}
 .reuse{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
-.reuse button{font-size:11.5px;padding:4px 9px}
+.reuse button{font-size:var(--fs-11-5);padding:4px 9px}
 .regenform{display:flex;flex-direction:column;gap:7px;margin:2px 0}
-.opt{display:flex;gap:8px;align-items:center;font-size:12px}
+.opt{display:flex;gap:8px;align-items:center;font-size:var(--fs-12)}
 .opt input{width:auto}
 .acts{display:flex;justify-content:flex-end;gap:8px}
 .warn{color:var(--warning)}

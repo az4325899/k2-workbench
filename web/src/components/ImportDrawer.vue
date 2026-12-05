@@ -185,24 +185,24 @@ async function pickFile(e: Event) {
 
 <style scoped>
 .dups{margin-top:8px;padding:8px;background:var(--bg-input);border-radius:var(--r-sm);max-height:140px;overflow:auto}
-.dups .k{font-size:10.5px;color:var(--text-group);margin-bottom:4px}
-.dup{font-size:10.5px;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dups .k{font-size:var(--fs-10-5);color:var(--text-group);margin-bottom:4px}
+.dup{font-size:var(--fs-10-5);color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .mask{position:fixed;inset:0;background:rgba(6,6,7,.72);z-index:50;display:flex;align-items:center;justify-content:center}
 .drawer{width:min(960px,92vw);max-height:86vh;background:var(--bg-surface);border:1px solid var(--border-default);
   border-radius:var(--r-lg);display:flex;flex-direction:column;overflow:auto;box-shadow:0 24px 64px #000b,var(--highlight-top)}
 .drawer > *{flex-shrink:0}
 .drawer > textarea{height:clamp(96px,22vh,220px)}
 header{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--border-subtle)}
-header b{font-size:13px}
-.target{margin:10px 14px 0;font-size:12px;color:var(--text-secondary);overflow-wrap:anywhere}
-.file{font-size:11.5px;color:var(--text-secondary);border:1px solid var(--border-default);border-radius:var(--r-sm);
+header b{font-size:var(--fs-13)}
+.target{margin:10px 14px 0;font-size:var(--fs-12);color:var(--text-secondary);overflow-wrap:anywhere}
+.file{font-size:var(--fs-11-5);color:var(--text-secondary);border:1px solid var(--border-default);border-radius:var(--r-sm);
   padding:4px 9px;cursor:pointer;background:var(--bg-elevated)}
 .file input{display:none}
-textarea{margin:12px 14px;width:auto;resize:vertical;line-height:1.5;font-size:12px}
+textarea{margin:12px 14px;width:auto;resize:vertical;line-height:1.5;font-size:var(--fs-12)}
 .opts{display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:0 14px 12px}
 footer{display:flex;align-items:center;gap:10px;padding:10px 14px;border-top:1px solid var(--border-subtle)}
-.hint{color:var(--text-group);font-size:11px}
+.hint{color:var(--text-group);font-size:var(--fs-11)}
 .cfg-hint{display:block;margin-top:4px}
-.keepdup{grid-column:1/-1;display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text-secondary)}
-.opts textarea{margin:4px 0 0;width:100%;resize:vertical;font-size:12px}
+.keepdup{grid-column:1/-1;display:flex;align-items:center;gap:6px;font-size:var(--fs-11-5);color:var(--text-secondary)}
+.opts textarea{margin:4px 0 0;width:100%;resize:vertical;font-size:var(--fs-12)}
 </style>

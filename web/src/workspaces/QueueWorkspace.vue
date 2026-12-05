@@ -400,7 +400,7 @@ function deleteTasks(tasks: Task[]) {
 
 <style scoped>
 .logpanel{max-height:220px;border-bottom:1px solid var(--border-subtle);background:var(--bg-input)}
-.logline{display:flex;gap:8px;padding:2px 12px;font-size:10.5px;color:var(--text-secondary)}
+.logline{display:flex;gap:8px;padding:2px 12px;font-size:var(--fs-10-5);color:var(--text-secondary)}
 .logline .dim{color:var(--text-group);min-width:64px}
 .queue{grid-row:2;grid-column:2;background:var(--bg-canvas);display:flex;flex-direction:column;min-height:0;min-width:0}
 .bar{display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:8px 12px;background:var(--bg-surface);
@@ -409,11 +409,11 @@ function deleteTasks(tasks: Task[]) {
 .selection{border-bottom:1px solid var(--border-subtle)}
 .notice{margin:0;padding:6px 12px;color:var(--text-secondary)}
 .notice.bad{color:var(--danger)}
-.filters .ghost{font-size:11.5px;padding:2px 9px}
+.filters .ghost{font-size:var(--fs-11-5);padding:2px 9px}
 .filters .ghost.on{background:var(--bg-selected);color:var(--text-primary)}
 .body{flex:1;overflow:auto;padding:0 12px 16px}
-table{width:100%;border-collapse:collapse;font-size:12px}
-th{text-align:left;color:var(--text-group);font-size:11px;font-weight:600;padding:0 8px;height:32px;
+table{width:100%;border-collapse:collapse;font-size:var(--fs-12)}
+th{text-align:left;color:var(--text-group);font-size:var(--fs-11);font-weight:600;padding:0 8px;height:32px;
   position:sticky;top:0;z-index:2;background:var(--bg-canvas);border-bottom:1px solid var(--border-subtle)}
 tbody tr{height:36px}
 td{padding:0 8px;border-bottom:1px solid var(--border-subtle);white-space:nowrap;vertical-align:middle}
@@ -425,11 +425,11 @@ tr:hover td{background:var(--bg-hover)}
 .why small{display:inline;margin-left:8px}
 .tools{min-width:140px}
 .tools button{margin:2px}
-.st{font-size:10.5px;padding:1px 6px;border:1px solid var(--border-default);border-radius:3px;color:var(--text-group)}
+.st{font-size:var(--fs-10-5);padding:1px 6px;border:1px solid var(--border-default);border-radius:3px;color:var(--text-group)}
 .st.failed,.st.interrupted,.st.recovery_required{color:var(--danger);border-color:rgba(215,124,124,.4)}
 .st.save_failed{color:var(--warning);border-color:rgba(214,180,119,.4)}
 .danger{color:var(--danger)}
-.mini{padding:0 8px;font-size:11px}
+.mini{padding:0 8px;font-size:var(--fs-11)}
 .empty{display:flex;flex-direction:column;align-items:center;gap:6px;padding:60px 0;color:var(--text-group)}
-.empty b{color:var(--text-secondary);font-size:14px}
+.empty b{color:var(--text-secondary);font-size:var(--fs-14)}
 </style>

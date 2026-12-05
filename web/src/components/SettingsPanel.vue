@@ -270,14 +270,14 @@ async function caps(force: number) {
 header{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--border-subtle)}
 .body{overflow:auto;padding:0 14px 14px}
 section{padding:12px 0;border-bottom:1px solid var(--border-subtle)}
-.warn{color:var(--warning);font-size:11px;margin-top:6px}
+.warn{color:var(--warning);font-size:var(--fs-11);margin-top:6px}
 .ell{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.logwrap{margin-top:8px;font-size:11px}
+.logwrap{margin-top:8px;font-size:var(--fs-11)}
 .logwrap summary{cursor:pointer;color:var(--text-secondary)}
 .logbox{margin:6px 0 0;padding:8px;background:var(--bg-input);border:1px solid var(--border-subtle);
-  border-radius:var(--r-sm);max-height:180px;overflow:auto;white-space:pre-wrap;font-size:10.5px;
+  border-radius:var(--r-sm);max-height:180px;overflow:auto;white-space:pre-wrap;font-size:var(--fs-10-5);
   line-height:1.5;color:var(--text-secondary)}
 .grp{padding:0 0 8px}
-.lbl{display:block;font-size:12px;color:var(--text-secondary);margin-bottom:4px}
+.lbl{display:block;font-size:var(--fs-12);color:var(--text-secondary);margin-bottom:4px}
 .row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 </style>
