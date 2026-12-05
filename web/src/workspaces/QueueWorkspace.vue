@@ -53,6 +53,34 @@ const pendingIds = computed(() => selected.value.filter(t => t.status === 'pendi
 const shownSelectable = computed(() => shown.value.filter(selectable))
 const allShownSelected = computed(() => shownSelectable.value.length > 0 && shownSelectable.value.every(t => S.selTasks.has(t.id)))
 
+/* ---------------- 虚拟滚动：只渲染可视行，表格上千条也不卡 ---------------- */
+const ROW_H = 36          // 与下方 CSS 的 tbody tr 高度一致
+const HEAD_H = 32         // 表头高度
+const OVERSCAN = 8
+const bodyEl = ref<HTMLElement>()
+const scrollTop = ref(0)
+const viewH = ref(0)
+
+const range = computed(() => {
+  const total = shown.value.length
+  if (!viewH.value) return { start: 0, end: Math.min(total, 40) }
+  const top = Math.max(0, scrollTop.value - HEAD_H)
+  const start = Math.max(0, Math.floor(top / ROW_H) - OVERSCAN)
+  const end = Math.min(total, start + Math.ceil(viewH.value / ROW_H) + OVERSCAN * 2)
+  return { start, end }
+})
+const visible = computed(() => shown.value.slice(range.value.start, range.value.end))
+
+function onBodyScroll(e: Event) {
+  scrollTop.value = (e.target as HTMLElement).scrollTop
+}
+function resetScroll() {
+  scrollTop.value = 0
+  if (bodyEl.value) bodyEl.value.scrollTop = 0
+}
+watch([filter], resetScroll)
+watch(() => S.batch, resetScroll)
+
 async function loadLog() {
   logLoading.value = true
   logError.value = ''
@@ -95,8 +123,16 @@ watch(() => S.batch, () => {
   void load()
 }, { immediate: true })
 watch(() => S.queueFilter, value => { if (value && value !== filter.value) filter.value = value }, { flush: 'sync' })
-onMounted(() => { timer = window.setInterval(() => { if (!busy.value) void load() }, 4000) })
-onUnmounted(() => { request++; window.clearInterval(timer) })
+let ro: ResizeObserver | undefined
+onMounted(() => {
+  timer = window.setInterval(() => { if (!busy.value) void load() }, 4000)
+  if (bodyEl.value) {
+    viewH.value = bodyEl.value.clientHeight
+    ro = new ResizeObserver(() => { if (bodyEl.value) viewH.value = bodyEl.value.clientHeight })
+    ro.observe(bodyEl.value)
+  }
+})
+onUnmounted(() => { request++; window.clearInterval(timer); ro?.disconnect() })
 
 function selectFilter(value: string) {
   filter.value = value
@@ -314,7 +350,7 @@ function deleteTasks(tasks: Task[]) {
       </template>
     </div>
 
-    <div class="body scroll" :aria-busy="loading">
+    <div ref="bodyEl" class="body scroll" :aria-busy="loading" @scroll.passive="onBodyScroll">
       <table v-if="shown.length">
         <thead><tr>
           <th><input v-if="shownSelectable.length" type="checkbox" aria-label="全选当前列表任务"
@@ -322,7 +358,9 @@ function deleteTasks(tasks: Task[]) {
           <th>#</th><th>名字</th><th>状态</th><th>原因</th><th>操作</th>
         </tr></thead>
         <tbody>
-          <tr v-for="t in shown" :key="t.id">
+          <tr v-if="range.start" class="pad top" aria-hidden="true"
+              :style="{ height: range.start * ROW_H + 'px' }"><td colspan="6"></td></tr>
+          <tr v-for="t in visible" :key="t.id">
             <td><input v-if="selectable(t)" type="checkbox" :aria-label="`勾选任务 ${t.id}`"
                        :checked="S.selTasks.has(t.id)" :disabled="busy" @change="toggle(t.id)" /></td>
             <td class="mono">{{ t.id }}</td>
@@ -347,6 +385,8 @@ function deleteTasks(tasks: Task[]) {
               <button v-if="deletable(t)" :disabled="busy" class="ghost mini danger" @click="deleteTasks([t])">删除</button>
             </td>
           </tr>
+          <tr v-if="range.end < shown.length" class="pad bottom" aria-hidden="true"
+              :style="{ height: (shown.length - range.end) * ROW_H + 'px' }"><td colspan="6"></td></tr>
         </tbody>
       </table>
       <div v-else-if="!S.batch" class="empty">请选择批次</div>
@@ -373,13 +413,16 @@ function deleteTasks(tasks: Task[]) {
 .filters .ghost.on{background:var(--bg-selected);color:var(--text-primary)}
 .body{flex:1;overflow:auto;padding:0 12px 16px}
 table{width:100%;border-collapse:collapse;font-size:12px}
-th{text-align:left;color:var(--text-group);font-size:11px;font-weight:600;padding:6px 8px;
-  border-bottom:1px solid var(--border-subtle)}
-td{padding:6px 8px;border-bottom:1px solid var(--border-subtle)}
+th{text-align:left;color:var(--text-group);font-size:11px;font-weight:600;padding:0 8px;height:32px;
+  position:sticky;top:0;z-index:2;background:var(--bg-canvas);border-bottom:1px solid var(--border-subtle)}
+tbody tr{height:36px}
+td{padding:0 8px;border-bottom:1px solid var(--border-subtle);white-space:nowrap;vertical-align:middle}
+tr.pad td{padding:0;border:0}
+tr.pad:hover td{background:transparent}
 tr:hover td{background:var(--bg-hover)}
 .nm{max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.why{max-width:420px;overflow-wrap:anywhere;color:var(--text-group)}
-.why small{display:block}
+.why{max-width:420px;overflow:hidden;color:var(--text-group);text-overflow:ellipsis}
+.why small{display:inline;margin-left:8px}
 .tools{min-width:140px}
 .tools button{margin:2px}
 .st{font-size:10.5px;padding:1px 6px;border:1px solid var(--border-default);border-radius:3px;color:var(--text-group)}
