@@ -1,7 +1,7 @@
 # Studio
 作者：41best
 
-![tests](https://github.com/az4325899/k2-/actions/workflows/tests.yml/badge.svg)
+![tests](https://github.com/az4325899/k2-workbench/actions/workflows/tests.yml/badge.svg)
 ![license](https://img.shields.io/badge/license-MIT-blue)  
 个人用ai搓的工作台，应群友要求放出来开源使用  
 本地 AI 图像批量生产工作台：围绕 ComfyUI 做「提示词入库 → 参数冻结 → 顺序排队 → 自动保存 → 作品管理」。
@@ -59,7 +59,7 @@
 前置：Python 3.11+（验证 3.13）、Node 20.19+ 或 22.12+（Vite 8 的运行时要求，验证 22.23）、正在运行的 ComfyUI，以及可用的底模 / CLIP / VAE（默认配置指向 Krea 2 Turbo 系列，可自行在检查器里换）。
 
 ```bash
-git clone https://github.com/az4325899/k2-.git studio
+git clone https://github.com/az4325899/k2-workbench.git studio
 cd studio
 
 python -m venv .venv
