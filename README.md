@@ -121,7 +121,11 @@ python -m uvicorn app:app --host 127.0.0.1 --port 8788
 
 ```
 app.py                 FastAPI 路由与校验
-core.py                DB、提示词解析、LoRA 解析、工作流构建、调度器
+core.py                DB、提示词解析、参数冻结、提交与保存
+scheduler.py           任务调度器（单 worker、状态机、重试对账）
+lora_rules.py          LoRA 分类、兼容判定、候选池、分组/随机抽取
+workflow_builder.py    ComfyUI 工作流构建与采样规划
+paths.py               ComfyUI / 输出目录等路径解析
 library.py             模型资产与下载
 civitai.py             Civitai API 与图片缓存
 inspiration.py         标签 / 配方 / 抽卡
