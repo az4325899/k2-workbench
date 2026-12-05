@@ -1,0 +1,184 @@
+# -*- coding: utf-8 -*-
+"""工作流构建与二阶段/多轮采样规划。
+
+纯函数：只依赖传入的快照与尺寸，不读写数据库，方便单测与复用。
+"""
+
+
+def build_workflow(snap: dict, prompt: str, neg: str, seed: int, w: int, h: int,
+                   fw: int, fh: int, loras: list[dict], prefix: str) -> dict:
+    unet = snap.get("unet")
+    is_gguf = str(unet).lower().endswith(".gguf")
+    # direct：一次性按放大后的尺寸生成，不插入 latent 放大与二次采样
+    direct = str(snap.get("upMode") or "latent").lower() == "direct"
+    lw, lh = (fw, fh) if direct else (w, h)
+    g = {
+        "1": {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": unet}} if is_gguf
+        else {"class_type": "UNETLoader", "inputs": {"unet_name": unet, "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": snap.get("clip"), "type": snap.get("clipType", "krea2"), "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": snap.get("vae")}},
+        "4": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": prompt}},
+        "5": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": neg}} if float(snap.get("cfg") or 1) > 1.01
+        else {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["4", 0]}},
+        "6": {"class_type": "EmptyLatentImage", "inputs": {"width": lw, "height": lh, "batch_size": 1}},
+        "7": {"class_type": "KSampler", "inputs": {
+            "model": ["1", 0], "positive": ["4", 0], "negative": ["5", 0], "latent_image": ["6", 0],
+            "seed": seed, "steps": int(snap.get("steps", 8)), "cfg": float(snap.get("cfg", 1.0)),
+            "sampler_name": snap.get("sampler", "euler"),
+            "scheduler": snap.get("scheduler", "simple"),
+            "denoise": float(snap.get("denoise", 1.0))}},
+        "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["3", 0]}},
+        "9": {"class_type": "SaveImage", "inputs": {"images": ["8", 0], "filename_prefix": prefix}},
+    }
+    mo, co, n = ["1", 0], ["2", 0], 30
+    for l in loras:
+        sid = str(n)
+        n += 1
+        cw = float(l.get("clipWeight") or 0)
+        if cw != 0:          # 非零（含负值）都要走 LoraLoader，负权重是合法调节手段
+            g[sid] = {"class_type": "LoraLoader", "inputs": {"model": mo, "clip": co, "lora_name": l["name"],
+                                                             "strength_model": float(l["weight"]),
+                                                             "strength_clip": cw}}
+            mo, co = [sid, 0], [sid, 1]
+        else:
+            g[sid] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": mo, "lora_name": l["name"],
+                                                                      "strength_model": float(l["weight"])}}
+            mo = [sid, 0]
+    g["4"]["inputs"]["clip"] = co
+    if g["5"]["class_type"] == "CLIPTextEncode":
+        g["5"]["inputs"]["clip"] = co
+    g["7"]["inputs"]["model"] = mo
+
+    up = 0.0 if direct else float(snap.get("up") or 1)
+    plan = pass_plan(snap)
+    nid = 60
+
+    def add(cls: str, inputs: dict):
+        nonlocal nid
+        sid = str(nid)
+        nid += 1
+        g[sid] = {"class_type": cls, "inputs": inputs}
+        return [sid, 0]
+
+    init_name = str(snap.get("initImage") or "")
+    if init_name:
+        # 图生图续采样：从已有图片开始，每轮「latent 放大 + 重采样」直到目标轮次
+        pixels = add("LoadImage", {"image": init_name})
+        for i in range(max(1, plan["extra"] or 1)):
+            latent = add("VAEEncode", {"pixels": pixels, "vae": ["3", 0]})
+            latent = add("LatentUpscaleBy", {"samples": latent, "upscale_method": "nearest-exact",
+                                             "scale_by": plan["factor"]})
+            ks = add("KSampler", {
+                "model": mo, "positive": ["4", 0], "negative": ["5", 0], "latent_image": latent,
+                "seed": seed + i * 17, "steps": plan["steps"],
+                "cfg": float(snap.get("cfg", 1.0)),
+                "sampler_name": snap.get("upSampler") or snap.get("sampler", "euler"),
+                "scheduler": snap.get("upScheduler") or snap.get("scheduler", "simple"),
+                "denoise": plan["denoise"]})
+            pixels = add("VAEDecodeTiled", {"samples": ks, "vae": ["3", 0], "tile_size": 512,
+                                            "overlap": 64, "temporal_size": 64, "temporal_overlap": 8})
+        # 续采样不经过文生图起点，去掉空白 latent 与首轮采样，避免留下无用节点
+        for dead in ("6", "7", "8"):
+            g.pop(dead, None)
+        g["9"]["inputs"]["images"] = pixels
+        return g
+
+    head = ["8", 0]
+    if up > 1:
+        if snap.get("importOutputEdge") or snap.get("importNativeEdge"):
+            g["12"] = {"class_type": "LatentUpscale", "inputs": {
+                "samples": ["7", 0], "upscale_method": "nearest-exact",
+                "width": fw, "height": fh, "crop": "disabled"}}
+        else:
+            g["12"] = {"class_type": "LatentUpscaleBy", "inputs": {
+                "samples": ["7", 0], "upscale_method": "nearest-exact",
+                "scale_by": max(fw / max(w, 1), fh / max(h, 1))}}
+        g["13"] = {"class_type": "KSampler", "inputs": {
+            "model": mo, "positive": ["4", 0], "negative": ["5", 0], "latent_image": ["12", 0],
+            "seed": seed + 11, "steps": int(snap.get("upSteps", 8)),
+            "cfg": float(snap.get("upCfg", snap.get("cfg", 1.0))),
+            "sampler_name": snap.get("upSampler") or snap.get("sampler", "euler"),
+            "scheduler": snap.get("upScheduler") or snap.get("scheduler", "simple"),
+            "denoise": float(snap.get("upDen", 0.42))}}
+        g["14"] = {"class_type": "VAEDecodeTiled", "inputs": {"samples": ["13", 0], "vae": ["3", 0],
+                                                             "tile_size": 512, "overlap": 64,
+                                                             "temporal_size": 64, "temporal_overlap": 8}}
+        head = ["14", 0]
+    for i in range(plan["extra"]):
+        latent = add("VAEEncode", {"pixels": head, "vae": ["3", 0]})
+        latent = add("LatentUpscaleBy", {"samples": latent, "upscale_method": "nearest-exact",
+                                        "scale_by": plan["factor"]})
+        ks = add("KSampler", {
+            "model": mo, "positive": ["4", 0], "negative": ["5", 0], "latent_image": latent,
+            "seed": seed + 31 + i * 17, "steps": plan["steps"],
+            "cfg": float(snap.get("cfg", 1.0)),
+            "sampler_name": snap.get("upSampler") or snap.get("sampler", "euler"),
+            "scheduler": snap.get("upScheduler") or snap.get("scheduler", "simple"),
+            "denoise": plan["denoise"]})
+        head = add("VAEDecodeTiled", {"samples": ks, "vae": ["3", 0], "tile_size": 512, "overlap": 64,
+                                     "temporal_size": 64, "temporal_overlap": 8})
+    g["9"]["inputs"]["images"] = head
+    return g
+
+MIN_UP_STEPS = 4        # 二阶段最少步数：1–3 步会把 LatentUpscale 的伪影固化（实测网格纹）
+
+def validate_upscale(s: dict) -> list[str]:
+    """二阶参数体检：返回问题列表（空=通过）。不静默改值。"""
+    errs = []
+    try:
+        up = float(s.get("up") or 1)
+        us = int(s.get("upSteps") or 0)
+    except Exception:
+        return errs
+    if up > 1.001 and us < MIN_UP_STEPS and str(s.get("upMode") or "latent").lower() != "direct":
+        errs.append(f"二阶段放大 ×{up} 但步数只有 {us}（最少 {MIN_UP_STEPS}）："
+                    f"1–3 步会在放大后留下网格纹与涂抹，请在「二段」里把步数调到 8")
+    if up > 1.001:
+        try:
+            den = float(s.get("upDen") or 0)
+        except Exception:
+            den = 0
+        if den <= 0.05:
+            errs.append(f"二阶段 denoise={den} 过低，放大后几乎没有重绘，会保留放大插值的糊感")
+    return errs
+
+def pass_plan(s: dict) -> dict:
+    """追加采样规划：总轮次 2–4 → 额外轮次 0–2，并给出每轮的倍数与重绘参数。"""
+    try:
+        total = int(s.get("upPasses") or 2)
+    except Exception:
+        total = 2
+    total = max(2, min(4, total))
+    try:
+        factor = float(s.get("upPassFactor") or 1.35)
+    except Exception:
+        factor = 1.35
+    factor = min(2.0, max(1.05, factor))
+    try:
+        denoise = float(s.get("upPassDenoise") if s.get("upPassDenoise") is not None else 0.3)
+    except Exception:
+        denoise = 0.3
+    denoise = min(0.9, max(0.05, denoise))
+    try:
+        steps = int(s.get("upPassSteps") or 8)
+    except Exception:
+        steps = 8
+    return {"total": total, "extra": total - 2, "factor": factor,
+            "denoise": denoise, "steps": max(MIN_UP_STEPS, min(40, steps))}
+
+def pass_final_size(s: dict, w: int, h: int) -> tuple[int, int]:
+    """把追加轮次算进最终尺寸（8 对齐），超过长边上限则拒绝而不是悄悄缩水。"""
+    plan = pass_plan(s)
+    if not plan["extra"]:
+        return w, h
+    fw = round(w * plan["factor"] ** plan["extra"])
+    fh = round(h * plan["factor"] ** plan["extra"])
+    fw, fh = max(8, round(fw / 8) * 8), max(8, round(fh / 8) * 8)
+    try:
+        cap = int(s.get("upPassMax") or 4096)
+    except Exception:
+        cap = 4096
+    if max(fw, fh) > cap:
+        raise ValueError(f"追加 {plan['extra']} 轮后长边 {max(fw, fh)}px 超过上限 {cap}px："
+                         f"调小每轮倍数或轮次，或在设置里提高上限")
+    return fw, fh

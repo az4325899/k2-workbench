@@ -11,7 +11,8 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import core             # noqa: E402
+import core
+import lora_rules             # noqa: E402
 import app as app_mod   # noqa: E402
 import library as lib   # noqa: E402
 import creative_queue   # noqa: E402
@@ -45,7 +46,7 @@ def test_pool_diag_custom_empty(env):
 
 
 def test_pool_diag_silent_when_pool_exists(env, monkeypatch):
-    monkeypatch.setattr(core, "build_pool", lambda *a, **k: ["x.safetensors"])
+    monkeypatch.setattr(lora_rules, "build_pool", lambda *a, **k: ["x.safetensors"])
     assert core.lora_pool_diag(_settings(loraMode="random", loraPool="custom"), ["x.safetensors"], {}) == ""
 
 

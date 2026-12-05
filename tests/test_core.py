@@ -12,7 +12,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import core  # noqa: E402
+import core
+import lora_rules  # noqa: E402
 
 
 # ---------------------------------------------------------------- 解析器
@@ -108,7 +109,7 @@ def test_resolve_fixed():
 
 def test_resolve_random_reproducible_and_capped(monkeypatch):
     # 随机逻辑本身与兼容性判定解耦：这里只验证抽样/上限，兼容性由 test_rc16 单独验证
-    monkeypatch.setattr(core, "compatible_loras", lambda lib, nt=None, unet=None: (list(lib), []))
+    monkeypatch.setattr(lora_rules, "compatible_loras", lambda lib, nt=None, unet=None: (list(lib), []))
     s = {"loraMode": "random", "loraPool": "all", "loraMin": 2, "loraMax": 3,
          "loraWMin": 0.3, "loraWMax": 0.8, "loraWSumMax": 1.0, "loraSeed": 42}
     a = core.resolve_loras(s, 123, 0, LIB, {})

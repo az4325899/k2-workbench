@@ -11,7 +11,8 @@ from PIL.PngImagePlugin import PngInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import core            # noqa: E402
+import core
+import lora_rules            # noqa: E402
 import app as app_mod  # noqa: E402
 
 
@@ -40,14 +41,14 @@ def _batch(db, n=1, ratio="2:3"):
 # ---------------------------------------------------------------- 03 LoRA 兼容性
 def test_pool_never_falls_back_to_whole_library(monkeypatch):
     """Krea 专属池为空时必须返回空池，不得回退整个 LoRA 库。"""
-    monkeypatch.setattr(core, "compatible_loras",
+    monkeypatch.setattr(lora_rules, "compatible_loras",
                         lambda lib, nt=None, unet=None: (["SDXL.safetensors", "flux1.safetensors"], []))
     pool = core.build_pool({"loraPool": "all_krea"}, ["SDXL.safetensors", "flux1.safetensors"], {})
     assert pool == [], "不得把不兼容 LoRA 当 Krea 候选"
 
 
 def test_pool_only_contains_compatible(monkeypatch):
-    monkeypatch.setattr(core, "compatible_loras",
+    monkeypatch.setattr(lora_rules, "compatible_loras",
                         lambda lib, nt=None, unet=None: (["krea2_ok.safetensors"], []))
     pool = core.build_pool({"loraPool": "all"}, ["krea2_ok.safetensors", "SDXL.safetensors"], {})
     assert pool == ["krea2_ok.safetensors"]
@@ -80,15 +81,15 @@ def test_lora_match_uses_weight_keys(tmp_path, monkeypatch):
         f.write(struct.pack("<Q", len(h)))
         f.write(h)
 
-    monkeypatch.setattr(core, "LORA_DIR", str(lib))
-    monkeypatch.setattr(core, "_COMPAT_CACHE", {})
-    monkeypatch.setattr(core, "_UNET_INDEX", {})
-    monkeypatch.setattr(core, "ARCH_FILE", str(tmp_path / "arch.json"))
+    monkeypatch.setattr(lora_rules, "LORA_DIR", str(lib))
+    monkeypatch.setattr(lora_rules, "_COMPAT_CACHE", {})
+    monkeypatch.setattr(lora_rules, "_UNET_INDEX", {})
+    monkeypatch.setattr(lora_rules, "ARCH_FILE", str(tmp_path / "arch.json"))
     monkeypatch.setattr(core, "DB", None)
 
-    bad = core.lora_compat("krea2_fake.safetensors", None, "u.safetensors")
+    bad = lora_rules.lora_compat("krea2_fake.safetensors", None, "u.safetensors")
     assert bad["status"] in ("unverified", "incompatible") and bad["ratio"] == 0.0, "文件名带 krea 也不能算兼容"
-    good = core.lora_compat("whatever_name.safetensors", None, "u.safetensors")
+    good = lora_rules.lora_compat("whatever_name.safetensors", None, "u.safetensors")
     # 键匹配只给「初步匹配」，是否真兼容要实测（RC1.6 起）
     assert good["status"] in ("preliminary", "verified") and good["ratio"] == 1.0
 
@@ -108,7 +109,7 @@ def test_disabled_lora_never_drawn_in_workflow_pool():
 
 
 def test_disabled_list_excluded_everywhere(monkeypatch):
-    monkeypatch.setattr(core, "compatible_loras",
+    monkeypatch.setattr(lora_rules, "compatible_loras",
                         lambda lib, nt=None, unet=None: (list(lib), []))
     s = {"loraMode": "random", "loraPool": "custom",
          "loraPicks": ["A.safetensors", "B.safetensors"], "loraDisabled": ["A.safetensors"],

@@ -5,7 +5,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import core  # noqa: E402
+import core
+import lora_rules  # noqa: E402
 
 STYLE = [f"krea2_{n}.safetensors" for n in
          ("darkbrush", "dotmatrix", "rainywindow", "neondrip")]
@@ -27,7 +28,7 @@ def base(**kw):
 
 
 def test_strict_grouping_and_counts(monkeypatch):
-    monkeypatch.setattr(core, "compatible_loras", lambda lib, nt=None, unet=None: (list(lib), []))
+    monkeypatch.setattr(lora_rules, "compatible_loras", lambda lib, nt=None, unet=None: (list(lib), []))
     for idx in range(12):
         out = core.resolve_loras(base(), 999, idx, LIB, {})
         names = [x["name"] for x in out]
@@ -39,14 +40,14 @@ def test_strict_grouping_and_counts(monkeypatch):
 
 
 def test_same_seed_same_result(monkeypatch):
-    monkeypatch.setattr(core, "compatible_loras", lambda lib, nt=None, unet=None: (list(lib), []))
+    monkeypatch.setattr(lora_rules, "compatible_loras", lambda lib, nt=None, unet=None: (list(lib), []))
     a = core.resolve_loras(base(), 4242, 3, LIB, {})
     b = core.resolve_loras(base(), 4242, 3, LIB, {})
     assert a == b
 
 
 def test_excluded_and_disabled_never_picked(monkeypatch):
-    monkeypatch.setattr(core, "compatible_loras", lambda lib, nt=None, unet=None: (list(lib), []))
+    monkeypatch.setattr(lora_rules, "compatible_loras", lambda lib, nt=None, unet=None: (list(lib), []))
     s = base(loraExclude=[STYLE[0]], loraDisabled=[ROLE[3]])
     for idx in range(15):
         names = [x["name"] for x in core.resolve_loras(s, 7, idx, LIB, {})]
@@ -55,7 +56,7 @@ def test_excluded_and_disabled_never_picked(monkeypatch):
 
 
 def test_group_without_available_members_is_skipped(monkeypatch):
-    monkeypatch.setattr(core, "compatible_loras",
+    monkeypatch.setattr(lora_rules, "compatible_loras",
                         lambda lib, nt=None, unet=None: (list(ROLE), []))
     out = core.resolve_loras(base(), 5, 0, LIB, {})
     names = [x["name"] for x in out]
@@ -64,7 +65,7 @@ def test_group_without_available_members_is_skipped(monkeypatch):
 
 
 def test_build_pool_and_diag_for_groups(monkeypatch):
-    monkeypatch.setattr(core, "compatible_loras", lambda lib, nt=None, unet=None: (list(lib), []))
+    monkeypatch.setattr(lora_rules, "compatible_loras", lambda lib, nt=None, unet=None: (list(lib), []))
     s = base()
     assert set(core.build_pool(s, LIB, {})) == set(STYLE + ROLE)
     assert core.lora_pool_diag(s, LIB, {}) == ""
@@ -74,7 +75,7 @@ def test_build_pool_and_diag_for_groups(monkeypatch):
 
 
 def test_group_loras_are_mounted_into_workflow(monkeypatch):
-    monkeypatch.setattr(core, "compatible_loras", lambda lib, nt=None, unet=None: (list(lib), []))
+    monkeypatch.setattr(lora_rules, "compatible_loras", lambda lib, nt=None, unet=None: (list(lib), []))
     eff = dict(core.DEFAULTS)
     eff.update(base())
     snap, _ = core.freeze_plan(
