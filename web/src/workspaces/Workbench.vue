@@ -27,7 +27,10 @@ const thumbs = ref<HTMLElement>()
 const thumbsW = ref(0)
 const thumbGap = 8
 const columnCapacity = computed(() => Math.max(1, Math.floor((thumbsW.value + thumbGap) / (thumbW.value + thumbGap))))
-const columns = computed(() => Math.max(1, Math.min(columnCapacity.value, results.value.length)))
+const balanceTwoRows = computed(() => columnCapacity.value > 2 && results.value.length === columnCapacity.value + 1)
+const columns = computed(() => balanceTwoRows.value
+  ? Math.ceil(results.value.length / 2)
+  : Math.max(1, Math.min(columnCapacity.value, results.value.length)))
 const singleRow = computed(() => results.value.length > 0 && results.value.length <= columnCapacity.value && !S.resultsError)
 const thumbsStyle = computed(() => ({
   '--thumb-gap': `${thumbGap}px`,
@@ -295,7 +298,7 @@ function applyHandoff() {
           <Viewfinder :ratio="runningTask.ratio || '2:3'" :step="P.step" :total="P.total"
                       :preview="P.preview" :label="runningTask.name" />
         </div>
-        <div ref="thumbs" class="thumbs" :class="{ big: thumbW >= 260, 'single-row': singleRow }" :style="thumbsStyle">
+        <div ref="thumbs" class="thumbs" :class="{ big: thumbW >= 260, 'single-row': singleRow, 'balanced-rows': balanceTwoRows }" :style="thumbsStyle">
           <figure v-for="im in results" :key="im.id" class="th"
                   :class="{ on: reusedImage === im.id }"
                   :style="{ '--ar': arOf(im) }"
@@ -373,7 +376,8 @@ function applyHandoff() {
 .live{flex:0 0 clamp(150px,16vw,220px);min-height:0;max-height:100%;overflow:hidden}
 .thumbs{flex:1;min-width:0;min-height:0;overflow:auto;scrollbar-gutter:stable both-edges;
   display:grid;align-content:start;grid-auto-rows:max-content;gap:var(--thumb-gap);padding:4px 2px}
-.thumbs.single-row{align-content:safe center;justify-content:center}
+.thumbs.single-row,.thumbs.balanced-rows{justify-content:center}
+.thumbs.single-row{align-content:safe center}
 .th{position:relative;margin:0;cursor:pointer;background:var(--bg-input);overflow:hidden;border-radius:2px;
   box-shadow:inset 0 0 0 1px rgba(255,255,255,.06);aspect-ratio:3/4}
 .th:focus-visible{outline:2px solid var(--text-primary);outline-offset:1px}
