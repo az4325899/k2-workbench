@@ -6,7 +6,7 @@ import Icon from '../components/Icon.vue'
 import Composer from '../components/Composer.vue'
 import InspirationDrawer from '../components/InspirationDrawer.vue'
 import Viewfinder from '../components/Viewfinder.vue'
-import { S, say, pullState, refresh, selectBatch, loadScope } from '../stores/useApp'
+import { S, say, pullState, refresh, selectBatch, loadScope, openBatchTasks } from '../stores/useApp'
 import { api, type ImageRow, type Settings } from '../api'
 import { P } from '../stores/useProgress'
 
@@ -109,8 +109,7 @@ const stats = computed(() => [
   { k: 'bad', label: '待处理', n: nOf('failed', 'interrupted', 'save_failed', 'recovery_required'), filter: 'issues' },
 ])
 function gotoQueue(filter: string) {
-  S.queueFilter = filter
-  S.ws = 'queue'
+  openBatchTasks(S.batch, filter)
 }
 
 const reuseBusy = ref(false)
@@ -266,7 +265,7 @@ function applyHandoff() {
           <Icon n="stop" :s="14" />
         </button>
         <button v-if="draftN" class="ghost tiny draftbtn" title="查看待修正任务"
-                @click="S.queueFilter = 'needs_fix'; S.ws = 'queue'">待修正 {{ draftN }}</button>
+                @click="gotoQueue('needs_fix')">待修正 {{ draftN }}</button>
       </div>
     </header>
 

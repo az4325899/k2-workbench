@@ -13,7 +13,7 @@ export type BatchDeleteResult = {
   }[]
 }
 export type Task = {
-  id: number; idx: number; name: string; prompt: string; neg: string; ratio: string
+  id: number; batch_id: number; idx: number; name: string; prompt: string; neg: string; ratio: string
   seed: number | null; status: string; error?: string | null; w?: number | null; h?: number | null
   save_error?: string | null; recovery_reason?: string | null; prompt_id?: string | null
   snapshot?: string | null; locked?: string; overrides?: string
@@ -73,8 +73,12 @@ async function j<T>(p: string, body?: any): Promise<T> {
 
 export const api = {
   boot: () => j<Boot>('/api/bootstrap'),
-  tasks: (batch: number, compact = false) =>
-    j<{ items: Task[]; total: number }>(`/api/tasks?batch=${batch}${compact ? '&compact=1' : ''}`),
+  tasks: (batch?: number, compact = false) => {
+    const params = new URLSearchParams()
+    if (batch !== undefined) params.set('batch', String(batch))
+    if (compact) params.set('compact', '1')
+    return j<{ items: Task[]; total: number }>(`/api/tasks?${params}`)
+  },
   images: (batch: number, f: { rating?: number; fav?: number; lora?: string; ratio?: string; q?: string; scope?: string; sort?: string; limit?: number; offset?: number; unrated?: number; name?: string; unet?: string; source?: string; tag?: string; date_from?: number; date_to?: number } = {}) => {
     const qs = Object.entries(f).filter(([, v]) => v !== '' && v !== undefined && v !== null)
       .map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join('&')

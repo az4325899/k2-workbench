@@ -46,6 +46,35 @@ def _seed(db, out, name="b", prompt="raw girl", loras=None, final=None):
     return bid, tid, iid
 
 
+def test_task_listing_global_and_batch(env):
+    db, out = env
+    a, first, _ = _seed(db, out, name="first")
+    b, second, _ = _seed(db, out, name="second")
+    global_list = app_mod.tasks(compact=True)
+    assert global_list["total"] == 2
+    assert [(row["id"], row["batch_id"]) for row in global_list["items"]] == [(second, b), (first, a)]
+    assert "snapshot" not in global_list["items"][0]
+    assert app_mod.tasks(offset=1, limit=1)["items"][0]["id"] == first
+    local_list = app_mod.tasks(batch=a)
+    assert local_list["total"] == 1
+    assert local_list["items"][0]["id"] == first
+    assert local_list["items"][0]["snapshot"]
+
+
+def test_task_scope_uses_each_tasks_batch_overrides(env):
+    db, out = env
+    a, first, _ = _seed(db, out, name="first")
+    b, second, _ = _seed(db, out, name="second")
+    db.x("UPDATE batches SET overrides=? WHERE id=?", ('{"steps": 11}', a))
+    db.x("UPDATE batches SET overrides=? WHERE id=?", ('{"steps": 19}', b))
+    view = app_mod.scope(a, f"{first},{second}")
+    assert {t["id"]: t["effective"]["steps"] for t in view["tasks"]} == {first: 11, second: 19}
+    assert "steps" in view["mixed"]
+    result = app_mod.set_param({"key": "steps", "value": 20, "scope": "task", "batch": a, "ids": [second]})
+    assert result == {"ok": True, "layer": "task", "effective": 20}
+    assert app_mod.scope(a, str(second))["effective"]["steps"] == 20
+
+
 # ---------------------------------------------------------------- 常驻编辑器
 def test_compose_creates_tasks(env, monkeypatch):
     db, out = env

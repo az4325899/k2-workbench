@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import Icon from './Icon.vue'
-import { S, refresh, say, sayAction } from '../stores/useApp'
+import { S, refresh, say, sayAction, openBatchTasks } from '../stores/useApp'
 import { api } from '../api'
 
 const targetId = S.batch
@@ -90,7 +90,7 @@ async function doImport() {
       ? `（${dup} 条内容与已有条目完全相同，已跳过；要全部保留请勾选「保留重复」再导入）`
       : ''
     sayAction(`导入 ${r.added} 条，识别 ${r.total} 条` + dupHint,
-        '查看这批任务', () => { S.queueFilter = 'pending'; S.ws = 'queue' })
+        '查看这批任务', () => openBatchTasks(targetId, 'pending'))
     const b2 = await api.boot(); S.batches = b2.batches
     await refresh()
     S.drawer = ''

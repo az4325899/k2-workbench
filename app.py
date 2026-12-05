@@ -162,12 +162,14 @@ def bootstrap():
 
 
 @app.get("/api/tasks")
-def tasks(batch: int = 0, offset: int = 0, limit: int = 0, compact: bool = False):
-    total = DB.q("SELECT COUNT(*) n FROM tasks WHERE batch_id=?", (batch,), one=True)["n"]
+def tasks(batch: Optional[int] = None, offset: int = 0, limit: int = 0, compact: bool = False):
+    where, args = (" WHERE batch_id=?", (batch,)) if batch is not None else ("", ())
+    total = DB.q("SELECT COUNT(*) n FROM tasks" + where, args, one=True)["n"]
     snapshot = "" if compact else ",snapshot"
-    sql = ("SELECT id,idx,name,prompt,neg,ratio,seed,status,attempts,error,prompt_id,w,h,out_path,"
-           f"overrides,locked,save_error,recovery_reason{snapshot} FROM tasks WHERE batch_id=? ORDER BY idx,id")
-    rows = DB.q(sql + (" LIMIT ? OFFSET ?" if limit else ""), (batch, limit, offset) if limit else (batch,))
+    order = " ORDER BY idx,id" if batch is not None else " ORDER BY id DESC"
+    sql = ("SELECT id,batch_id,idx,name,prompt,neg,ratio,seed,status,attempts,error,prompt_id,w,h,out_path,"
+           f"overrides,locked,save_error,recovery_reason{snapshot} FROM tasks" + where + order)
+    rows = DB.q(sql + (" LIMIT ? OFFSET ?" if limit else ""), (*args, limit, offset) if limit else args)
     return {"items": rows, "total": total}
 
 
@@ -1651,8 +1653,8 @@ def set_param(p: dict):
         else:
             DB.set_settings({k: v})
             layer = "global"
-    eff = core.effective_settings(bid, None)
-    return {"ok": True, "layer": layer, "effective": eff.get(k)}
+    effective = v if layer == "task" else core.effective_settings(bid, None).get(k)
+    return {"ok": True, "layer": layer, "effective": effective}
 
 
 @app.post("/api/config/reset")
@@ -2463,10 +2465,11 @@ def scope(batch: int = 0, ids: str = ""):
     id_list = [int(x) for x in ids.split(",") if x.strip().isdigit()]
     if id_list:
         qs = ",".join("?" * len(id_list))
-        tasks = DB.q(f"SELECT id,name,overrides,locked FROM tasks WHERE id IN ({qs})", tuple(id_list))
+        tasks = DB.q(f"SELECT t.id,t.name,t.overrides,t.locked,b.overrides AS batch_overrides "
+                     f"FROM tasks t LEFT JOIN batches b ON b.id=t.batch_id WHERE t.id IN ({qs})", tuple(id_list))
     effs = []
     for t in tasks:
-        e = dict(g); e.update(bo)
+        e = {**g, **json.loads(t.get("batch_overrides") or "{}")}
         if t.get("overrides"):
             e.update(json.loads(t["overrides"]))
         effs.append(e)

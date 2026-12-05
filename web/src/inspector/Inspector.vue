@@ -55,7 +55,6 @@ const isLocked = (k: string) => taskLocked.value.includes(k)
 
 function setScope(v: string) {
   if (v === 'task' && !S.selTasks.size) {
-    S.queueFilter = 'all'
     S.ws = 'queue'
     say('在任务中心勾选任务，再打开参数修正')
     return

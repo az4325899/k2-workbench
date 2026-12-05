@@ -11,7 +11,7 @@ export const S = reactive({
   stateUpdatedAt: 0,
   resultsLoading: false,
   resultsError: '',
-  queueFilter: 'all' as string,
+  queueTarget: null as { batch: number; filter: string } | null,
   comfy: false,
   batches: [] as Batch[],
   batch: 0,
@@ -96,6 +96,11 @@ export async function boot() {
 export async function onSelectionChanged() {
   if (S.scope === 'task' && !S.selTasks.size) S.scope = 'batch'
   await loadScope()
+}
+
+export function openBatchTasks(batch: number, filter = 'all') {
+  S.queueTarget = { batch, filter }
+  S.ws = 'queue'
 }
 
 let refreshRequest = 0

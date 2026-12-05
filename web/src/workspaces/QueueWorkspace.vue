@@ -3,7 +3,10 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { S, say, refresh, pullState, onSelectionChanged } from '../stores/useApp'
 import { api, type RunResult, type Task } from '../api'
 
-const filter = ref<string>(S.queueFilter)
+const batchFilter = ref(0)
+const filter = ref('all')
+const batchNames = computed(() => new Map(S.batches.map(b => [b.id, b.name])))
+const batchName = (id: number) => batchNames.value.get(id) || `批次 #${id}`
 const allTasks = ref<Task[]>([])
 const loaded = ref(false)
 const loading = ref(false)
@@ -47,9 +50,15 @@ const selected = computed(() => allTasks.value.filter(t => S.selTasks.has(t.id) 
 const selectedRepair = computed(() => selected.value.filter(repairable))
 const selectedCancel = computed(() => selected.value.filter(cancellable))
 const selectedDelete = computed(() => selected.value.filter(deletable))
-const retryIds = computed(() => allTasks.value.filter(retryable).map(t => t.id))
-const saveCount = computed(() => counts.value.save_failed || 0)
-const pendingIds = computed(() => selected.value.filter(t => t.status === 'pending').map(t => t.id))
+const retryTasks = computed(() => allTasks.value.filter(retryable))
+const saveBatches = computed(() => [...new Set(allTasks.value.filter(t => t.status === 'save_failed').map(t => t.batch_id))])
+const pendingTasks = computed(() => selected.value.filter(t => t.status === 'pending'))
+function singleBatch(tasks: Task[]) {
+  const first = tasks[0]?.batch_id
+  return first && tasks.every(task => task.batch_id === first) ? first : undefined
+}
+const retryBatch = computed(() => singleBatch(retryTasks.value))
+const pendingBatch = computed(() => singleBatch(pendingTasks.value))
 const shownSelectable = computed(() => shown.value.filter(selectable))
 const allShownSelected = computed(() => shownSelectable.value.length > 0 && shownSelectable.value.every(t => S.selTasks.has(t.id)))
 
@@ -78,8 +87,7 @@ function resetScroll() {
   scrollTop.value = 0
   if (bodyEl.value) bodyEl.value.scrollTop = 0
 }
-watch([filter], resetScroll)
-watch(() => S.batch, resetScroll)
+watch([filter, batchFilter], resetScroll)
 
 async function loadLog() {
   logLoading.value = true
@@ -90,14 +98,14 @@ async function loadLog() {
 }
 
 async function load(force = false) {
-  const batch = S.batch
-  if (!batch || (loading.value && !force)) return
+  const batch = batchFilter.value
+  if (loading.value && !force) return
   const rid = ++request
   loading.value = true
   try {
-    const t = await api.tasks(batch, true)
-    if (rid !== request || batch !== S.batch) return
-    allTasks.value = t.items.slice().reverse()
+    const t = await api.tasks(batch || undefined, true)
+    if (rid !== request || batch !== batchFilter.value) return
+    allTasks.value = batch ? t.items.reverse() : t.items
     loaded.value = true
     loadError.value = ''
     const ids = new Set(t.items.filter(selectable).map(row => row.id))
@@ -107,22 +115,26 @@ async function load(force = false) {
     }
     if (changed) void onSelectionChanged()
   } catch (e) {
-    if (rid === request && batch === S.batch) loadError.value = (e as Error).message
+    if (rid === request && batch === batchFilter.value) loadError.value = (e as Error).message
   } finally {
     if (rid === request) loading.value = false
   }
 }
 
-watch(() => S.batch, () => {
-  request++
+watch(() => S.queueTarget, target => {
+  if (!target) return
+  batchFilter.value = target.batch
+  filter.value = target.filter
+  S.queueTarget = null
+}, { immediate: true })
+watch(batchFilter, () => {
   allTasks.value = []
   loaded.value = false
-  loading.value = false
   loadError.value = ''
   result.value = null
-  void load()
+  if (S.selTasks.size) clearSelection()
+  void load(true)
 }, { immediate: true })
-watch(() => S.queueFilter, value => { if (value && value !== filter.value) filter.value = value }, { flush: 'sync' })
 let ro: ResizeObserver | undefined
 onMounted(() => {
   timer = window.setInterval(() => { if (!busy.value) void load() }, 4000)
@@ -132,11 +144,16 @@ onMounted(() => {
     ro.observe(bodyEl.value)
   }
 })
-onUnmounted(() => { request++; window.clearInterval(timer); ro?.disconnect() })
+onUnmounted(() => {
+  request++
+  window.clearInterval(timer)
+  ro?.disconnect()
+  if (S.selTasks.size) clearSelection()
+})
 
-function selectFilter(value: string) {
-  filter.value = value
-  S.queueFilter = value
+function clearSelection() {
+  S.selTasks.clear()
+  void onSelectionChanged()
 }
 
 function toggle(id: number) {
@@ -167,19 +184,20 @@ function correct(task?: Task) {
 }
 
 async function action(label: string, work: () => Promise<string>) {
-  const batch = S.batch
+  if (busy.value) return
+  const batch = batchFilter.value
   busy.value = true
   result.value = null
   try {
     const text = await work()
-    if (batch === S.batch) result.value = { text, error: false }
+    if (batch === batchFilter.value) result.value = { text, error: false }
     say(text)
   } catch (e) {
     const text = `${label}失败：${(e as Error).message}`
-    if (batch === S.batch) result.value = { text, error: true }
+    if (batch === batchFilter.value) result.value = { text, error: true }
     say(text)
   } finally {
-    if (batch === S.batch) await Promise.allSettled([load(true), refresh()])
+    if (batch === batchFilter.value) await Promise.allSettled([load(true), refresh()])
     busy.value = false
   }
 }
@@ -189,8 +207,10 @@ function requireRun(r: RunResult) {
 }
 
 function retryAll() {
+  const batch = retryBatch.value
+  if (!batch) return
   void action('批量重试', async () => {
-    const r = await api.retryBatch(retryIds.value, S.batch, true)
+    const r = await api.retryBatch(retryTasks.value.map(t => t.id), batch, true)
     requireRun(r)
     return `已提交 ${r.count ?? 0} 个失败或中断任务重试`
   })
@@ -198,24 +218,34 @@ function retryAll() {
 
 function resaveAll() {
   void action('批量补存', async () => {
-    const r = await api.resaveBatch(S.batch)
-    if (!r.ok) throw new Error(`已保存 ${r.saved}/${r.total} 个任务，其余任务仍待补存`)
-    return `补存完成 ${r.saved}/${r.total}`
+    let saved = 0
+    let total = 0
+    const failures: string[] = []
+    for (const batch of saveBatches.value) {
+      try {
+        const r = await api.resaveBatch(batch)
+        saved += r.saved
+        total += r.total
+        if (!r.ok) failures.push(batchName(batch))
+      } catch (e) { failures.push(`${batchName(batch)}：${(e as Error).message}`) }
+    }
+    if (failures.length) throw new Error(`已补存 ${saved} 个任务。未完成：${failures.join('、')}`)
+    return `补存完成 ${saved}/${total}`
   })
 }
 
-function retryOne(id: number) {
+function retryOne(t: Task) {
   void action('重试', async () => {
-    requireRun(await api.retry(id, S.batch))
-    return `已提交任务 #${id} 重试`
+    requireRun(await api.retry(t.id, t.batch_id))
+    return `已提交任务 #${t.id} 重试`
   })
 }
 
-function resaveOne(id: number) {
+function resaveOne(t: Task) {
   void action('补存', async () => {
-    const r = await api.resave(id, S.batch)
+    const r = await api.resave(t.id, t.batch_id)
     if (!r.ok) throw new Error(r.error || '任务仍待补存')
-    return `任务 #${id} 补存成功`
+    return `任务 #${t.id} 补存成功`
   })
 }
 
@@ -223,16 +253,16 @@ function confirmRecovery(t: Task) {
   const detail = t.prompt_id ? `\nComfyUI Prompt ID：${t.prompt_id}` : ''
   if (!window.confirm(`任务 #${t.id}${detail}\n请先检查 ComfyUI 的队列、历史和输出。确认任务未运行且没有可恢复成图后，才能将它标记为可手动重试。`)) return
   void action('人工确认', async () => {
-    const r = await api.confirmRecovery(t.id, S.batch)
+    const r = await api.confirmRecovery(t.id, t.batch_id)
     if (!r.ok) throw new Error('服务未接受确认')
-    selectFilter('cancelled')
+    if (batchFilter.value === 0 || batchFilter.value === t.batch_id) filter.value = 'cancelled'
     return `已确认任务 #${t.id}，可手动重试`
   })
 }
 
 function refreeze(ids: number[]) {
   void action('重新冻结', async () => {
-    const r = await api.refreeze(ids, S.batch)
+    const r = await api.refreeze(ids, batchFilter.value || undefined)
     if (!r.ok || !r.frozen) throw new Error('没有重建任何任务快照')
     return `已重新冻结 ${r.frozen} 个任务，可在等待列表生成`
   })
@@ -248,10 +278,11 @@ function editPrompt(task: Task) {
 }
 
 function runSelected() {
-  const ids = pendingIds.value
-  if (!ids.length) return
+  const batch = pendingBatch.value
+  if (!batch) return
+  const ids = pendingTasks.value.map(t => t.id)
   void action('生成选中任务', async () => {
-    requireRun(await api.run(S.batch, ids))
+    requireRun(await api.run(batch, ids))
     return `已提交 ${ids.length} 个选中的等待任务`
   })
 }
@@ -272,7 +303,7 @@ function cancelTasks(tasks: Task[]) {
   if (hasRunning && !window.confirm(`选中任务包含运行中/已提交任务（共 ${tasks.length} 项），将向 ComfyUI 请求中断或移除排队，继续？`)) return
   const ids = tasks.map(t => t.id)
   void action('取消任务', async () => {
-    const r = await api.cancelTasks(ids, S.batch)
+    const r = await api.cancelTasks(ids, batchFilter.value || undefined)
     for (const id of r.cancelled) S.selTasks.delete(id)
     void onSelectionChanged()
     await pullState()
@@ -290,7 +321,7 @@ function deleteTasks(tasks: Task[]) {
   if (!window.confirm(`确定删除这 ${tasks.length} 条任务记录？（已生成的作品文件不会删除）`)) return
   const ids = tasks.map(t => t.id)
   void action('删除任务', async () => {
-    await api.deleteTasks(ids, S.batch)
+    await api.deleteTasks(ids, batchFilter.value || undefined)
     for (const id of ids) S.selTasks.delete(id)
     void onSelectionChanged()
     await pullState()
@@ -303,21 +334,26 @@ function deleteTasks(tasks: Task[]) {
   <main class="queue">
     <div class="bar">
       <b>任务中心</b>
-      <span class="mono">{{ S.batches.find(b => b.id === S.batch)?.name || '未选择批次' }}</span>
+      <select v-model.number="batchFilter" class="batch-filter" aria-label="筛选任务批次" :disabled="busy">
+        <option :value="0">所有批次</option>
+        <option v-if="batchFilter && !batchNames.has(batchFilter)" :value="batchFilter">{{ batchName(batchFilter) }}</option>
+        <option v-for="b in S.batches" :key="b.id" :value="b.id">{{ batchName(b.id) }}{{ b.archived ? '（已归档）' : '' }}</option>
+      </select>
       <div class="grow"></div>
       <template v-if="running">
         <button class="ghost" :disabled="busy" @click="stopQueue(false)">停止派发</button>
         <button class="ghost danger" :disabled="busy" @click="stopQueue(true)">中断并放回队列</button>
       </template>
-      <button :disabled="busy || !retryIds.length" @click="retryAll">批量重试失败及中断</button>
-      <button :disabled="busy || !saveCount" @click="resaveAll">批量补存</button>
-      <button class="ghost" :disabled="busy || loading || !S.batch" @click="load(true)">刷新</button>
+      <button :disabled="busy || !retryBatch" :title="retryTasks.length && !retryBatch ? '请先筛选一个批次再批量重试' : ''"
+              @click="retryAll">批量重试失败及中断</button>
+      <button :disabled="busy || !saveBatches.length" @click="resaveAll">批量补存</button>
+      <button class="ghost" :disabled="busy || loading" @click="load(true)">刷新</button>
       <button class="ghost" @click="showLog = !showLog; if (showLog) loadLog()">生成日志</button>
     </div>
 
     <div class="filters">
       <button v-for="f in filters" :key="f.key" class="ghost" :class="{ on: filter === f.key }"
-              :aria-pressed="filter === f.key" @click="selectFilter(f.key)">
+              :aria-pressed="filter === f.key" @click="filter = f.key">
         {{ f.label }} <b v-if="loaded">{{ counts[f.key] }}</b>
       </button>
     </div>
@@ -326,10 +362,11 @@ function deleteTasks(tasks: Task[]) {
       <span class="mono">已选 {{ selected.length }} 个任务</span>
       <button :disabled="busy || !selectedRepair.length" @click="correct()">修正选中参数</button>
       <button :disabled="busy || !selectedRepair.length" @click="refreeze(selectedRepair.map(t => t.id))">重新冻结选中</button>
-      <button :disabled="busy || !pendingIds.length" @click="runSelected">生成选中等待项</button>
+      <button :disabled="busy || !pendingBatch" :title="pendingTasks.length && !pendingBatch ? '请选择同一批次的等待任务' : ''"
+              @click="runSelected">生成选中等待项</button>
       <button class="ghost" :disabled="busy || !selectedCancel.length" @click="cancelTasks(selectedCancel)">取消选中 ({{ selectedCancel.length }})</button>
       <button class="ghost danger" :disabled="busy || !selectedDelete.length" @click="deleteTasks(selectedDelete)">删除选中 ({{ selectedDelete.length }})</button>
-      <button class="ghost" :disabled="busy" @click="S.selTasks.clear(); onSelectionChanged()">清除勾选</button>
+      <button class="ghost" :disabled="busy" @click="clearSelection">清除勾选</button>
       <span v-if="S.scope === 'task'" class="mono">修改右侧参数后，点击「重新冻结选中」应用到生成快照</span>
     </div>
     <p v-if="loadError" class="notice bad" role="alert">读取任务失败：{{ loadError }}{{ loaded ? '。列表显示上次刷新结果。' : '' }}</p>
@@ -355,25 +392,26 @@ function deleteTasks(tasks: Task[]) {
         <thead><tr>
           <th><input v-if="shownSelectable.length" type="checkbox" aria-label="全选当前列表任务"
                      :checked="allShownSelected" :disabled="busy" @change="toggleAllShown" /></th>
-          <th>#</th><th>名字</th><th>状态</th><th>原因</th><th>操作</th>
+          <th>#</th><th>名字</th><th v-if="!batchFilter">所属批次</th><th>状态</th><th>原因</th><th>操作</th>
         </tr></thead>
         <tbody>
           <tr v-if="range.start" class="pad top" aria-hidden="true"
-              :style="{ height: range.start * ROW_H + 'px' }"><td colspan="6"></td></tr>
+              :style="{ height: range.start * ROW_H + 'px' }"><td :colspan="batchFilter ? 6 : 7"></td></tr>
           <tr v-for="t in visible" :key="t.id">
             <td><input v-if="selectable(t)" type="checkbox" :aria-label="`勾选任务 ${t.id}`"
                        :checked="S.selTasks.has(t.id)" :disabled="busy" @change="toggle(t.id)" /></td>
             <td class="mono">{{ t.id }}</td>
             <td class="nm" :title="t.name">{{ t.name }}</td>
+            <td v-if="!batchFilter" class="batch-name" :title="batchName(t.batch_id)">{{ batchName(t.batch_id) }}</td>
             <td><span class="st" :class="t.status">{{ stText(t.status) }}</span></td>
             <td class="why">
               <span>{{ t.save_error || t.recovery_reason || t.error || '—' }}</span>
               <small v-if="t.status === 'recovery_required' && t.prompt_id" class="mono">Prompt ID {{ t.prompt_id }}</small>
             </td>
             <td class="tools">
-              <button v-if="t.status === 'save_failed'" :disabled="busy" class="ghost mini" @click="resaveOne(t.id)">补存</button>
+              <button v-if="t.status === 'save_failed'" :disabled="busy" class="ghost mini" @click="resaveOne(t)">补存</button>
               <button v-if="t.status === 'recovery_required'" :disabled="busy" class="ghost mini" @click="confirmRecovery(t)">人工确认</button>
-              <button v-if="retryable(t) || t.status === 'cancelled'" :disabled="busy" class="ghost mini" @click="retryOne(t.id)">重试</button>
+              <button v-if="retryable(t) || t.status === 'cancelled'" :disabled="busy" class="ghost mini" @click="retryOne(t)">重试</button>
               <button v-if="cancellable(t)" :disabled="busy" class="ghost mini" @click="cancelTasks([t])">
                 {{ ['running', 'submitted'].includes(t.status) ? '中断取消' : '取消' }}
               </button>
@@ -386,13 +424,12 @@ function deleteTasks(tasks: Task[]) {
             </td>
           </tr>
           <tr v-if="range.end < shown.length" class="pad bottom" aria-hidden="true"
-              :style="{ height: (shown.length - range.end) * ROW_H + 'px' }"><td colspan="6"></td></tr>
+              :style="{ height: (shown.length - range.end) * ROW_H + 'px' }"><td :colspan="batchFilter ? 6 : 7"></td></tr>
         </tbody>
       </table>
-      <div v-else-if="!S.batch" class="empty">请选择批次</div>
       <div v-else-if="!loaded && loading" class="empty" role="status">正在读取任务…</div>
       <div v-else-if="loaded" class="empty">
-        <b>{{ filter === 'all' ? '这个批次还没有任务' : `没有「${chosen.label}」任务` }}</b>
+        <b>{{ filter === 'all' ? (batchFilter ? '这个批次还没有任务' : '暂无任务') : `没有「${chosen.label}」任务` }}</b>
       </div>
     </div>
   </main>
@@ -420,7 +457,10 @@ td{padding:0 8px;border-bottom:1px solid var(--border-subtle);white-space:nowrap
 tr.pad td{padding:0;border:0}
 tr.pad:hover td{background:transparent}
 tr:hover td{background:var(--bg-hover)}
-.nm{max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.batch-filter{width:clamp(150px,20vw,260px);min-width:0;text-overflow:ellipsis}
+.nm,.batch-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nm{max-width:280px}
+.batch-name{max-width:clamp(100px,13vw,200px);color:var(--text-secondary)}
 .why{max-width:420px;overflow:hidden;color:var(--text-group);text-overflow:ellipsis}
 .why small{display:inline;margin-left:8px}
 .tools{min-width:140px}
