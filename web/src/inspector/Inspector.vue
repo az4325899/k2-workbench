@@ -38,8 +38,6 @@ async function loadCompat() {
       .map((x: any) => x.name)
   } catch { compatibleNames.value = [] }
 }
-onMounted(loadCompat)
-watch(() => eff('unet'), loadCompat)
 const modelOpen = ref(false)
 const postOpen = ref(false)
 const eff = (k: string) => {
@@ -47,6 +45,9 @@ const eff = (k: string) => {
   if (d && d.effective && k in d.effective) return d.effective[k]
   return (S.settings as any)[k]
 }
+// watch 创建时会立即求值 getter，必须放在 eff 定义之后
+onMounted(loadCompat)
+watch(() => eff('unet'), loadCompat)
 const taskLocked = computed<string[]>(() => {
   if (S.scope !== 'task' || !S.scopeData?.tasks?.length) return []
   return S.scopeData.tasks[0]?.locked || []

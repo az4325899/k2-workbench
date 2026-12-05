@@ -15,9 +15,11 @@ const LS = (k: string) => 'ks_g_' + k
 
 /* ---------------- 持久化状态（画廊独立于工作台） ---------------- */
 const saved = (() => { try { return JSON.parse(localStorage.getItem(LS('filters')) || '{}') } catch { return {} } })()
+// 默认看全部批次：只有用户在画廊里主动选过批次才停在该批次，不被工作台批次带偏
+const savedBatch = saved.picked === true && saved.batch != null ? Number(saved.batch) : 0
 const f = reactive({
   q: saved.q || '', name: saved.name || '', lora: saved.lora || '', unet: saved.unet || '',
-  batch: Number(saved.batch ?? S.batch ?? 0), rating: Number(saved.rating || 0), fav: !!saved.fav,
+  batch: savedBatch, rating: Number(saved.rating || 0), fav: !!saved.fav,
   ratio: saved.ratio || '', source: saved.source || '', tag: saved.tag || '', days: Number(saved.days || 0),
 })
 const layout = ref<Layout>((localStorage.getItem(LS('layout')) as Layout) || 'auto')
@@ -35,7 +37,7 @@ const savedDetailW = Number(localStorage.getItem(LS('detailW')) || 0)
 const detailW = ref(savedDetailW ? Math.min(560, Math.max(280, savedDetailW)) : defaultDetailW())
 
 watch([f, layout, cardW, gap, crop, sort, colsFixed], () => {
-  localStorage.setItem(LS('filters'), JSON.stringify(f))
+  localStorage.setItem(LS('filters'), JSON.stringify({ ...f, picked: true }))
   localStorage.setItem(LS('layout'), layout.value)
   localStorage.setItem(LS('cardW'), String(cardW.value))
   localStorage.setItem(LS('gap'), String(gap.value))

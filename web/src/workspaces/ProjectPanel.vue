@@ -6,17 +6,16 @@ import { S, refresh, say, selectBatch } from '../stores/useApp'
 import { api, type Batch, type BatchDeletePreview, type BatchDeleteResult } from '../api'
 import { useDialogFocus } from '../stores/useDialog'
 
-const deletePanel = ref<HTMLElement>()
-useDialogFocus(computed(() => !!confirmBox.value), deletePanel, () => {
-  if (!deleteBusy.value) confirmBox.value = null
-})
-
 const props = defineProps<{ mode?: 'batch' | 'filter'; activeId?: number }>()
 const emit = defineEmits<{ pick: [id: number] }>()
 const menu = ref<{ x: number; y: number; b: Batch } | null>(null)
 const sel = ref<Set<number>>(new Set())
 const confirmBox = ref<{ mode: 'keep' | 'files'; preview: BatchDeletePreview; result?: BatchDeleteResult } | null>(null)
 const deleteBusy = ref(false)
+const deletePanel = ref<HTMLElement>()
+useDialogFocus(computed(() => !!confirmBox.value), deletePanel, () => {
+  if (!deleteBusy.value) confirmBox.value = null
+})
 const showArchived = ref(false)
 
 const shown = computed(() => S.batches.filter(b => showArchived.value || !b.archived))
