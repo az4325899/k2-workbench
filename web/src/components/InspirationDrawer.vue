@@ -75,7 +75,8 @@ function aiReq(path: string, body?: any, method = 'POST') {
 
 async function loadCatalog() {
   const d = await req('catalog', undefined, 'GET')
-  cats.value = d.categories || []
+  // 在线标签包（抽取数量为 0）只用于提示词面板浏览，不进抽卡侧栏
+  cats.value = (d.categories || []).filter((c: any) => Number(c.draw_max) > 0)
   tags.value = d.tags || []
   for (const c of cats.value) {
     if (!modes[c.id]) modes[c.id] = { mode: 'auto', min: c.draw_min || 1, max: c.draw_max || c.draw_min || 1 }
@@ -88,7 +89,7 @@ const shown = computed(() => {
   const s = q.value.trim().toLowerCase()
   let list = activeCat.value ? tagsOf(activeCat.value) : tags.value
   if (s) list = tags.value.filter(t => (t.name_cn || '').toLowerCase().includes(s) || (t.fragment || '').toLowerCase().includes(s))
-  return list
+  return list.slice(0, 200)
 })
 const counts = computed(() => {
   const c = { sel: 0, lock: 0, exc: 0 }

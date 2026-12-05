@@ -3,7 +3,6 @@ import { onMounted, onUnmounted, watch } from 'vue'
 import TopBar from './shell/TopBar.vue'
 import NavRail from './shell/NavRail.vue'
 import StatusBar from './shell/StatusBar.vue'
-import ProjectPanel from './workspaces/ProjectPanel.vue'
 import Workbench from './workspaces/Workbench.vue'
 import Gallery from './workspaces/Gallery.vue'
 import LibraryWorkspace from './workspaces/LibraryWorkspace.vue'
@@ -20,61 +19,52 @@ import { S, boot, pullState, say, loadScope, toast, dismissToast } from './store
 import { api } from './api'
 import { connectWS, setClientId } from './stores/useProgress'
 import { ref } from 'vue'
-const wide = ref(true)
 const pal = ref(false)
-watch(() => S.ws, (v: string) => localStorage.setItem('ks_lastWs', v))
+watch(() => S.ws, v => localStorage.setItem('ks_lastWs', v))
 watch(() => S.batch, v => { if (v) localStorage.setItem('ks_batch', String(v)) })
 
 let timer: number | undefined
 
-onMounted(async () => {
-  try { await boot() } catch (e: any) { console.error(e); S.log.push('启动失败：' + e.message) }
-  timer = window.setInterval(pullState, 3000)
-  try { S.caps = await api.caps() as any } catch { /* 离线也继续 */ }
-  const lastWs = localStorage.getItem('ks_lastWs')
-  if (lastWs && ['work', 'gallery', 'lora', 'library', 'matrix', 'queue'].includes(lastWs)) S.ws = lastWs as any
+async function initialize() {
+  await boot()
+  if (!S.ready) return
   if (S.stat.client_id) setClientId(S.stat.client_id)
   connectWS()
-  // 窄视口自动折叠左侧项目栏（方案 §2.2）
-  applyNarrow()
-  window.addEventListener('resize', applyNarrow)
+  if (!timer) timer = window.setInterval(pullState, 3000)
+  api.caps().then(caps => { S.caps = caps as any }).catch(() => {})
+}
+
+onMounted(() => {
+  syncWidths()
   window.addEventListener('keydown', hotkey)
   window.addEventListener('dragover', onDragOver)
   window.addEventListener('drop', onDrop)
+  void initialize()
 })
 onUnmounted(() => {
   if (timer) clearInterval(timer)
-  window.removeEventListener('resize', applyNarrow)
   window.removeEventListener('keydown', hotkey)
   window.removeEventListener('dragover', onDragOver)
   window.removeEventListener('drop', onDrop)
 })
 
-/** 全局快捷键：Ctrl+K 命令面板 / Ctrl+Enter 生成 / Ctrl+I 导入 / Ctrl+F 搜索 / Ctrl+A 全选 */
+/** 生成快捷键由提示词编辑器处理。 */
 function hotkey(e: KeyboardEvent) {
   const meta = e.ctrlKey || e.metaKey
   const tag = (e.target as HTMLElement)?.tagName
   const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)
   if (meta && e.key.toLowerCase() === 'k') { e.preventDefault(); pal.value = !pal.value; return }
-  if (meta && e.key === 'Enter') { e.preventDefault(); runNow(); return }
-  if (meta && e.key.toLowerCase() === 'i') { e.preventDefault(); S.drawer = 'import'; return }
-  if (meta && e.key.toLowerCase() === 'f' && !typing) {
-    e.preventDefault()
-    const inp = (document.querySelector('.gfilter input') || document.querySelector('.filters input')) as HTMLInputElement | null
-    inp?.focus()
-    return
+  if (meta && e.key.toLowerCase() === 'i' && S.ready && S.batch && !pal.value && !S.settingsOpen && !S.picker) {
+    e.preventDefault(); S.drawer = 'import'; return
   }
-  if (meta && e.key.toLowerCase() === 'a' && !typing) {
+  if (meta && e.key.toLowerCase() === 'f' && !typing && !pal.value && !S.settingsOpen && !S.drawer) {
+    const inp = document.querySelector<HTMLInputElement>('.gfilter input, .mc .filters input')
+    if (inp) { e.preventDefault(); inp.focus() }
+  }
+  if (meta && e.key.toLowerCase() === 'a' && !typing && S.ws === 'gallery' && !pal.value && !S.settingsOpen && !S.drawer) {
     e.preventDefault()
     window.dispatchEvent(new CustomEvent('ks:select-all'))
   }
-}
-async function runNow() {
-  try {
-    const r = await api.run(S.batch)
-    say(r.ok ? '开始生成' : '无法开始：' + r.error)
-    await pullState()
-  } catch (err: any) { say('生成失败：' + err.message) }
 }
 
 /** 拖入历史 PNG：解析 iTXt 元数据 → 校验 → 应用参数 */
@@ -102,33 +92,27 @@ async function onDrop(e: DragEvent) {
 }
 
 
-const leftW = ref(Number(localStorage.getItem('ks_leftW') || 196))
-const rightW = ref(Number(localStorage.getItem('ks_rightW') || 320))
-
-function applyNarrow() {
-  wide.value = window.innerWidth >= 1440
-  S.wide = wide.value
-  if (!wide.value) syncWidths()
-  syncWidths()
+/** 2K 屏默认给参数面板更多宽度；用户拖过之后以保存值为准 */
+function defaultRightW() {
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1920
+  return Math.min(520, Math.max(320, Math.round(vw * 0.17)))
 }
+const savedRightW = Number(localStorage.getItem('ks_rightW') || 0)
+const rightW = ref(savedRightW ? Math.min(560, Math.max(260, savedRightW)) : defaultRightW())
+
 function syncWidths() {
-  const l = wide.value ? leftW.value : 0
-  document.documentElement.style.setProperty('--left-w', l + 'px')
   document.documentElement.style.setProperty('--right-w', rightW.value + 'px')
 }
-function startDrag(which: 'left' | 'right', e: PointerEvent) {
+function startDrag(e: PointerEvent) {
   const sx = e.clientX
-  const base = which === 'left' ? leftW.value : rightW.value
+  const base = rightW.value
   const move = (ev: PointerEvent) => {
-    const dx = ev.clientX - sx
-    if (which === 'left') leftW.value = Math.min(360, Math.max(180, base + dx))
-    else rightW.value = Math.min(460, Math.max(260, base - dx))
+    rightW.value = Math.min(560, Math.max(260, base - (ev.clientX - sx)))
     syncWidths()
   }
   const up = () => {
     window.removeEventListener('pointermove', move)
     window.removeEventListener('pointerup', up)
-    localStorage.setItem('ks_leftW', String(leftW.value))
     localStorage.setItem('ks_rightW', String(rightW.value))
   }
   window.addEventListener('pointermove', move)
@@ -137,20 +121,29 @@ function startDrag(which: 'left' | 'right', e: PointerEvent) {
 </script>
 
 <template>
-  <div class="shell" :class="S.ws">
+  <div class="shell" :class="[S.ws, { 'task-inspector': S.ws === 'queue' && S.scope === 'task' && S.selTasks.size }]">
     <TopBar @import="S.drawer = 'import'" />
     <NavRail />
-    <Workbench v-if="S.ws === 'work'" />
+    <main v-if="!S.ready" class="startup" aria-live="polite">
+      <template v-if="S.bootError">
+        <b>工作台连接失败</b>
+        <span>{{ S.bootError }}</span>
+        <button @click="initialize">重新连接</button>
+      </template>
+      <span v-else>正在读取 Studio 数据…</span>
+    </main>
+    <Workbench v-else-if="S.ws === 'work'" />
     <Gallery v-else-if="S.ws === 'gallery'" />
     <LibraryWorkspace v-else-if="S.ws === 'library'" />
     <ModelCenter v-else-if="S.ws === 'lora'" />
     <QueueWorkspace v-else-if="S.ws === 'queue'" />
     <MatrixWorkspace v-else-if="S.ws === 'matrix'" />
-    <template v-if="S.ws === 'work'">
-      <div class="rz rz-r" @pointerdown="startDrag('right', $event)"></div>
+    <template v-if="S.ready && S.ws === 'work'">
+      <div class="rz rz-r" @pointerdown="startDrag"></div>
       <InspectorDetail v-if="S.inspMode === 'detail' && S.detailId" />
       <Inspector v-else />
     </template>
+    <Inspector v-else-if="S.ready && S.ws === 'queue' && S.scope === 'task' && S.selTasks.size" task-repair />
     <StatusBar />
 
     <div v-if="toast.show" class="toast" role="status">
@@ -159,34 +152,25 @@ function startDrag(which: 'left' | 'right', e: PointerEvent) {
       <button class="tclose" title="关闭" @click="dismissToast()">×</button>
     </div>
   </div>
-  <!-- 窄屏项目抽屉：折叠后可重新呼出 -->
-  <div v-if="!S.wide && S.panel" class="panel-mask" @click.self="S.panel = false">
-    <div class="panel-drawer"><ProjectPanel /></div>
-  </div>
-  <ImportDrawer v-if="S.drawer === 'import'" />
+  <ImportDrawer v-if="S.ready && S.drawer === 'import'" />
   <LoraPicker v-if="S.picker" @close="S.picker = false" />
   <SettingsPanel v-if="S.settingsOpen" />
   <CommandPalette v-if="pal" @close="pal = false" />
 </template>
 
 <style scoped>
-.panel-mask{position:fixed;inset:0;background:rgba(6,6,7,.55);z-index:70;display:flex}
-.panel-drawer{width:260px;height:100%;background:var(--bg-surface);border-right:1px solid var(--border-default);
-  box-shadow:16px 0 40px #000a}
-.panel-drawer :deep(.proj){width:100%;height:100%;border-right:0}
+.startup{grid-column:2/-1;display:grid;align-content:center;justify-items:center;gap:10px;color:var(--text-secondary)}
 .shell{height:100vh;display:grid;
   grid-template-columns:var(--nav-w,176px) minmax(0,1fr) var(--right-w,320px);
   grid-template-rows:44px minmax(0,1fr) 30px}
 .shell.lora,.shell.queue,.shell.matrix,.shell.gallery,.shell.library{grid-template-columns:var(--nav-w,176px) minmax(0,1fr)}
-@media (max-width:1439px){
-  .shell{grid-template-columns:var(--nav-w,176px) minmax(0,1fr) var(--right-w,320px)}
-}
+.shell.queue.task-inspector{grid-template-columns:var(--nav-w,176px) minmax(0,1fr) min(340px,30vw)}
 .toast{position:fixed;right:16px;bottom:42px;z-index:120;display:flex;align-items:center;gap:10px;
   max-width:min(560px,72vw);padding:8px 10px 8px 12px;background:var(--bg-elevated);
   border:1px solid var(--border-default);border-left:2px solid var(--accent);border-radius:6px;
   box-shadow:0 16px 40px #000c;font-size:12px;color:var(--text-primary);animation:tin .16s var(--ease)}
 @keyframes tin{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
-.toast .tmsg{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.toast .tmsg{min-width:0;overflow-wrap:anywhere;max-height:6em;overflow:auto}
 .toast .tact{padding:2px 8px;font-size:11px;background:transparent;border:1px solid var(--border-selected);
   color:var(--accent);box-shadow:none;flex:none}
 .toast .tact:hover{background:var(--bg-hover)}

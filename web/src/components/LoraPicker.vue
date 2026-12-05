@@ -1,108 +1,193 @@
 <script setup lang="ts">
-// 工作台内 LoRA 快选器：侧出面板，不遮挡画布（方案 §1.4-4）
-import { computed, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import Icon from './Icon.vue'
-import { S, say } from '../stores/useApp'
+import { api } from '../api'
+import { S, toggleLoraMount, type LoraMount } from '../stores/useApp'
 
-const emit = defineEmits<{ (e: 'close'): void }>()
+const emit = defineEmits<{ close: [] }>()
+const batch = S.batch
+const ids = S.scope === 'task' ? [...S.selTasks] : []
+const target = ids.length ? `所选 ${ids.length} 个任务` : '当前批次'
+const dialog = ref<HTMLDialogElement>()
+const search = ref<HTMLInputElement>()
+const grid = ref<HTMLElement>()
 const kw = ref('')
 const cat = ref('全部')
-const picked = ref<Set<string>>(new Set())
+const previousWeights = new Map<string, LoraMount>()
+const effective = computed(() => {
+  const view = S.scopeData
+  return ids.length ? view?.effective || S.settings : { ...S.settings, ...view?.global, ...view?.batch }
+})
+const stack = computed<LoraMount[]>(() => effective.value.loraFixed || [])
+const mounted = computed(() => new Set(effective.value.loraMode === 'fixed'
+  ? stack.value.filter(item => item.on !== false).map(item => item.name) : []))
+const broken = ref(new Set<string>())
+const loading = ref(false)
+const catalogError = ref('')
+const saving = ref(false)
+const saveError = ref('')
+let disposed = false
 
 function catOf(name: string) {
-  const n = S.notes[name] || {}
-  const src = String(n.src || '').toLowerCase()
-  if (/官方|official/.test(src) || /^krea2_(darkbrush|dotmatrix|kidsdrawing|neondrip|rainywindow|retroanime|softwatercolor|sunsetblur|vintagetarot)/.test(name)) return '官方风格'
-  if (/niji|kazutake|kieed|endfi|anime in real|画风|style/.test(src + name)) return '画师画风'
-  if (/auroral|masterpiece|quality/.test(src + name)) return '光影画质'
-  if (/priestess|character|角色/.test(src + name)) return '角色'
+  const src = String(S.notes[name]?.src || '').toLowerCase()
+  const text = src + name.toLowerCase()
+  if (/官方|official/.test(src) || /^krea2_(darkbrush|dotmatrix|kidsdrawing|neondrip|rainywindow|retroanime|softwatercolor|sunsetblur|vintagetarot)/i.test(name)) return '官方风格'
+  if (/niji|kazutake|kieed|endfi|anime in real|画风|style/.test(text)) return '画师画风'
+  if (/auroral|masterpiece|quality/.test(text)) return '光影画质'
+  if (/priestess|character|角色/.test(text)) return '角色'
   return '其他'
 }
-const cats = computed(() => ['全部', ...Array.from(new Set(S.lib.map(catOf)))])
-const list = computed(() => S.lib.filter(n => {
-  const note = S.notes[n] || {}
-  if (cat.value !== '全部' && catOf(n) !== cat.value) return false
-  const hay = (n + ' ' + (note.zh || '') + ' ' + (note.effect || '') + ' ' + (note.trigger || '')).toLowerCase()
-  return !kw.value || hay.includes(kw.value.toLowerCase())
+const catalog = computed(() => [...new Set([...S.lib, ...mounted.value])].map(name => {
+  const note = S.notes[name] || {}
+  const title = String(note.zh || '').trim() || (name.split(/[\\/]/).pop() || name).replace(/\.(safetensors|pt|ckpt)$/i, '') || name
+  const img = note.img ? `/api/lora_sample?f=${encodeURIComponent(note.img)}` : ''
+  const effect = String(note.effect ?? '').trim()
+  const keywords = [title, name, effect, note.trigger, note.tags].filter(Boolean).join(' ').toLowerCase()
+  return { name, title, img, effect, keywords, category: catOf(name) }
 }))
-const imgOf = (n: string) => {
-  const note = S.notes[n] || {}
-  const f = note.img || ''
-  return f ? `/api/lora_sample?f=${encodeURIComponent(f)}` : ''
+const cats = computed(() => ['全部', ...new Set(catalog.value.map(item => item.category))])
+const list = computed(() => {
+  const terms = kw.value.trim().toLowerCase().split(/\s+/)
+  return catalog.value.filter(item => (cat.value === '全部' || item.category === cat.value)
+    && terms.every(term => item.keywords.includes(term)))
+})
+watch([kw, cat], () => { if (grid.value) grid.value.scrollTop = 0 })
+onMounted(() => {
+  dialog.value?.showModal()
+  search.value?.focus()
+  void refreshCatalog()
+})
+onUnmounted(() => { disposed = true })
+
+async function refreshCatalog() {
+  loading.value = true
+  catalogError.value = ''
+  try {
+    const result = await api.loraCatalog()
+    if (disposed) return
+    S.lib = result.lib
+    S.notes = result.notes
+    if (!cats.value.includes(cat.value)) cat.value = '全部'
+  } catch (error) {
+    catalogError.value = `更新 LoRA 列表失败：${(error as Error).message}`
+  } finally { loading.value = false }
 }
 
-function toggle(n: string) {
-  picked.value.has(n) ? picked.value.delete(n) : picked.value.add(n)
-}
-function apply() {
-  const arr = Array.from(picked.value).map(n => ({ name: n, weight: 0.8, clipWeight: 0 }))
-  const cur = (S.settings.loraFixed || []) as any[]
-  const names = new Set(cur.map(x => x.name))
-  const merged = [...cur, ...arr.filter(x => !names.has(x.name))]
-  S.settings.loraFixed = merged
-  S.settings.loraMode = 'fixed'
-  fetch('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ loraFixed: merged, loraMode: 'fixed' }) })
-    .then(() => say(`已挂载 ${arr.length} 个 LoRA`))
-    .catch(() => say('挂载失败'))
+function close() {
+  if (saving.value) return
+  dialog.value?.close()
   emit('close')
+}
+async function toggle(name: string, event: Event) {
+  const input = event.currentTarget as HTMLInputElement
+  const checked = input.checked
+  input.checked = mounted.value.has(name)
+  if (saving.value) return
+  saving.value = true
+  saveError.value = ''
+  try {
+    if (S.batch !== batch) throw new Error('当前批次已切换，请重新打开快选')
+    const existing = stack.value.find(item => item.name === name)
+    const weight = Number.parseFloat(String(S.notes[name]?.weight ?? ''))
+    const entry = existing || previousWeights.get(name)
+      || { name, weight: Number.isFinite(weight) ? weight : 0.8, clipWeight: 0 }
+    await toggleLoraMount(batch, ids, { ...entry, on: true }, checked)
+    if (!checked && existing) previousWeights.set(name, { ...existing })
+  } catch (error) {
+    saveError.value = `${checked ? '挂载' : '取消挂载'}失败：${(error as Error).message}`
+  } finally { saving.value = false }
 }
 </script>
 
 <template>
-  <div class="sheet" @click.self="emit('close')">
-    <div class="panel">
+  <dialog ref="dialog" class="panel" aria-labelledby="lora-picker-title" @cancel.prevent="close"
+          @click.self="close" @keydown.stop>
+    <section class="picker-content">
       <header>
-        <b>LoRA 快选</b>
+        <b id="lora-picker-title">LoRA 挂载管理</b>
+        <span class="count">{{ target }} · {{ list.length }} 个结果</span>
         <div class="grow"></div>
-        <button class="ghost" @click="emit('close')"><Icon n="x" /></button>
+        <button class="ghost close" aria-label="关闭快选" :disabled="saving" @click="close"><Icon n="x" /></button>
       </header>
       <div class="tools">
-        <input v-model="kw" placeholder="搜索名称 / 效果 / 触发词" />
+        <input ref="search" v-model="kw" type="search" aria-label="搜索 LoRA" placeholder="搜索名称 / 效果 / 触发词" />
       </div>
-      <div class="cats">
-        <button v-for="c in cats" :key="c" class="ghost" :class="{ on: cat === c }" @click="cat = c">{{ c }}</button>
+      <div class="cats" aria-label="LoRA 分类">
+        <button v-for="c in cats" :key="c" class="ghost" :class="{ on: cat === c }" :aria-pressed="cat === c"
+                @click="cat = c">{{ c }}</button>
       </div>
-      <div class="grid scroll">
-        <div v-for="n in list" :key="n" class="card" :class="{ on: picked.has(n) }" @click="toggle(n)">
-          <img v-if="imgOf(n)" :src="imgOf(n)" loading="lazy" alt="" />
-          <div v-else class="noimg">无样图</div>
-          <div class="t">{{ S.notes[n]?.zh || n.replace('.safetensors', '') }}</div>
-          <div class="d">{{ S.notes[n]?.effect || '（待补）' }}</div>
-          <div class="m mono">{{ S.notes[n]?.trigger || '—' }}</div>
+      <div v-if="catalogError" class="notice" role="status">
+        <span>{{ catalogError }}</span><button class="ghost" @click="refreshCatalog">重试</button>
+      </div>
+      <div ref="grid" class="grid scroll" :aria-busy="saving">
+        <label v-for="item in list" :key="item.name" class="card" :class="{ on: mounted.has(item.name) }"
+               :title="[`${item.title} · ${item.name}`, item.effect].filter(Boolean).join('\n')">
+          <input class="mount-check" type="checkbox" :checked="mounted.has(item.name)" :aria-label="item.title"
+                 :aria-disabled="saving || undefined" @change="toggle(item.name, $event)" />
+          <span class="preview">
+            <img v-if="item.img && !broken.has(item.img)" :src="item.img" loading="lazy" alt="" @error="broken.add(item.img)" />
+            <span v-else class="placeholder"><Icon n="image" :s="24" />{{ item.img ? '样图不可用' : '无样图' }}</span>
+          </span>
+          <span class="card-copy">
+            <span class="t">{{ item.title }}</span>
+            <span class="effect" :class="{ missing: !item.effect }">{{ item.effect || '暂无效果说明' }}</span>
+          </span>
+        </label>
+        <div v-if="!list.length" class="none" role="status">
+          {{ loading ? '正在读取 LoRA…' : catalogError ? '暂时无法读取 LoRA' : catalog.length ? '没有匹配的 LoRA' : '模型库暂无 LoRA' }}
+          <button v-if="catalog.length && !loading && !catalogError" class="ghost" @click="kw = ''; cat = '全部'">清除筛选</button>
         </div>
-        <div v-if="!list.length" class="none">没有匹配的 LoRA</div>
       </div>
+      <div v-if="saveError" class="notice" role="alert">{{ saveError }}</div>
       <footer>
-        <span class="mono">已选 {{ picked.size }}</span>
+        <span class="count" aria-live="polite">{{ saving ? '保存中…' : `已挂载 ${mounted.size} 个` }}</span>
+        <span class="hint">{{ effective.loraMode === 'fixed' ? '勾选或取消后立即保存' : '勾选后切换为固定挂载' }}</span>
         <div class="grow"></div>
-        <button @click="picked.clear()">清空</button>
-        <button class="primary" @click="apply">挂载到当前批次</button>
+        <button :disabled="saving" @click="close">完成</button>
       </footer>
-    </div>
-  </div>
+    </section>
+  </dialog>
 </template>
 
 <style scoped>
-.sheet{position:fixed;inset:0;background:rgba(6,6,7,.55);z-index:55;display:flex;justify-content:flex-end}
-.panel{width:min(560px,92vw);height:100%;background:var(--bg-surface);border-left:1px solid var(--border-default);
-  display:flex;flex-direction:column;box-shadow:-16px 0 40px #000a}
-header{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--border-subtle)}
+.panel{inset:0;margin:auto;width:min(1440px,calc(100vw - 48px));height:min(1000px,calc(100dvh - 40px));
+  max-width:none;max-height:none;padding:0;overflow:hidden;color:var(--text-primary);background:var(--bg-surface);
+  border:1px solid var(--border-default);border-radius:var(--r-sm);box-shadow:0 18px 48px #0009}
+.panel::backdrop{background:#06060780}
+.picker-content{height:100%;display:flex;flex-direction:column;min-height:0}
+.hint{font-size:11px;color:var(--text-group)}
+header,footer{display:flex;align-items:center;gap:8px;padding:10px 12px;flex:none}
+header{border-bottom:1px solid var(--border-subtle)}
+footer{border-top:1px solid var(--border-subtle)}
+.close{display:grid;place-items:center}
+.count{color:var(--text-secondary);font-size:12px}
 .tools{padding:8px 12px}
+.tools input{width:100%}
 .cats{display:flex;flex-wrap:wrap;gap:4px;padding:0 12px 8px}
-.cats button{font-size:11.5px;padding:2px 8px}
+.cats button{font-size:11.5px;padding:3px 8px}
 .cats button.on{background:var(--bg-selected);color:var(--text-primary);box-shadow:0 0 0 1px var(--border-selected) inset}
-.grid{flex:1;overflow:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));
-  gap:8px;padding:0 12px 12px}
-.card{background:var(--bg-elevated);border:1px solid var(--border-subtle);border-radius:var(--r-sm);
-  overflow:hidden;cursor:pointer;transition:border-color var(--dur) var(--ease)}
-.card:hover{border-color:var(--border-selected)}
-.card.on{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
-.card img{display:block;width:100%;aspect-ratio:1/1;object-fit:cover;background:#000}
-.noimg{aspect-ratio:1/1;display:grid;place-items:center;color:var(--text-group);font-size:11px;background:var(--bg-input)}
-.t{padding:5px 7px 0;font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.d{padding:1px 7px 0;font-size:10.5px;color:var(--text-group);height:26px;overflow:hidden}
-.m{padding:2px 7px 6px;font-size:10px;color:var(--text-mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.none{grid-column:1/-1;text-align:center;color:var(--text-group);padding:24px}
-footer{display:flex;align-items:center;gap:8px;padding:10px 12px;border-top:1px solid var(--border-subtle)}
+.grid{flex:1;min-height:0;overflow:auto;display:grid;align-content:start;grid-auto-rows:max-content;grid-template-columns:repeat(auto-fill,minmax(min(280px,100%),1fr));
+  gap:12px;padding:4px 16px 16px}
+.card:has(> .mount-check){position:relative;display:grid;align-items:stretch;gap:0;grid-template-rows:auto 1fr;min-width:0;text-align:left;cursor:pointer;
+  background:var(--bg-elevated);border:1px solid var(--border-subtle);border-radius:var(--r-sm);overflow:hidden}
+.card:hover,.card.on{border-color:var(--text-secondary)}
+.card.on{background:var(--bg-selected)}
+.card:has(.mount-check:focus-visible){outline:2px solid var(--text-primary);outline-offset:1px}
+input.mount-check[type=checkbox]{appearance:auto;position:absolute;z-index:1;top:8px;right:8px;margin:0;padding:0;
+  width:20px;height:20px;accent-color:#bfc6d0;color-scheme:dark;cursor:pointer;box-shadow:0 0 0 3px #111214;border-radius:2px}
+.mount-check[aria-disabled='true']{cursor:wait}
+.preview{position:relative;display:block;height:clamp(198px,18vw,255px);min-width:0;background:var(--bg-input);overflow:hidden}
+.preview img{display:block;width:100%;height:100%;position:absolute;inset:0;object-fit:contain}
+.placeholder{position:absolute;inset:0;display:grid;align-content:center;justify-items:center;gap:6px;color:var(--text-secondary);font-size:11px}
+.card-copy{display:grid;align-content:start;gap:4px;padding:10px 12px 12px;border-top:1px solid var(--border-subtle)}
+.t,.effect{overflow-wrap:anywhere;overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2}
+.t{color:var(--text-primary);font-size:14px;font-weight:600;line-height:1.4}
+.effect{color:var(--text-secondary);font-size:12px;line-height:1.5;-webkit-line-clamp:3}
+.effect.missing{color:var(--text-group)}
+@media(max-width:640px){
+  .panel{width:calc(100vw - 16px);height:calc(100dvh - 16px)}
+  .grid{grid-template-columns:repeat(auto-fill,minmax(min(180px,100%),1fr));gap:8px;padding-inline:10px}
+}
+.none{grid-column:1/-1;display:grid;justify-items:center;gap:10px;color:var(--text-secondary);padding:24px}
+.notice{display:flex;align-items:center;gap:8px;padding:6px 12px;color:var(--warning);font-size:12px;overflow-wrap:anywhere}
 </style>

@@ -32,7 +32,7 @@ NEG = "low quality, blurry"
 SEED = 777001
 OUT = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__)))), "docs", "quality", "loadtest")
-LOG = os.environ.get("COMFY_LOG", r"E:/ai/comfy_ui.log")
+LOG = os.environ.get("COMFY_LOG", "")
 
 
 def base_snap():

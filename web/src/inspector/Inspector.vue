@@ -1,14 +1,17 @@
 <script setup lang="ts">
 // 属性检查器：模型感知参数控件 / 可搜索采样器 / LoRA 栈 / 三层作用域
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import Seg from '../components/Seg.vue'
 import ParamField from '../components/ParamField.vue'
 import RangeField from '../components/RangeField.vue'
 import SearchSelect from '../components/SearchSelect.vue'
 import LoraStack from './LoraStack.vue'
+import LoraGroups from './LoraGroups.vue'
 import WorkflowPanel from '../components/WorkflowPanel.vue'
-import { S, writeSetting, say, refresh, loadScope, pullState } from '../stores/useApp'
+import { S, writeSetting, say, loadScope } from '../stores/useApp'
 import { api } from '../api'
+
+defineProps<{ taskRepair?: boolean }>()
 
 const scopeOpts = computed(() => [
   { v: 'global', t: '全局' },
@@ -18,8 +21,25 @@ const scopeOpts = computed(() => [
 
 const wfOpen = ref(false)
 const advOpen = ref(false)
-const loraOpen = ref(false)
 const twoOpen = ref(false)
+const loraSection = ref<HTMLElement>()
+function revealLoras() {
+  if (S.loraOpen) loraSection.value?.scrollIntoView({ block: 'nearest' })
+}
+onMounted(revealLoras)
+watch(() => S.picker, open => { if (!open) revealLoras() }, { flush: 'post' })
+/* 分组编辑器要标出与当前底模不兼容的成员，避免配了却挂不上 */
+const compatibleNames = ref<string[]>([])
+async function loadCompat() {
+  try {
+    const r = await api.loraCompat(String(eff('unet') || ''))
+    compatibleNames.value = (r.items || [])
+      .filter((x: any) => ['verified', 'preliminary', 'compatible'].includes(x.status))
+      .map((x: any) => x.name)
+  } catch { compatibleNames.value = [] }
+}
+onMounted(loadCompat)
+watch(() => eff('unet'), loadCompat)
 const modelOpen = ref(false)
 const postOpen = ref(false)
 const eff = (k: string) => {
@@ -34,7 +54,12 @@ const taskLocked = computed<string[]>(() => {
 const isLocked = (k: string) => taskLocked.value.includes(k)
 
 function setScope(v: string) {
-  if (v === 'task' && !S.selTasks.size) { say('先在任务表勾选任务，再切到任务作用域'); return }
+  if (v === 'task' && !S.selTasks.size) {
+    S.queueFilter = 'all'
+    S.ws = 'queue'
+    say('在任务中心勾选任务，再打开参数修正')
+    return
+  }
   S.scope = v as any
   loadScope()
 }
@@ -114,27 +139,50 @@ const outW = computed(() => Number(eff('outW') || 0))
 const outH = computed(() => Number(eff('outH') || 0))
 const upNum = computed(() => Number(eff('up') || 1))
 const upModeNow = computed(() => String(eff('upMode') || 'latent'))
+const upPassesNow = computed(() => Math.min(4, Math.max(2, Number(eff('upPasses') || 2))))
+const passFactor = computed(() => Math.min(2, Math.max(1.05, Number(eff('upPassFactor') || 1.35))))
+const passExtra = computed(() => upPassesNow.value - 2)
+/** 超上限时给出仍可行的每轮倍数（长边压到上限内） */
+const suggestFactor = computed(() => {
+  const extra = passExtra.value
+  const cap = Number(eff('upPassMax') || 4096)
+  const up = Math.max(1, upNum.value)
+  const long = upModeNow.value === 'direct' ? 0 : Math.round(Number(eff('outW') || 0) || 0)
+  const baseLong = long >= 64 ? long : Math.round(Math.max(
+    Math.sqrt((1024 * 1024 * Number(eff('pxScale') || 1)) * Math.max(1, Number(String(ratioNow.value).split(':')[1] || 1))
+      / Math.max(1, Number(String(ratioNow.value).split(':')[0] || 1))), 256) * (upModeNow.value === 'direct' ? 1 : up))
+  if (!extra || !baseLong) return 1.35
+  const f = Math.pow(cap / baseLong, 1 / extra)
+  return Math.max(1.05, Math.min(2, Math.floor(f * 100) / 100)).toFixed(2)
+})
 
 const plan = computed(() => {
   const up = Math.max(1, upNum.value)
   const direct = upModeNow.value === 'direct'
+  const extra = passExtra.value
+  const grow = (w: number, h: number) => extra
+    ? [r8(w * passFactor.value ** extra), r8(h * passFactor.value ** extra)] : [w, h]
+  const capP = Number(eff('upPassMax') || 4096)
+  const finish = (s2w: number, s2h: number, bw: number, bh: number, capped: boolean, manual: boolean) => {
+    const [fw, fh] = grow(s2w, s2h)
+    return { fw, fh, bw, bh, up, direct, passes: upPassesNow.value,
+             mp: (fw * fh) / 1e6, capped, manual, blocked: Math.max(fw, fh) > capP, capP }
+  }
   if (outW.value >= 64 && outH.value >= 64) {
-    const fw = r8(outW.value), fh = r8(outH.value)
-    const bw = direct ? fw : r8(fw / up)
-    const bh = direct ? fh : r8(fh / up)
-    return { fw, fh, bw, bh, up, direct, mp: (fw * fh) / 1e6, capped: false, manual: true }
+    const sw = r8(outW.value), sh = r8(outH.value)
+    return finish(sw, sh, direct ? sw : r8(sw / up), direct ? sh : r8(sh / up), false, true)
   }
   const [a, b] = ratioNow.value.split(':').map(Number)
   const area = 1024 * 1024 * Number(eff('pxScale') || 1)
   const bw = Math.max(256, Math.round(Math.sqrt((area * a) / b) / 16) * 16)
   const bh = Math.max(256, Math.round(((bw * b) / a) / 16) * 16)
-  let fw = direct ? bw : Math.round(bw * up)
-  let fh = direct ? bh : Math.round(bh * up)
+  let sw = direct ? bw : Math.round(bw * up)
+  let sh = direct ? bh : Math.round(bh * up)
   const cap = Number(eff('upMax') || 2816)
-  const long = Math.max(fw, fh)
+  const long = Math.max(sw, sh)
   const capped = long > cap
-  if (capped) { const k = cap / long; fw = r8(fw * k); fh = r8(fh * k) }
-  return { fw, fh, bw: direct ? fw : bw, bh: direct ? fh : bh, up, direct, mp: (fw * fh) / 1e6, capped, manual: false }
+  if (capped) { const k = cap / long; sw = r8(sw * k); sh = r8(sh * k) }
+  return finish(sw, sh, direct ? sw : bw, direct ? sh : bh, capped, false)
 })
 
 async function pickRatio(o: { v: string; w: number; h: number }) {
@@ -142,9 +190,28 @@ async function pickRatio(o: { v: string; w: number; h: number }) {
   await put('outW', o.w)
   await put('outH', o.h)
 }
-function setOut(which: 'w' | 'h', raw: string) {
+const RATIO_PRESETS: [string, number][] = [
+  ['1:1', 1], ['4:5', 0.8], ['2:3', 2 / 3], ['3:4', 0.75], ['16:9', 16 / 9], ['9:16', 9 / 16],
+]
+/** 按真实宽高给出比例名；与后端 core.ratio_label 同规则 */
+function ratioLabel(w: number, h: number, fallback: string) {
+  if (w < 8 || h < 8) return fallback
+  const a = w / h
+  for (const [name, v] of RATIO_PRESETS) if (Math.abs(a - v) <= v * 0.012) return name
+  const gcd = (x: number, y: number): number => (y ? gcd(y, x % y) : x)
+  const g = gcd(Math.round(w), Math.round(h))
+  return `${Math.round(w) / g}:${Math.round(h) / g}`
+}
+async function setOut(which: 'w' | 'h', raw: string) {
   const n = Math.max(0, Math.round(Number(raw) || 0))
-  put(which === 'w' ? 'outW' : 'outH', n)
+  await put(which === 'w' ? 'outW' : 'outH', n)
+  // 手填尺寸后比例必须跟着实际画幅，否则记录里会出现 2:3 却是 16:9 的图
+  const nw = which === 'w' ? n : outW.value
+  const nh = which === 'h' ? n : outH.value
+  if (nw >= 64 && nh >= 64) {
+    const label = ratioLabel(nw, nh, ratioNow.value)
+    if (label !== ratioNow.value) await put('ratio', label)
+  }
 }
 async function clearOut() { await put('outW', 0); await put('outH', 0) }
 
@@ -198,30 +265,36 @@ const loraSummary = computed(() => {
   const m = String(eff('loraMode') || 'none')
   if (m === 'none') return '无'
   if (m === 'fixed') return `固定 · ${((eff('loraFixed') || []) as any[]).length} 个`
+  if (String(eff('loraPool')) === 'groups') {
+    const gs = (eff('loraGroups') || []) as any[]
+    const total = gs.reduce((n, g) => n + Math.max(0, Number(g.max) || 0), 0)
+    return `分组 · ${gs.length} 类 / 最多 ${total} 个`
+  }
   const lo = Number(eff('loraMin') ?? 0), hi = Number(eff('loraMax') ?? 0)
   return `随机 · ${lo}–${hi}`
 })
 const squeezed = computed(() => {
   const m = String(eff('loraMode') || 'none')
   if (!['random', 'custom_pool'].includes(m)) return false
-  const hi = Number(eff('loraMax') ?? 0), w = Number(eff('loraWMax') ?? 0), cap = Number(eff('loraWSumMax') ?? 0)
+  const groups = String(eff('loraPool')) === 'groups'
+  const hi = groups
+    ? ((eff('loraGroups') || []) as any[]).reduce((n, g) => n + Math.max(0, Number(g.max) || 0), 0)
+    : Number(eff('loraMax') ?? 0)
+  const w = Number(eff('loraWMax') ?? 0), cap = Number(eff('loraWSumMax') ?? 0)
   return hi > 0 && w > 0 && cap > 0 && hi * w > cap + 1e-9
 })
 
+const loraGroups = computed(() => (eff('loraGroups') || []) as any[])
+function onPoolChange(v: string) {
+  put('loraPool', v)
+  // 首次切到分组时给一张空卡片，避免用户面对空白不知道从哪下手
+  if (v === 'groups' && !loraGroups.value.length) {
+    put('loraGroups', [{ category: '画师画风', members: [], min: 1, max: 1 }])
+  }
+}
 const est = computed(() => S.tasks.filter(t => t.status === 'pending').length)
 const draftN = computed(() => S.tasks.filter(t => t.status === 'draft').length)
 
-async function gen() {
-  if (!est.value && !S.selTasks.size) return say('没有待生成的任务')
-  try {
-    const ids = [...S.selTasks]
-    const r = await api.run(S.batch, ids.length ? ids : undefined)
-    if (!r.ok) { say('无法开始：' + r.error); return }
-    say(r.appended ? `已追加 ${r.appended} 个任务到当前队列` : `已开始生成 ${est.value} 张（${ids.length ? '选中任务' : '整个批次'}）`)
-    await pullState()
-    await refresh()
-  } catch (e: any) { say('运行队列失败：' + e.message) }
-}
 async function applyPreset(n: string) {
   const r = await api.preset(n)
   Object.assign(S.settings, r.settings)
@@ -233,12 +306,17 @@ async function applyPreset(n: string) {
 <template>
   <aside class="insp scroll">
     <div class="scopebar">
-      <div class="presets">
+      <div v-if="!taskRepair" class="presets">
         <button class="ghost tiny" title="少步数、单阶段" @click="applyPreset('speed')">速度</button>
         <button class="ghost tiny" title="8 步 + 二阶段" @click="applyPreset('balanced')">均衡</button>
         <button class="ghost tiny" title="12 步 + 直出大图" @click="applyPreset('quality')">画质</button>
       </div>
-      <Seg class="scopeseg" :model-value="S.scope" :options="scopeOpts" @update:model-value="setScope" />
+      <template v-else>
+        <span class="repair-ttl">任务参数修正</span>
+        <div class="grow"></div>
+        <button class="ghost tiny" @click="setScope('batch')">退出修正</button>
+      </template>
+      <Seg v-if="!taskRepair" class="scopeseg" :model-value="S.scope" :options="scopeOpts" @update:model-value="setScope" />
     </div>
     <div class="scopehint mono">
       {{ S.scope === 'global' ? '作用于所有批次 · 默认值'
@@ -303,10 +381,20 @@ async function applyPreset(n: string) {
                :options="[{ v: '1.5', t: '×1.5' }, { v: '2', t: '×2' }, { v: '3', t: '×3' }]"
                @update:model-value="(v: string) => put('up', +v)" />
         </div>
+        <div class="segline" title="在第 2 次结果的基础上继续放大重采样，轮次越多越大也越慢">
+          <span class="mono dim" style="font-size:10.5px">采样轮次</span>
+          <Seg :model-value="String(upPassesNow)"
+               :options="[{ v: '2', t: '2 次' }, { v: '3', t: '3 次' }, { v: '4', t: '4 次' }]"
+               @update:model-value="(v: string) => put('upPasses', +v)" />
+        </div>
+        <div class="hint" v-if="passExtra" style="margin-top:2px">
+          追加 {{ passExtra }} 轮：每轮 ×{{ passFactor.toFixed(2) }} 放大后重绘（denoise {{ Number(eff('upPassDenoise') ?? 0.3) }}，{{ Number(eff('upPassSteps') ?? 8) }} 步）
+        </div>
         <div class="readout planline" style="margin-top:8px">
           <span class="mono dim">{{ plan.bw }}×{{ plan.bh }} →</span>
           <b class="mono">{{ plan.fw }}×{{ plan.fh }}</b>
           <span class="mono dim">{{ plan.mp.toFixed(2) }} MP</span>
+          <span class="mono dim">{{ ratioLabel(plan.fw, plan.fh, ratioNow) }}</span>
           <span v-if="!plan.direct && plan.up > 1.01" class="mono dim">×{{ plan.up }}</span>
         </div>
         <div class="hint" style="margin-top:6px">
@@ -315,6 +403,29 @@ async function applyPreset(n: string) {
             : '先出小图再放大重绘，构图不变；denoise 越高细节越多也越容易出噪点' }}
         </div>
         <div class="hint" v-if="plan.capped" style="margin-top:4px;color:var(--warning)">已按长边上限 {{ eff('upMax') }} 截断</div>
+        <div class="hint" v-if="plan.blocked" style="margin-top:4px;color:var(--warning)">
+          追加后长边 {{ Math.max(plan.fw, plan.fh) }}px 超过上限 {{ plan.capP }}px，生成会被拒绝：
+          把每轮倍数降到 {{ suggestFactor }} 以下，或把采样轮次改回 {{ upPassesNow - 1 }} 次
+        </div>
+        <div class="two" v-if="passExtra" style="margin-top:8px">
+          <ParamField :model-value="eff('upPassFactor') ?? 1.35"
+                      :cfg="{ min: 1.05, max: 2, step: 0.05, precision: 2, common: [1.2, 1.6], def: 1.35 }"
+                      label="每轮倍数" unit="×"
+                      @update:model-value="(v: number) => put('upPassFactor', v)"
+                      :overridden="isOverridden('upPassFactor')" @unlock="unlock('upPassFactor')" />
+          <ParamField :model-value="eff('upPassDenoise') ?? 0.3"
+                      :cfg="{ min: 0.05, max: 0.9, step: 0.01, precision: 2, common: [0.2, 0.4], def: 0.3 }"
+                      label="追加 denoise"
+                      @update:model-value="(v: number) => put('upPassDenoise', v)"
+                      :overridden="isOverridden('upPassDenoise')" @unlock="unlock('upPassDenoise')" />
+        </div>
+        <div v-if="passExtra" style="margin-top:6px">
+          <ParamField :model-value="eff('upPassSteps') ?? 8"
+                      :cfg="{ min: 4, max: 30, step: 1, precision: 0, common: [6, 12], def: 8 }"
+                      label="追加步数"
+                      @update:model-value="(v: number) => put('upPassSteps', v)"
+                      :overridden="isOverridden('upPassSteps')" @unlock="unlock('upPassSteps')" />
+        </div>
         <div class="adv" v-if="upModeNow !== 'direct'" style="margin-top:10px;padding-top:8px;border-top:1px dashed var(--border-subtle)">
           <button class="ghost tiny" @click="twoOpen = !twoOpen">{{ twoOpen ? '收起二段参数' : '二段参数：步数 / denoise / 采样器' }}</button>
           <template v-if="twoOpen">
@@ -397,9 +508,9 @@ async function applyPreset(n: string) {
       </div>
     </section>
 
-    <section>
-      <div class="grp">LoRA 挂载<span class="gsum mono">{{ loraSummary }}</span><button class="ghost tiny" style="float:right" @click="loraOpen = !loraOpen">{{ loraOpen ? '收起' : '展开' }}</button></div>
-      <div class="pad" v-show="loraOpen">
+    <section ref="loraSection">
+      <div class="grp">LoRA 挂载<span class="gsum mono">{{ loraSummary }}</span><button class="ghost tiny" style="float:right" @click="S.loraOpen = !S.loraOpen">{{ S.loraOpen ? '收起' : '展开' }}</button></div>
+      <div class="pad" v-show="S.loraOpen">
         <Seg :model-value="loraModeView"
              :options="[{ v: 'none', t: '无' }, { v: 'fixed', t: '固定' }, { v: 'random', t: '随机' }]"
              @update:model-value="(v: string) => put('loraMode', v)" />
@@ -416,8 +527,9 @@ async function applyPreset(n: string) {
         <div v-else-if="['random', 'custom_pool'].includes(String(eff('loraMode')))" style="margin-top:8px">
           <div class="field">
             <label class="lbl">候选池</label>
-            <select :value="eff('loraPool')" @change="put('loraPool', ($event.target as HTMLSelectElement).value)">
+            <select :value="eff('loraPool')" @change="onPoolChange(($event.target as HTMLSelectElement).value)">
               <option value="all_krea">全部 Krea LoRA</option>
+              <option value="groups">按类型分组（可配数量）</option>
               <option value="category">按分类随机</option>
               <option value="all">全部 LoRA</option>
             </select>
@@ -428,7 +540,11 @@ async function applyPreset(n: string) {
               <option v-for="c in ['官方风格', '画师画风', '光影画质', '角色', '其他']" :key="c" :value="c">{{ c }}</option>
             </select>
           </div>
-          <div class="two" style="margin-top:6px">
+          <div v-if="eff('loraPool') === 'groups'" style="margin-top:8px">
+            <LoraGroups :groups="loraGroups" :lib="S.lib" :notes="S.notes" :compat="compatibleNames"
+                        @commit="(v: any[]) => put('loraGroups', v)" />
+          </div>
+          <div v-if="eff('loraPool') !== 'groups'" class="two" style="margin-top:6px">
             <ParamField :model-value="eff('loraMin')" :cfg="{ min: 0, max: 6, step: 1, precision: 0, def: 1 }"
                         label="每图最少" @update:model-value="(v: number) => put('loraMin', v)"
                       :overridden="isOverridden('loraMin')" @unlock="unlock('loraMin')" />
@@ -452,7 +568,7 @@ async function applyPreset(n: string) {
           <div class="hint" v-if="squeezed" style="margin-top:6px;color:var(--warning)">
             最多 {{ eff('loraMax') }} 个 × 单重上限 {{ eff('loraWMax') }} 超过合计上限，抽到的权重会被等比压扁
           </div>
-          <button style="margin-top:8px;width:100%" @click="S.picker = true">从资产库挑选</button>
+          <button style="margin-top:8px;width:100%" @click="S.picker = true">挑选并切换为固定挂载</button>
         </div>
       </div>
     </section>
@@ -477,15 +593,12 @@ async function applyPreset(n: string) {
 
     <WorkflowPanel v-if="wfOpen" @close="wfOpen = false" />
 
-    <div class="genbar">
-      <div class="est" :class="{ clickable: est > 0 }" :title="est ? '点击开始跑队列里的任务' : ''" @click="est && gen()">
+    <div v-if="!taskRepair" class="genbar">
+      <div class="est" :title="est ? '当前批次还有 ' + est + ' 张待生成' : '当前批次没有待生成任务'">
         <span class="mono">待生成</span><b class="mono">{{ est }}</b><span class="mono">张</span>
         <span v-if="draftN" class="mono draftn" title="参数体检未通过，去任务中心看原因">待修正 {{ draftN }}</span>
       </div>
-      <button class="ghost" title="刷新" @click="refresh()">↻</button>
-      <button class="ghost" style="flex:1" :disabled="est === 0" :title="est === 0 ? '当前没有待生成的任务' : '运行队列中待生成的任务'" @click="gen">
-        运行队列{{ est ? ' (' + est + ')' : '' }}
-      </button>
+      <button class="ghost" style="flex:1" title="查看排队、失败与日志" @click="S.ws = 'queue'">任务中心 →</button>
     </div>
   </aside>
 </template>
@@ -494,6 +607,8 @@ async function applyPreset(n: string) {
 .insp{grid-row:2;width:100%;min-width:0;background:var(--bg-surface);border-left:1px solid var(--border-subtle);
   display:flex;flex-direction:column;overflow:auto}
 .scopebar{display:flex;align-items:center;gap:8px;padding:8px 12px 6px}
+.repair-ttl{font-size:12px;font-weight:600;color:var(--text-primary)}
+.grow{flex:1}
 .presets{display:flex;gap:2px;flex:none}
 .scopeseg{flex:1;min-width:0}
 .scopehint{padding:0 12px 8px;color:var(--text-group);font-size:10.5px;border-bottom:1px solid var(--border-subtle)}
@@ -527,6 +642,5 @@ section{border-bottom:1px solid var(--border-subtle)}
   box-shadow:0 -8px 16px rgba(0,0,0,.25)}
 .est{display:flex;align-items:baseline;gap:5px;color:var(--text-group)}
 .est b{color:var(--text-primary);font-size:15px;font-weight:600}
-.est.clickable{cursor:pointer}
 .est .draftn{margin-left:6px;color:var(--warning);font-size:10.5px}
 </style>

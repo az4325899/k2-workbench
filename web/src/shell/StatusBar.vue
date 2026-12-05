@@ -1,17 +1,25 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { S, pullState } from '../stores/useApp'
 const pct = computed(() => {
   const t = S.stat.total || 0
   return t ? Math.round(((S.stat.done + S.stat.fail) / t) * 100) : 0
 })
-const modeTxt = computed(() => ({ idle: '空闲', running: '运行中', paused: '已暂停', stopping: '停止中' } as any)[S.stat.mode] || '—')
+const modeTxt = computed(() => ({ idle: '空闲', running: '运行中', paused: '已暂停', stopping: '停止中', draining: '收尾中' })[S.stat.mode] || '—')
+const lastUpdate = computed(() => S.stateUpdatedAt ? new Date(S.stateUpdatedAt).toLocaleTimeString('zh-CN', { hour12: false }) : '')
+const syncing = ref(false)
+async function sync() {
+  syncing.value = true
+  try { await pullState() } finally { syncing.value = false }
+}
 const live = computed(() => ['running', 'paused', 'stopping', 'draining'].includes(String(S.stat.mode)))
 const fmt = (s: number) => s >= 60 ? `${Math.floor(s / 60)}m${String(Math.round(s % 60)).padStart(2, '0')}s` : `${Math.round(s || 0)}s`
+
 </script>
 <template>
   <footer class="foot">
-    <div class="bar" :class="{ live }"><i :style="{ width: pct + '%' }"></i></div>
+    <span v-if="S.stateError" class="state-error" role="status" :title="S.stateError">状态更新失败 · {{ lastUpdate ? `数据截至 ${lastUpdate}` : '暂无数据' }}</span>
+    <div class="bar" :class="{ live: live && !S.stateError }"><i :style="{ width: pct + '%' }"></i></div>
     <span class="mono">{{ pct }}%</span>
     <span class="k">完成 <b>{{ S.stat.done || 0 }}</b></span>
     <span class="k">运行 <b>{{ S.stat.running || 0 }}</b></span>
@@ -21,7 +29,7 @@ const fmt = (s: number) => s >= 60 ? `${Math.floor(s / 60)}m${String(Math.round(
     <span class="k mono">{{ modeTxt }}</span>
     <span class="k mono">用时 {{ fmt(S.stat.elapsed) }}</span>
     <span class="k mono">剩余 {{ S.stat.eta ? fmt(S.stat.eta) : '—' }}</span>
-    <button class="ghost" @click="pullState()">对账</button>
+    <button class="ghost" :disabled="syncing || !S.ready" @click="sync">{{ syncing ? '更新中…' : S.stateError ? '重试更新' : '刷新状态' }}</button>
   </footer>
 </template>
 <style scoped>
@@ -31,5 +39,6 @@ const fmt = (s: number) => s >= 60 ? `${Math.floor(s / 60)}m${String(Math.round(
 .bar i{display:block;height:100%;background:rgba(255,255,255,.26);transition:width 140ms var(--ease)}
 .bar.live i{background:var(--accent)}
 .k b{color:var(--text-primary);font-weight:600}
-.foot button{padding:1px 8px}
+.state-error{color:var(--warning);white-space:nowrap}
+.foot button{padding:1px 8px;white-space:nowrap}
 </style>

@@ -12,9 +12,11 @@ import shutil
 import json
 import os
 import re
+import random
 import queue
+import stat
 import time
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from fastapi import (FastAPI, File, HTTPException, Query, Request, UploadFile,
                      WebSocket, WebSocketDisconnect)
@@ -27,6 +29,9 @@ import meta_reader
 from core import DB, SCH, notes, lora_lib, parse_prompts, now, jload, LORA_NOTES, SAMPLES
 
 app = FastAPI(title="Krea Studio", version="2.1.0")
+# 标签库、作品列表等 JSON 体积变大后压缩返回，局域网/本机都能少传一半以上
+from fastapi.middleware.gzip import GZipMiddleware  # noqa: E402
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 # RC1.6 创作链路（标签 / AI / 抽卡入队）。模块缺失时服务仍可启动，
 # 保证 ComfyUI 生图主链路不被新功能拖垮。
@@ -54,6 +59,12 @@ class ImportReq(BaseModel):
     replaceFrom: str = ""
     replaceTo: str = ""
     multiplicity: int = Field(1, ge=1, le=8)
+    negAll: str = ""
+    cfg: float | None = Field(None, ge=0, le=20)
+    secondPass: bool | None = None
+    nativeEdge: int | None = Field(None, ge=256, le=4096)
+    outputEdge: Literal[2560, 3840] | None = None
+    ratioMode: Literal["source", "random", "1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "16:9", "9:16"] = "source"
     dryRun: bool = False
     confirmMismatch: bool = False
     onDuplicate: str = "skip"          # skip | keep
@@ -113,31 +124,49 @@ def ok(**kw):
 
 
 # ------------------------------------------------------------------ 基础
+def _models_bundle() -> dict:
+    """并行取模型列表：ComfyUI 离线时整体只等一次超时，而不是串行 4 次。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def safe(*args):
+        try:
+            return core.comfy_models(*args)
+        except Exception:
+            return []
+
+    jobs = {"unet": ("unet", "unet_name", "UNETLoader"),
+            "unet_gguf": ("unet", "unet_name", "UnetLoaderGGUF"),
+            "clip": ("clip", "clip_name", "CLIPLoader"),
+            "vae": ("vae", "vae_name", "VAELoader"),
+            "lora": ("lora", "lora_name", "LoraLoaderModelOnly")}
+    with ThreadPoolExecutor(max_workers=len(jobs)) as ex:
+        futs = {k: ex.submit(safe, *v) for k, v in jobs.items()}
+        out = {k: f.result() for k, f in futs.items()}
+    out["unet"] = sorted(set(out["unet"] + out["unet_gguf"]))
+    return out
+
+
 @app.get("/api/bootstrap")
 def bootstrap():
     projs = DB.q("SELECT * FROM projects ORDER BY id")
     bats = DB.q("SELECT b.*, (SELECT COUNT(*) FROM tasks t WHERE t.batch_id=b.id) n_tasks,"
                 " (SELECT COUNT(*) FROM tasks t WHERE t.batch_id=b.id AND status='completed') n_done"
                 " FROM batches b ORDER BY b.id DESC")
-    unets = core.comfy_models("unet", "unet_name", "UNETLoader")
-    try:
-        unets = sorted(set(unets + core.comfy_models("unet", "unet_name", "UnetLoaderGGUF")))
-    except Exception:
-        pass
+    bundle = _models_bundle()
+    lib = lora_lib()
     return {"projects": projs, "batches": bats, "settings": DB.get_settings(),
-            "notes": notes(), "lib": lora_lib(), "state": SCH.stats(),
-            "models": {"unet": unets,
-                       "clip": core.comfy_models("clip", "clip_name", "CLIPLoader"),
-                       "vae": core.comfy_models("vae", "vae_name", "VAELoader")},
+            "notes": notes(), "lib": lib, "state": SCH.stats(),
+            "models": {"unet": bundle["unet"], "clip": bundle["clip"], "vae": bundle["vae"]},
             "combos": DB.get_settings().get("loraCombos", []),
-            "comfy": core.comfy_alive()}
+            "comfy": core.comfy_alive(), "comfy_down": core.comfy_down_reason()}
 
 
 @app.get("/api/tasks")
-def tasks(batch: int = 0, offset: int = 0, limit: int = 0):
+def tasks(batch: int = 0, offset: int = 0, limit: int = 0, compact: bool = False):
     total = DB.q("SELECT COUNT(*) n FROM tasks WHERE batch_id=?", (batch,), one=True)["n"]
+    snapshot = "" if compact else ",snapshot"
     sql = ("SELECT id,idx,name,prompt,neg,ratio,seed,status,attempts,error,prompt_id,w,h,out_path,"
-           "overrides,locked,snapshot,save_error FROM tasks WHERE batch_id=? ORDER BY idx")
+           f"overrides,locked,save_error,recovery_reason{snapshot} FROM tasks WHERE batch_id=? ORDER BY idx,id")
     rows = DB.q(sql + (" LIMIT ? OFFSET ?" if limit else ""), (batch, limit, offset) if limit else (batch,))
     return {"items": rows, "total": total}
 
@@ -303,7 +332,31 @@ def civitai_search(query: str = "", tag: str = "", username: str = "", types: st
                 break
         it["local"] = loc
         it["installed"] = bool(loc)
+    _warm_covers([it.get("cover") for it in r["items"] if it.get("cover")])
     return ok(**r)
+
+
+def _warm_covers(urls: list, w: int = 320):
+    """搜索返回后后台预热前几张封面：滚到那里时直接命中缓存，不再等网络。"""
+    todo = [u for u in urls[:12] if u]
+    if not todo:
+        return
+
+    def run():
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            for u in todo:
+                ex.submit(lambda x=u: _safe_cover(x, w))
+
+    import threading
+    threading.Thread(target=run, daemon=True).start()
+
+
+def _safe_cover(url: str, w: int):
+    try:
+        civitai_img(url, w)
+    except Exception:
+        pass
 
 
 @app.get("/api/civitai/model/{model_id}")
@@ -322,6 +375,18 @@ def civitai_version(version_id: int):
         raise _civ_err(e)
 
 
+def _cdn_sized(url: str, w: int) -> str:
+    """把 Civitai 图片地址换成 CDN 的指定宽度版本。
+
+    原图动辄 2 MB，CDN 的 width=320 只有 19 KB；直接拿原图再缩是首屏慢的主因。
+    """
+    import re as _re
+    target = max(64, min(int(w or 512), 1600))
+    if _re.search(r"/(?:original=true|width=\d+)/", url):
+        return _re.sub(r"/(?:original=true|width=\d+)/", f"/width={target}/", url, count=1)
+    return url
+
+
 @app.get("/api/civitai/img")
 def civitai_img(u: str, w: int = 512):
     """封面/样图代理：后端取图 + 落盘缓存 + 缩略（浏览器无需能直连 Civitai）。"""
@@ -337,8 +402,8 @@ def civitai_img(u: str, w: int = 512):
     fp = os.path.join(cache, key + ext)
     if not os.path.isfile(fp):
         try:
-            req = _rq.Request(url, headers={"User-Agent": civ.UA})
-            with civ.opener(DB.get_settings()).open(req, timeout=30) as r:
+            req = _rq.Request(_cdn_sized(url, w), headers={"User-Agent": civ.UA})
+            with civ.opener(DB.get_settings()).open(req, timeout=12) as r:
                 data = r.read()
             tmp = fp + ".part"
             with open(tmp, "wb") as f:
@@ -623,6 +688,14 @@ def asset_delete(aid: int, p: dict):
             raise HTTPException(500, f"删除文件失败：{e}")
     DB.x("DELETE FROM asset_images WHERE asset_id=?", (aid,))
     DB.x("DELETE FROM assets WHERE id=?", (aid,))
+    if not keep:
+        # 连文件一起删时，顺手清掉该资产的样图目录，避免留下无主文件
+        try:
+            shot_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "assets", str(aid))
+            if os.path.isdir(shot_dir):
+                shutil.rmtree(shot_dir, ignore_errors=True)
+        except Exception:
+            pass
     core.lora_lib(force=True)
     return ok(deleted=aid, file_kept=keep)
 
@@ -739,7 +812,11 @@ def matrix_run(r: MatrixReq):
     if len(r.axisX.values) * len(r.axisY.values) > 64:
         raise HTTPException(400, "矩阵超过 64 格，请减少取值")
 
-    src = DB.q("SELECT * FROM tasks WHERE id=?", (r.promptId,), one=True) if r.promptId else None
+    if not DB.q("SELECT id FROM batches WHERE id=?", (r.batch,), one=True):
+        raise HTTPException(404, "目标批次不存在")
+    src = DB.q("SELECT * FROM tasks WHERE id=? AND batch_id=?", (r.promptId, r.batch), one=True) if r.promptId else None
+    if r.promptId and not src:
+        raise HTTPException(404, "当前批次中没有该基础提示词")
     prompt = (src["prompt"] if src else r.prompt) or ""
     neg = (src["neg"] if src else r.neg) or ""
     ratio = (src["ratio"] if src else r.ratio) or "2:3"
@@ -786,18 +863,24 @@ def matrix_run(r: MatrixReq):
             eff["seed"] = seed
             eff["ratio"] = ratio
             bw, bh = core.ratio_size(ratio, float(eff.get("pxScale") or 1))
-            fw, fh = core.final_size(bw, bh, float(eff.get("up") or 1), int(eff.get("upMax") or 2816))
+            sw, sh = core.final_size(bw, bh, float(eff.get("up") or 1), int(eff.get("upMax") or 2816))
+            try:
+                fw, fh = core.pass_final_size(eff, sw, sh)
+            except ValueError as e:
+                raise HTTPException(400, str(e))
             pos = ", ".join([x for x in [eff.get("pre"), prompt, eff.get("post")] if x])
             negf = neg or core.DEFAULT_NEG
             snap = dict(eff)
-            snap.update({"loras": loras, "seed": seed, "bw": bw, "bh": bh, "fw": fw, "fh": fh,
-                         "ratio": ratio, "rawPrompt": prompt, "finalPrompt": pos, "negative": negf,
+            snap.update({"loras": loras, "seed": seed, "bw": bw, "bh": bh,
+                         "stage2w": sw, "stage2h": sh, "fw": fw, "fh": fh,
+                         "ratio": core.ratio_label(fw, fh, ratio),
+                         "rawPrompt": prompt, "finalPrompt": pos, "negative": negf,
                          "frozen_at": core.now(), "snapshot_version": 2, "matrix": True})
-            wf = core.build_workflow(snap, pos, negf, seed, bw, bh, fw, fh, loras,
+            wf = core.build_workflow(snap, pos, negf, seed, bw, bh, sw, sh, loras,
                                      f"studio/MX_{core.safe_name(str(vx))}_{core.safe_name(str(vy))}")
             snap["workflow"] = wf
             name = f"MX_{r.axisX.key}{_vtag(vx)}_x_{r.axisY.key}{_vtag(vy)}"[:60]
-            rows_to_insert.append((r.batch, idx0 + n, name, prompt, negf, ratio, seed, "pending",
+            rows_to_insert.append((r.batch, idx0 + n, name, prompt, negf, snap["ratio"], seed, "pending",
                                    json.dumps(snap, ensure_ascii=False),
                                    core.sha(json.dumps([pos, negf, seed, bw, bh, fw, fh, loras], sort_keys=True)),
                                    core.now()))
@@ -815,15 +898,16 @@ def matrix_run(r: MatrixReq):
                 ids.append(cur.lastrowid)
             for cell, tid in zip(cells, ids):
                 cell["task"] = tid
-            c.execute("INSERT INTO matrices(batch_id,axis_x,axis_y,cells,created_at) VALUES(?,?,?,?,?)",
-                      (r.batch, json.dumps(r.axisX.model_dump(), ensure_ascii=False),
-                       json.dumps(r.axisY.model_dump(), ensure_ascii=False),
-                       json.dumps(cells, ensure_ascii=False), core.now()))
+            matrix_id = c.execute(
+                "INSERT INTO matrices(batch_id,axis_x,axis_y,cells,created_at) VALUES(?,?,?,?,?)",
+                (r.batch, json.dumps(r.axisX.model_dump(), ensure_ascii=False),
+                 json.dumps(r.axisY.model_dump(), ensure_ascii=False),
+                 json.dumps(cells, ensure_ascii=False), core.now())).lastrowid
             c.execute("UPDATE batches SET updated_at=? WHERE id=?", (core.now(), r.batch))
     except Exception as e:
         raise HTTPException(500, f"矩阵创建失败，已回滚：{e}")
 
-    return ok(cells=cells, cols=len(r.axisX.values), rows=len(r.axisY.values), count=n,
+    return ok(id=matrix_id, cells=cells, cols=len(r.axisX.values), rows=len(r.axisY.values), count=n,
               seed=base_seed, baseLoras=base_loras)
 
 
@@ -832,8 +916,45 @@ def matrix_latest(batch: int = 0):
     row = DB.q("SELECT * FROM matrices WHERE batch_id=? ORDER BY id DESC LIMIT 1", (batch,), one=True)
     if not row:
         return {"items": None}
-    return {"items": {"axisX": json.loads(row["axis_x"]), "axisY": json.loads(row["axis_y"]),
+    return {"items": {"id": row["id"], "axisX": json.loads(row["axis_x"]), "axisY": json.loads(row["axis_y"]),
                       "cells": json.loads(row["cells"]), "created_at": row["created_at"]}}
+
+
+def _matrix_scope(batch: int, matrix_id: int) -> list[int]:
+    row = DB.q("SELECT cells FROM matrices WHERE id=? AND batch_id=?", (matrix_id, batch), one=True)
+    if not row:
+        raise HTTPException(404, "当前批次中没有该矩阵")
+    return [cell["task"] for cell in json.loads(row["cells"])]
+
+
+@app.get("/api/matrix/state")
+def matrix_state(batch: int, id: int):
+    ids = _matrix_scope(batch, id)
+    if not ids:
+        return {"tasks": [], "images": []}
+    marks = ",".join("?" * len(ids))
+    tasks = DB.q(f"SELECT id,status FROM tasks WHERE batch_id=? AND id IN ({marks})", (batch, *ids))
+    images = DB.q(f"SELECT i.*, t.name FROM images i LEFT JOIN tasks t ON t.id=i.task_id "
+                  f"WHERE i.batch_id=? AND i.task_id IN ({marks}) ORDER BY i.id DESC", (batch, *ids))
+    return {"tasks": tasks, "images": images}
+
+
+@app.post("/api/matrix/execute")
+def matrix_execute(r: IdReq):
+    batch = int(r.batch or 0)
+    with SCH.lock:
+        ids = _matrix_scope(batch, r.id)
+        if not ids:
+            return {"ok": False, "error": "矩阵没有可生成的任务"}
+        marks = ",".join("?" * len(ids))
+        rows = DB.q(f"SELECT id FROM tasks WHERE batch_id=? AND id IN ({marks}) "
+                    "AND status='pending' AND snapshot IS NOT NULL", (batch, *ids))
+        if not rows:
+            return {"ok": False, "error": "矩阵没有可生成的任务"}
+        if SCH.thread and SCH.thread.is_alive():
+            return {"ok": False, "error": "生成队列正在使用，请在队列空闲后开始矩阵生成"}
+        result = SCH.run_batch(batch, [row["id"] for row in rows], kind="matrix")
+        return {**result, "count": len(rows) if result.get("ok") else 0}
 
 
 def _vtag(v: Any) -> str:
@@ -1144,6 +1265,22 @@ def _refcount(path: str, exclude_id: int = 0) -> int:
                 (path, path, exclude_id), one=True)["n"]
 
 
+def _move_work_file_to_trash(image_id, key, src, roots=None):
+    fp = _safe(src, roots=roots)
+    os.makedirs(TRASH_DIR, exist_ok=True)
+    dst = os.path.join(TRASH_DIR, f"{time.time_ns()}_{image_id}_{key}_{os.path.basename(fp)}")
+    shutil.move(fp, dst)
+    return dst
+
+
+def _work_trash_record(work, moved):
+    return (work["id"], json.dumps(work, ensure_ascii=False, default=str), work.get("path"),
+            json.dumps(moved, ensure_ascii=False), now())
+
+
+_INSERT_WORK_TRASH = "INSERT INTO image_trash(image_id,payload,orig_path,trash_path,deleted_at) VALUES(?,?,?,?,?)"
+
+
 @app.post("/api/image/delete")
 def image_delete(p: dict):
     """mode=trash（默认，可恢复）/ record（只删记录，保留文件）/ purge（永久删除）。
@@ -1164,24 +1301,17 @@ def image_delete(p: dict):
     batch = int(p.get("batch") or 0)
     for r in rows:
         img_cols = {c["name"] for c in DB.q("PRAGMA table_info(images)")}
-        payload = json.dumps({k: r.get(k) for k in r.keys() if k in img_cols},
-                             ensure_ascii=False, default=str)
         if mode == "trash":
-            os.makedirs(TRASH_DIR, exist_ok=True)
-            stamp = time.strftime("%Y%m%d_%H%M%S")
             move = {}
             for key in ("path", "thumb"):
                 src = r.get(key)
                 if src and os.path.isfile(src) and _refcount(src, r["id"]) == 0:
                     try:
-                        fp = _safe(src)
-                        dst = os.path.join(TRASH_DIR, f"{stamp}_{r['id']}_{os.path.basename(fp)}")
-                        shutil.move(fp, dst)
-                        move[key] = dst
+                        move[key] = _move_work_file_to_trash(r["id"], key, src)
                     except Exception as e:
                         failed.append({"id": r["id"], "file": src, "error": str(e)})
-            DB.x("INSERT INTO image_trash(image_id,payload,orig_path,trash_path,deleted_at) VALUES(?,?,?,?,?)",
-                 (r["id"], payload, r.get("path"), json.dumps(move, ensure_ascii=False), now()))
+            payload = {k: r[k] for k in r if k in img_cols}
+            DB.x(_INSERT_WORK_TRASH, _work_trash_record(payload, move))
             trashed += 1
         elif mode == "purge":
             for key in ("path", "thumb"):
@@ -1417,12 +1547,81 @@ def image_reuse(p: dict):
               prompt=(snap.get("rawPrompt") or ""), seed=snap.get("seed"))
 
 
+@app.post("/api/image/upscale")
+def image_upscale(p: dict):
+    """从已有作品继续采样：源图放进 ComfyUI input，按目标轮次做放大重采样，产出新任务。
+
+    目标 3/4 次指总采样轮次（原图已有 2 轮），因此实际追加 1/2 轮。
+    """
+    iid = int(p.get("id") or 0)
+    target = int(p.get("target") or 3)
+    batch = int(p.get("batch") or 0)
+    if target not in (3, 4):
+        raise HTTPException(400, "只支持采样到 3 次或 4 次")
+    im = DB.q("SELECT * FROM images WHERE id=?", (iid,), one=True)
+    if not im:
+        raise HTTPException(404, "作品不存在")
+    if not batch:
+        batch = int(im.get("batch_id") or 0)
+    if not DB.q("SELECT 1 FROM batches WHERE id=?", (batch,), one=True):
+        raise HTTPException(404, "目标批次不存在")
+    try:
+        snap = json.loads(im.get("snapshot") or "{}")
+    except Exception:
+        snap = {}
+    if not snap:
+        raise HTTPException(409, "该作品没有参数快照，无法保证风格连续")
+    try:
+        fn = core.stage_input_image(im["path"])
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    overrides = {
+        "initImage": fn, "srcW": int(im.get("w") or 0), "srcH": int(im.get("h") or 0),
+        "upPasses": target,
+        "upPassFactor": float(p.get("factor") or snap.get("upPassFactor") or 1.35),
+        "upPassDenoise": float(p.get("denoise") or snap.get("upPassDenoise") or 0.3),
+        "upPassSteps": int(p.get("steps") or snap.get("upPassSteps") or 8),
+        "unet": snap.get("unet") or core.DEFAULTS["unet"],
+        "clip": snap.get("clip") or core.DEFAULTS["clip"],
+        "clipType": snap.get("clipType") or core.DEFAULTS["clipType"],
+        "vae": snap.get("vae") or core.DEFAULTS["vae"],
+        "cfg": snap.get("cfg") if snap.get("cfg") is not None else 1.0,
+        "sampler": snap.get("upSampler") or snap.get("sampler") or "euler",
+        "scheduler": snap.get("upScheduler") or snap.get("scheduler") or "simple",
+        "loraMode": "fixed" if snap.get("loras") else "none",
+        "loraFixed": snap.get("loras") or [],
+    }
+    prompt = snap.get("rawPrompt") or snap.get("finalPrompt") or im.get("prompt") or ""
+    neg = snap.get("rawNegative") or snap.get("negative") or im.get("neg") or ""
+    name = f"{(im.get('name') or 'upscale')}_x{target}"[:60]
+    with DB.lock, DB.conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        idx = (c.execute("SELECT COALESCE(MAX(idx),-1) FROM tasks WHERE batch_id=?", (batch,)).fetchone()[0] or -1) + 1
+        tid = c.execute(
+            "INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,status,overrides,created_at)"
+            " VALUES(?,?,?,?,?,?, 'pending', ?, ?)",
+            (batch, idx, name, prompt, neg, core.ratio_label(int(im.get("w") or 0), int(im.get("h") or 0),
+                                                             snap.get("ratio") or ""),
+             json.dumps(overrides, ensure_ascii=False), now())).lastrowid
+    try:
+        core.freeze_batch(batch, [tid])
+    except ValueError as e:
+        DB.x("UPDATE tasks SET status='draft', error=? WHERE id=?", ("参数体检未通过：" + str(e), tid))
+        raise HTTPException(400, str(e))
+    out = {"ok": True, "task": tid, "batch": batch, "target": target}
+    out.update(SCH.run_batch(batch, [tid]))
+    return out
+
+
 @app.post("/api/param")
 def set_param(p: dict):
     """写入单个参数，自动选择层：任务 > 批次覆盖 > 全局，保证「看到什么就改什么」。"""
     k = (p.get("key") or "").strip()
     if not k:
         raise HTTPException(400, "缺少参数名")
+    if k not in core.DEFAULTS:
+        # 静默丢弃会让界面显示一个后端不认的值（例如旧进程没有新增设置项）
+        raise HTTPException(400, f"未知参数「{k}」：当前进程可能尚未加载该设置，重启 Studio 后生效")
     v = p.get("value")
     scope = p.get("scope") or "global"
     bid = int(p.get("batch") or 0)
@@ -1487,8 +1686,8 @@ def config_import(p: dict):
 
 
 WF_DIRS = [
-    r"E:/ai/ComfyUI/user/default/workflows",
-    r"E:/ai/ComfyUI/workflows",
+    os.path.join(core.COMFY_ROOT, "user", "default", "workflows"),
+    os.path.join(core.COMFY_ROOT, "workflows"),
     os.path.join(core.WS, "workflows"),
 ]
 
@@ -1724,12 +1923,46 @@ async def ws_proxy(ws: WebSocket):
             pass
 
 
+THUMB_STEPS = (320, 480, 640, 960, 1280, 1600)
+
+
+def _large_thumb(src: str, cache_dir: str, name: str, step: int) -> str:
+    """按显示尺寸生成高质量缩略图并缓存；原子落盘，失败回退原缩略图。"""
+    dst = os.path.join(cache_dir, name)
+    if os.path.isfile(dst):
+        return dst
+    from PIL import Image
+    os.makedirs(cache_dir, exist_ok=True)
+    tmp = f"{dst}.{os.getpid()}.{int(time.time() * 1000)}.tmp"
+    with Image.open(src) as im:
+        im = im.convert("RGB")
+        im.thumbnail((step, step), Image.LANCZOS)
+        im.save(tmp, format="JPEG", quality=90, optimize=True, subsampling=0)
+    os.replace(tmp, dst)
+    return dst
+
+
 @app.get("/api/thumb")
-def thumb(id: int):
-    row = DB.q("SELECT thumb FROM images WHERE id=?", (id,), one=True)
-    if not row or not os.path.isfile(row["thumb"]):
+def thumb(id: int, w: int = 0):
+    row = DB.q("SELECT thumb, path FROM images WHERE id=?", (id,), one=True)
+    if not row:
         raise HTTPException(404, "missing")
-    return FileResponse(row["thumb"], headers={"Cache-Control": "max-age=3600"})
+    small = row["thumb"]
+    src = row["path"]
+    # w 是期望的最长边；不超过 640 时直接用现成缩略图，更大则按需从原图生成
+    if w > 640 and src and os.path.isfile(src):
+        step = next((s for s in THUMB_STEPS if s >= w), THUMB_STEPS[-1])
+        base = small if small else src
+        cache_dir = os.path.join(os.path.dirname(base), "lg" + str(step))
+        name = (os.path.basename(small) if small else os.path.basename(src).rsplit(".", 1)[0] + ".jpg")
+        try:
+            path = _large_thumb(src, cache_dir, name, step)
+            return FileResponse(path, headers={"Cache-Control": "max-age=86400"})
+        except Exception as e:
+            print("[thumb-lg]", e, flush=True)
+    if not small or not os.path.isfile(small):
+        raise HTTPException(404, "missing")
+    return FileResponse(small, headers={"Cache-Control": "max-age=3600"})
 
 
 @app.get("/api/full")
@@ -1738,6 +1971,11 @@ def full(id: int):
     if not row or not os.path.isfile(row["path"]):
         raise HTTPException(404, "missing")
     return FileResponse(row["path"], headers={"Cache-Control": "max-age=3600"})
+
+
+@app.get("/api/lora/catalog")
+def lora_catalog():
+    return {"lib": lora_lib(), "notes": notes()}
 
 
 @app.get("/api/lora_sample")
@@ -1803,8 +2041,14 @@ def lora_stats():
 # ------------------------------------------------------------------ 写入
 @app.post("/api/import")
 def import_prompts(r: ImportReq):
+    second_pass = r.secondPass if r.secondPass is not None else (True if r.outputEdge else None)
+    native_edge = round(r.nativeEdge / 8) * 8 if r.nativeEdge else None
+    if r.outputEdge and native_edge and (not second_pass or native_edge >= r.outputEdge):
+        raise HTTPException(422, "固定 2K／4K 输出时，自定义原生尺寸需要开启二采且小于输出长边")
     rows = parse_prompts(r.text)
     for x in rows:
+        if r.ratioMode not in ("source", "random"):
+            x["ratio"] = r.ratioMode
         q = ", ".join([t for t in [r.prefix.strip(), x["prompt"], r.suffix.strip()] if t])
         if r.replaceFrom:
             q = q.replace(r.replaceFrom, r.replaceTo)
@@ -1845,17 +2089,39 @@ def import_prompts(r: ImportReq):
 
     if r.onDuplicate == "keep":
         new_rows = rows
-    idx0 = (DB.q("SELECT COALESCE(MAX(idx),-1) m FROM tasks WHERE batch_id=?", (r.batch,), one=True)["m"] or -1) + 1
-    batch_rows = []
-    for x in new_rows:
-        for m in range(r.multiplicity):
-            nm = x["name"] if m == 0 else f'{x["name"]}_{m + 1}'
-            batch_rows.append((r.batch, idx0 + len(batch_rows), nm, x["prompt"], x["neg"],
-                               x["ratio"] or "2:3", now()))
-    added = DB.many("INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,status,created_at)"
-                    " VALUES(?,?,?,?,?,?, 'pending', ?)", batch_rows)
-    DB.x("UPDATE batches SET updated_at=? WHERE id=?", (now(), r.batch))
-    return {"ok": True, **base, "added": added, "skippedDuplicate": 0 if r.onDuplicate == "keep" else len(dup_rows)}
+    with DB.lock, DB.conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if not c.execute("SELECT 1 FROM batches WHERE id=?", (r.batch,)).fetchone():
+            raise HTTPException(404, "导入目标批次不存在，请重新选择")
+        idx0 = c.execute("SELECT COALESCE(MAX(idx),-1) FROM tasks WHERE batch_id=?", (r.batch,)).fetchone()[0] + 1
+        batch_rows = []
+        params = {}
+        if r.cfg is not None:
+            params["cfg"] = r.cfg
+        if second_pass is not None:
+            params.update(upMode="latent" if second_pass else "direct", upPasses=2)
+            params["up"] = 1.5 if second_pass else 1
+        if native_edge or r.outputEdge or r.ratioMode != "source":
+            params.update(outW=0, outH=0)
+        if native_edge:
+            params["importNativeEdge"] = native_edge
+        if r.outputEdge:
+            params["importOutputEdge"] = r.outputEdge
+        overrides = json.dumps(params) if params else None
+        ratios = [name for name, _ in core.RATIO_PRESETS]
+        for x in new_rows:
+            for m in range(r.multiplicity):
+                nm = x["name"] if m == 0 else f'{x["name"]}_{m + 1}'
+                ratio = random.choice(ratios) if r.ratioMode == "random" else x["ratio"] or "2:3"
+                batch_rows.append((r.batch, idx0 + len(batch_rows), nm, x["prompt"], x["neg"],
+                                   ratio, now(), overrides))
+        c.executemany("INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,status,created_at,overrides)"
+                      " VALUES(?,?,?,?,?,?, 'pending', ?,?)", batch_rows)
+        if r.negAll.strip():
+            c.execute("UPDATE batches SET overrides=json_set(COALESCE(overrides,'{}'),'$.universalNeg',json(?))"
+                      " WHERE id=?", (json.dumps(r.negAll.strip(), ensure_ascii=False), r.batch))
+        c.execute("UPDATE batches SET updated_at=? WHERE id=?", (now(), r.batch))
+    return {"ok": True, **base, "added": len(batch_rows), "skippedDuplicate": 0 if r.onDuplicate == "keep" else len(dup_rows)}
 
 
 @app.post("/api/batches")
@@ -1865,18 +2131,72 @@ def new_batch(p: dict):
                       (name, now(), now())))
 
 
+def _batch_delete_preview(c, ids):
+    items = []
+    active_params = ",".join("?" for _ in ACTIVE)
+    scheduler_active = SCH.mode in ("running", "paused", "draining") and SCH.thread and SCH.thread.is_alive()
+    scope = sorted(set(SCH.scope_ids or []) | set(SCH.switch_to or [])) if scheduler_active else []
+    running_batch = SCH.running_batch if scheduler_active and not scope else 0
+    retry_setting = c.execute("SELECT value FROM settings WHERE key='maxRetry'").fetchone()
+    retry_limit = max(1, int(json.loads(retry_setting[0]) if retry_setting else core.DEFAULTS["maxRetry"]))
+    scope_json = json.dumps(scope)
+    for bid in ids:
+        row = c.execute(
+            "SELECT b.id, b.name,"
+            " (SELECT COUNT(*) FROM tasks WHERE batch_id=b.id) tasks,"
+            " (SELECT COUNT(*) FROM images WHERE batch_id=b.id) images,"
+            f" (SELECT COUNT(*) FROM tasks WHERE batch_id=b.id AND status IN ({active_params})) executing,"
+            " (SELECT COUNT(*) FROM tasks WHERE batch_id=b.id"
+            "   AND status IN ('pending','failed','interrupted') AND COALESCE(attempts,0) < ?"
+            "   AND (batch_id=? OR id IN (SELECT value FROM json_each(?)))) queued"
+            " FROM batches b WHERE b.id=?", (*ACTIVE, retry_limit, running_batch, scope_json, bid),
+        ).fetchone()
+        if row is None:
+            items.append(dict(id=bid, name=f"批次 #{bid}", tasks=0, images=0, active=0, error="批次不存在"))
+            continue
+        item = dict(row)
+        executing, queued = item.pop("executing"), item.pop("queued")
+        reasons = []
+        if executing:
+            reasons.append(f"{executing} 个任务正在提交、排队、运行或保存")
+        if queued:
+            reasons.append(f"{queued} 个任务在派发范围内等待执行或自动重试")
+        item.update(active=executing + queued, error="；".join(reasons))
+        items.append(item)
+    return items
+
+
+def _batch_delete_ids(p):
+    ids = list(dict.fromkeys(int(x) for x in (p.get("ids") or [])))
+    if not ids:
+        raise HTTPException(400, "未指定批次")
+    return ids
+
+
+def _batch_delete_mode(p):
+    mode = p.get("mode") or "keep"
+    if mode not in ("keep", "files"):
+        raise HTTPException(400, "无效的批次删除模式")
+    return mode
+
+
+@app.post("/api/batch/delete_preview")
+def preview_delete_batches(p: dict):
+    ids = _batch_delete_ids(p)
+    with SCH.lock, DB.lock, DB.conn() as c:
+        c.execute("BEGIN")
+        items = _batch_delete_preview(c, ids)
+    totals = {key: sum(item[key] for item in items) for key in ("tasks", "images", "active")}
+    totals["blocked"] = sum(bool(item["error"]) for item in items)
+    return ok(items=items, totals=totals)
+
+
 @app.post("/api/batch/delete_bulk")
 def del_batches_bulk(p: dict):
-    ids = [int(x) for x in (p.get("ids") or [])]
-    mode = p.get("mode") or "keep"
-    done, blocked = [], []
-    for bid in ids:
-        try:
-            del_batch({"id": bid, "mode": mode})
-            done.append(bid)
-        except HTTPException as e:
-            blocked.append({"id": bid, "error": e.detail})
-    return ok(deleted=done, blocked=blocked)
+    ids, mode = _batch_delete_ids(p), _batch_delete_mode(p)
+    items = [_delete_batch(bid, mode) for bid in ids]
+    return ok(items=items, deleted=[item["id"] for item in items if item["deleted"]],
+              blocked=[{"id": item["id"], "error": item["error"]} for item in items if not item["deleted"]])
 
 
 @app.post("/api/batch/rename")
@@ -1923,92 +2243,214 @@ def export_batch(id: int):
             "tasks": DB.q("SELECT idx,name,prompt,neg,ratio,seed,overrides FROM tasks WHERE batch_id=? ORDER BY idx", (id,))}
 
 
-@app.post("/api/batch/delete")
+def _undo_batch_trash_moves(moves):
+    failed = []
+    for src, dst in reversed(moves):
+        try:
+            shutil.move(dst, src)
+        except OSError as e:
+            failed.append(f"无法将「{dst}」移回「{src}」：{e}")
+    return failed
+
+
+def _trash_batch_work(c, work, roots, references, transaction_moves):
+    moved = {}
+    changes = []
+    src = ""
+    c.execute("SAVEPOINT batch_work")
+    try:
+        for key in ("path", "thumb"):
+            src = work.get(key)
+            if not src or references[src] > 1:
+                continue
+            fp = _safe(src, must_exist=False, roots=roots)
+            try:
+                mode = os.stat(fp).st_mode
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(mode):
+                raise OSError("作品路径不是普通文件")
+            dst = _move_work_file_to_trash(work["id"], key, src, roots)
+            moved[key] = dst
+            changes.append((fp, dst))
+        src = ""
+        c.execute(_INSERT_WORK_TRASH, _work_trash_record(work, moved))
+        c.execute("DELETE FROM images WHERE id=?", (work["id"],))
+    except Exception as e:
+        c.execute("ROLLBACK TO batch_work")
+        detail = str(e.detail) if isinstance(e, HTTPException) else str(e)
+        detail = "；".join([detail, *_undo_batch_trash_moves(changes)])
+        return {"id": work["id"], "file": src or work.get("path") or "", "error": detail}
+    else:
+        transaction_moves.extend(changes)
+        for path in {work.get("path"), work.get("thumb")} - {None, ""}:
+            references[path] -= 1
+    finally:
+        c.execute("RELEASE batch_work")
+    return None
+
+
+def _delete_batch(bid, mode):
+    roots = _allowed_file_roots() if mode == "files" else None
+    moves = []
+    try:
+        with SCH.lock, DB.lock, DB.conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            item = _batch_delete_preview(c, [bid])[0]
+            item.update(deleted=False, trashed=0, deletedFiles=0, keptFiles=0, failed=[])
+            if item["error"]:
+                return item
+            if mode == "files":
+                references = dict(c.execute(
+                    "WITH affected(path) AS (SELECT path FROM images WHERE batch_id=?"
+                    " UNION SELECT thumb FROM images WHERE batch_id=?)"
+                    " SELECT path, COUNT(*) FROM (SELECT id, path FROM images WHERE path IN (SELECT path FROM affected)"
+                    " UNION SELECT id, thumb FROM images WHERE thumb IN (SELECT path FROM affected)) GROUP BY path",
+                    (bid, bid),
+                ))
+                rows = c.execute("SELECT * FROM images WHERE batch_id=? ORDER BY id", (bid,)).fetchall()
+                for row in rows:
+                    failure = _trash_batch_work(c, dict(row), roots, references, moves)
+                    if failure:
+                        item["failed"].append(failure)
+                    else:
+                        item["trashed"] += 1
+                item["deletedFiles"] = item["trashed"]
+                if item["failed"]:
+                    item["error"] = f'{len(item["failed"])} 张作品移入回收站失败，已保留批次、任务及失败作品'
+                    return item
+            else:
+                c.execute("UPDATE images SET batch_id=0, src_batch_id=COALESCE(NULLIF(src_batch_id,0), ?),"
+                          " src_batch_name=COALESCE(NULLIF(src_batch_name,''), ?) WHERE batch_id=?",
+                          (bid, item["name"], bid))
+                item["keptFiles"] = item["images"]
+            # 已回收的作品在恢复时进入全部作品，源批次仍可查阅。
+            c.execute("UPDATE image_trash SET payload=json_set(payload, '$.batch_id', 0,"
+                      " '$.src_batch_id', COALESCE(NULLIF(json_extract(payload,'$.src_batch_id'),0), ?),"
+                      " '$.src_batch_name', COALESCE(NULLIF(json_extract(payload,'$.src_batch_name'),''), ?))"
+                      " WHERE CASE WHEN json_valid(payload) THEN json_extract(payload,'$.batch_id') END=?",
+                      (bid, item["name"], bid))
+            c.execute("DELETE FROM tasks WHERE batch_id=?", (bid,))
+            c.execute("DELETE FROM matrices WHERE batch_id=?", (bid,))
+            c.execute("DELETE FROM batches WHERE id=?", (bid,))
+            item["deleted"] = True
+            return item
+    except Exception as e:
+        detail = "；".join([str(e), *_undo_batch_trash_moves(moves)])
+        return dict(id=bid, name=f"批次 #{bid}", deleted=False, trashed=0, deletedFiles=0, keptFiles=0,
+                    failed=[], error=f"批次删除失败：{detail}")
+
+
 @app.post("/api/batch/delete")
 def del_batch(p: dict):
-    """删除批次：mode=keep 保留磁盘图片（默认）；mode=files 连文件一起删。"""
+    """删除批次。keep 保留作品，旧 files 模式将作品移入回收站。"""
     bid = int(p.get("id") or 0)
-    mode = p.get("mode") or "keep"
-    act = DB.q(f"SELECT COUNT(*) n FROM tasks WHERE batch_id=? AND status IN ({','.join('?'*len(ACTIVE))})",
-               (bid, *ACTIVE), one=True)["n"]
-    if act:
-        raise HTTPException(409, f"该批次有 {act} 个任务正在提交/运行/保存，请先停止或取消")
-    imgs = DB.q("SELECT path, thumb FROM images WHERE batch_id=?", (bid,))
-    if mode == "files":
-        for im in imgs:
-            for f in (im.get("path"), im.get("thumb")):
-                if not f:
-                    continue
-                try:
-                    fp = _safe(f, must_exist=False)
-                    if os.path.isfile(fp):
-                        os.remove(fp)
-                except Exception:
-                    pass
-    with DB.lock, DB.conn() as c:
-        if mode == "files":
-            c.execute("DELETE FROM images WHERE batch_id=?", (bid,))
-        else:
-            # 保留作品：保留 images 行（含 prompt/snapshot），只断开批次关联，仍可在「全部作品」浏览
-            c.execute("UPDATE images SET batch_id=0 WHERE batch_id=?", (bid,))
-        c.execute("DELETE FROM tasks WHERE batch_id=?", (bid,))
-        c.execute("DELETE FROM matrices WHERE batch_id=?", (bid,))
-        c.execute("DELETE FROM batches WHERE id=?", (bid,))
-    return ok(deletedFiles=len(imgs) if mode == "files" else 0,
-              keptFiles=0 if mode == "files" else len(imgs))
+    item = _delete_batch(bid, _batch_delete_mode(p))
+    if not item["deleted"]:
+        if item["failed"]:
+            return JSONResponse(status_code=409, content={"ok": False, **item})
+        raise HTTPException(409 if item.get("active") else 404 if "tasks" in item else 500, item["error"])
+    return ok(**item)
+
+
+REPAIRABLE_TASKS = {"draft", "pending", "failed", "interrupted", "cancelled"}
+
+
+def _check_task_repair(rows: list[dict]):
+    scope_ids = set(SCH.scope_ids or [])
+    live = SCH.thread and SCH.thread.is_alive()
+    for row in rows:
+        if row["status"] not in REPAIRABLE_TASKS:
+            raise HTTPException(409, f"任务 #{row['id']} 当前状态不允许修改或重新冻结")
+        if live and row["status"] in {"pending", "failed", "interrupted"} and (
+            row["id"] in scope_ids or (not scope_ids and row["batch_id"] == SCH.running_batch)
+        ):
+            raise HTTPException(409, f"任务 #{row['id']} 正在派发范围内，请在队列停止后重试")
+
+
+def _refreeze_tasks(rows: list[dict]):
+    lib, nt = lora_lib(), notes()
+    updates = []
+    for row in rows:
+        eff = core.effective_settings(row["batch_id"], row)
+        try:
+            previous = json.loads(row.get("snapshot") or "{}")
+        except ValueError:
+            previous = {}
+        if isinstance(previous, dict) and previous.get("matrix"):
+            eff.update(previous)
+            eff.update(json.loads(row.get("overrides") or "{}"))
+        try:
+            snap, cfg_hash = core.freeze_plan(row, eff, lib, nt)
+        except ValueError as e:
+            raise HTTPException(400, f"任务 #{row['id']}：{e}") from e
+        updates.append((row["name"], row["prompt"], row["neg"], row["ratio"], snap["seed"],
+                        snap["fw"], snap["fh"], json.dumps(snap, ensure_ascii=False), cfg_hash, row["id"]))
+    DB.many("UPDATE tasks SET name=?,prompt=?,neg=?,ratio=?,seed=?,w=?,h=?,snapshot=?,cfg_hash=?,"
+            "status='pending',attempts=0,error=NULL,save_error=NULL,recovery_reason=NULL,"
+            "prompt_id=NULL,attempt_id=NULL,client_id=NULL,out_meta=NULL,out_path=NULL WHERE id=?", updates)
+    return ok(frozen=len(updates), ids=[row["id"] for row in rows])
 
 
 @app.post("/api/tasks/update")
 def update_task(p: dict):
     tid = int(p.get("id") or 0)
-    row = DB.q("SELECT status, snapshot FROM tasks WHERE id=?", (tid,), one=True)
-    if row and row.get("snapshot") and not p.get("refreeze"):
-        raise HTTPException(409, "该任务已冻结参数；如需修改请传 refreeze=true 建立新快照")
-    fields, args = [], []
-    for k in ("name", "prompt", "neg", "ratio", "seed"):
-        if k in p:
-            fields.append(f"{k}=?")
-            args.append(p[k])
-    if fields:
-        DB.x(f"UPDATE tasks SET {','.join(fields)} WHERE id=?", tuple(args + [tid]))
-    if p.get("refreeze"):
-        DB.x("UPDATE tasks SET snapshot=NULL WHERE id=?", (tid,))
-        core.freeze_batch(0, [tid], force=True)
-    return ok()
+    with SCH.lock:
+        row = DB.q("SELECT * FROM tasks WHERE id=?", (tid,), one=True)
+        if not row:
+            raise HTTPException(404, "任务不存在")
+        _check_task_repair([row])
+        if row.get("snapshot") and not p.get("refreeze"):
+            raise HTTPException(409, "该任务已冻结参数；如需修改请传 refreeze=true 建立新快照")
+        patch = {k: p[k] for k in ("name", "prompt", "neg", "ratio", "seed") if k in p}
+        if p.get("refreeze"):
+            return _refreeze_tasks([{**row, **patch}])
+        if patch:
+            fields = ",".join(f"{k}=?" for k in patch)
+            DB.x(f"UPDATE tasks SET {fields} WHERE id=?", (*patch.values(), tid))
+        return ok()
 
 
 @app.post("/api/tasks/refreeze")
-def refreeze(p: dict):
-    """重建任务快照（改完参数后用于修复历史冻结任务）。"""
-    ids = [int(x) for x in (p.get("ids") or [])]
+def refreeze(r: IdsReq):
+    """参数通过体检后，在同一事务中重建选中任务的快照。"""
+    ids = list(dict.fromkeys(r.ids))
     if not ids:
         raise HTTPException(400, "未选择任务")
     qs = ",".join("?" * len(ids))
-    act = DB.q(f"SELECT id, status FROM tasks WHERE id IN ({qs}) AND status IN "
-               f"('running','submitting','submitted','saving')", tuple(ids))
-    if act:
-        raise HTTPException(409, "这些任务正在执行，不能重建快照：" + "、".join(str(x["id"]) for x in act))
-    DB.x(f"UPDATE tasks SET status='pending', snapshot=NULL, cfg_hash=NULL, attempts=0, error=NULL, "
-         f"save_error=NULL WHERE id IN ({qs})", tuple(ids))
-    rows = DB.q(f"SELECT batch_id FROM tasks WHERE id IN ({qs}) LIMIT 1", tuple(ids), one=True)
-    bid = int((rows or {}).get("batch_id") or 0)
-    try:
-        r = core.freeze_batch(bid, ids, force=True)
-    except ValueError as e:
-        raise HTTPException(400, str(e))
-    return ok(frozen=r.get("frozen", 0), ids=ids)
+    with SCH.lock:
+        rows = DB.q(f"SELECT * FROM tasks WHERE id IN ({qs})", tuple(ids))
+        if len(rows) != len(ids) or (r.batch is not None and any(row["batch_id"] != r.batch for row in rows)):
+            raise HTTPException(404, "选中的任务不存在或不属于当前批次")
+        _check_task_repair(rows)
+        return _refreeze_tasks(rows)
+
+
+@app.post("/api/tasks/cancel")
+def cancel_tasks(r: IdsReq):
+    ids = list(dict.fromkeys(r.ids))
+    if not ids:
+        raise HTTPException(400, "未选择任务")
+    with SCH.lock:
+        return SCH.cancel_tasks(ids, r.batch)
 
 
 @app.post("/api/tasks/delete")
 def delete_tasks(r: IdsReq):
-    if r.ids:
-        qs = ",".join("?" * len(r.ids))
-        act = DB.q(f"SELECT COUNT(*) n FROM tasks WHERE id IN ({qs}) AND status IN ({','.join('?'*len(ACTIVE))})",
-                   (*r.ids, *ACTIVE), one=True)["n"]
-        if act:
-            raise HTTPException(409, f"选中的任务里有 {act} 个正在提交/运行/保存，禁止删除")
-        DB.x(f"DELETE FROM tasks WHERE id IN ({','.join('?'*len(r.ids))})", tuple(r.ids))
-    return ok()
+    ids = list(dict.fromkeys(r.ids))
+    if ids:
+        qs = ",".join("?" * len(ids))
+        with SCH.lock:
+            rows = DB.q(f"SELECT id,batch_id,status FROM tasks WHERE id IN ({qs})", tuple(ids))
+            if r.batch is not None and any(row["batch_id"] != r.batch for row in rows):
+                raise HTTPException(404, "选中的任务不存在或不属于当前批次")
+            act = sum(row["status"] in ACTIVE for row in rows)
+            if act:
+                raise HTTPException(409, f"选中的任务里有 {act} 个正在提交/运行/保存，禁止删除")
+            SCH.remove_from_scope(ids)
+            DB.x(f"DELETE FROM tasks WHERE id IN ({qs})", tuple(ids))
+        SCH.broadcast({"type": "state"})
+    return ok(deleted=len(ids))
 
 
 @app.get("/api/scope")
@@ -2048,7 +2490,9 @@ def batch_overrides(p: dict):
     bid = int(p.get("id") or 0)
     patch = p.get("patch") or {}
     cur = DB.q("SELECT overrides FROM batches WHERE id=?", (bid,), one=True)
-    data = json.loads(cur["overrides"]) if cur and cur.get("overrides") else {}
+    if not cur:
+        raise HTTPException(404, "批次不存在")
+    data = json.loads(cur["overrides"]) if cur.get("overrides") else {}
     for k, v in patch.items():
         if v is None:
             data.pop(k, None)      # null = 取消覆盖，跟随全局
@@ -2122,18 +2566,21 @@ def compose(r: ComposeReq):
     text = (r.prompt or "").strip()
     if not text:
         raise HTTPException(400, "提示词为空")
-    if not DB.q("SELECT id FROM batches WHERE id=?", (r.batch,), one=True):
-        raise HTTPException(404, "目标批次不存在或已删除")
     n = max(1, min(32, int(r.count or 1)))
     ratio = (r.ratio or "").strip() or (DB.get_settings().get("ratio") or "2:3")
-    idx0 = (DB.q("SELECT COALESCE(MAX(idx),-1) m FROM tasks WHERE batch_id=?", (r.batch,), one=True)["m"] or -1) + 1
-    rows = [(r.batch, idx0 + i, text[:40].replace(chr(10), " "), text, r.neg or "", ratio, "pending", now())
-            for i in range(n)]
-    DB.many("INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,status,created_at)"
-            " VALUES(?,?,?,?,?,?,?,?)", rows)
-    ids = [x["id"] for x in DB.q("SELECT id FROM tasks WHERE batch_id=? ORDER BY id DESC LIMIT ?",
-                                 (r.batch, n))]
-    ids.reverse()
+    title = text[:40].replace("\n", " ")
+    created_at = now()
+    with DB.lock, DB.conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if not c.execute("SELECT 1 FROM batches WHERE id=?", (r.batch,)).fetchone():
+            raise HTTPException(404, "目标批次不存在或已删除")
+        idx0 = (c.execute("SELECT COALESCE(MAX(idx),-1) FROM tasks WHERE batch_id=?", (r.batch,)).fetchone()[0] or -1) + 1
+        ids = []
+        for i in range(n):
+            ids.append(c.execute(
+                "INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,status,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                (r.batch, idx0 + i, title, text, r.neg or "", ratio, "pending", created_at),
+            ).lastrowid)
 
     # 创作来源（只记录，不影响生成参数）
     if r.source:
@@ -2232,40 +2679,87 @@ def stop(p: dict | None = None):
 @app.post("/api/task/resave")
 def task_resave(r: IdReq):
     """补存：只重新下载落盘，不重跑 GPU。"""
-    okd = SCH.resave(r.id)
-    return ok(saved=1 if okd else 0)
+    with SCH.lock:
+        task = DB.q("SELECT batch_id,status FROM tasks WHERE id=?", (r.id,), one=True)
+        if not task or (r.batch is not None and task["batch_id"] != r.batch):
+            raise HTTPException(404, "任务不存在或不属于当前批次")
+        if task["status"] != "save_failed":
+            raise HTTPException(409, "只有待补存的任务可以补存")
+        saved = int(SCH.resave(r.id))
+    return {"ok": bool(saved), "saved": saved, "error": None if saved else "未能重新保存成图"}
 
 
 @app.post("/api/resave_batch")
 def resave_batch(p: dict):
     bid = int(p.get("batch") or 0)
-    rows = DB.q("SELECT id FROM tasks WHERE batch_id=? AND status='save_failed'", (bid,))
-    n = 0
-    for x in rows:
-        if SCH.resave(x["id"]):
-            n += 1
-    return ok(saved=n, total=len(rows))
+    with SCH.lock:
+        rows = DB.q("SELECT id FROM tasks WHERE batch_id=? AND status='save_failed'", (bid,))
+        saved = sum(int(SCH.resave(row["id"])) for row in rows)
+    return {"ok": saved == len(rows), "saved": saved, "total": len(rows)}
+
+
+class RetryReq(IdsReq):
+    start: bool = False
+
+
+def _retry_tasks(rows: list[dict], start: bool):
+    ids = [row["id"] for row in rows]
+    if not ids:
+        return {"ok": False, "count": 0, "error": "没有可重试的任务"}
+    if start and len({row["batch_id"] for row in rows}) != 1:
+        raise HTTPException(400, "请按批次分别重试任务")
+    for row in rows:
+        if row.get("snapshot"):
+            problems = core.validate_upscale(json.loads(row["snapshot"]))
+            if problems:
+                return {"ok": False, "count": 0, "error": f"任务 #{row['id']}：{'；'.join(problems)}",
+                        "refreeze": [row["id"]]}
+    DB.many("UPDATE tasks SET status='pending',attempts=0,error=NULL,save_error=NULL,"
+            "recovery_reason=NULL,prompt_id=NULL,attempt_id=NULL,client_id=NULL,out_meta=NULL,out_path=NULL "
+            "WHERE id=? AND status IN ('failed','interrupted','cancelled')", [(tid,) for tid in ids])
+    result = SCH.run_batch(rows[0]["batch_id"], ids) if start else ok()
+    return {**result, "count": len(ids) if result.get("ok") else 0}
 
 
 @app.post("/api/retry")
-def retry(r: IdsReq):
-    if r.ids:
-        DB.x(f"UPDATE tasks SET status='pending', attempts=0, error=NULL WHERE id IN ({','.join('?'*len(r.ids))})",
-             tuple(r.ids))
-    return ok()
+def retry(r: RetryReq):
+    ids = list(dict.fromkeys(r.ids))
+    if not ids:
+        return {"ok": False, "count": 0, "error": "没有可重试的任务"}
+    marks = ",".join("?" * len(ids))
+    with SCH.lock:
+        rows = DB.q(f"SELECT id,batch_id,snapshot FROM tasks WHERE id IN ({marks}) "
+                    "AND status IN ('failed','interrupted')", tuple(ids))
+        return _retry_tasks([row for row in rows if r.batch is None or row["batch_id"] == r.batch], r.start)
 
 
 @app.post("/api/task/retry")
 def task_retry(r: IdReq):
-    t = DB.q("SELECT status FROM tasks WHERE id=?", (r.id,), one=True)
-    if not t:
-        raise HTTPException(404, "任务不存在")
-    if t["status"] in ("submitting", "submitted", "running", "saving", "recovery_required"):
-        raise HTTPException(409, f"任务当前状态 {t['status']}，不能直接重试（结果未知需先对账）")
-    if t["status"] == "save_failed":
-        raise HTTPException(409, "该任务只是落盘失败，请用补存（resave），不要重新生成")
-    DB.x("UPDATE tasks SET status='pending', attempts=0, error=NULL WHERE id=?", (r.id,))
-    return SCH.run_batch(int(r.batch or 0), [r.id])
+    with SCH.lock:
+        task = DB.q("SELECT id,batch_id,status,snapshot FROM tasks WHERE id=?", (r.id,), one=True)
+        if not task or (r.batch is not None and task["batch_id"] != r.batch):
+            raise HTTPException(404, "任务不存在或不属于当前批次")
+        if task["status"] not in {"failed", "interrupted", "cancelled"}:
+            raise HTTPException(409, "只有失败、中断或已取消的任务可以重试")
+        return _retry_tasks([task], start=True)
+
+
+class ConfirmRecoveryReq(IdReq):
+    confirmed: bool
+
+
+@app.post("/api/task/confirm_recovery")
+def confirm_recovery(r: ConfirmRecoveryReq):
+    if not r.confirmed:
+        raise HTTPException(400, "需先人工确认 ComfyUI 队列和历史中均无可恢复结果")
+    with DB.lock, DB.conn() as c:
+        updated = c.execute("UPDATE tasks SET status='cancelled', recovery_reason=? "
+                            "WHERE id=? AND batch_id=? AND status='recovery_required'",
+                            ("已人工确认无可恢复结果，可手动重试", r.id, r.batch)).rowcount
+    if not updated:
+        raise HTTPException(409, "任务已不处于待人工确认状态，或不属于当前批次")
+    SCH.broadcast({"type": "task", "id": r.id, "status": "cancelled"})
+    return ok()
 
 
 # ------------------------------------------------------------------ 作品
@@ -2311,12 +2805,14 @@ def _add_regen_task(img: dict, batch: int, seed: int, loras: Optional[list[dict]
         bw, bh = w, h
     fw = int(snap.get("fw") or bw)
     fh = int(snap.get("fh") or bh)
-    snap["bw"], snap["bh"], snap["fw"], snap["fh"] = bw, bh, fw, fh
+    sw = int(snap.get("stage2w") or fw)
+    sh = int(snap.get("stage2h") or fh)
+    snap["bw"], snap["bh"], snap["stage2w"], snap["stage2h"], snap["fw"], snap["fh"] = bw, bh, sw, sh, fw, fh
     snap["ratio"] = ratio or "2:3"
 
     pos = snap.get("finalPrompt") or img["prompt"]
     neg = snap.get("negative") or img["neg"] or core.DEFAULT_NEG
-    wf = core.build_workflow(snap, pos, neg, new_seed, bw, bh, fw, fh, use_loras,
+    wf = core.build_workflow(snap, pos, neg, new_seed, bw, bh, sw, sh, use_loras,
                              f"studio/{core.safe_name((img.get('name') or 'regen'))}_v")
     snap["workflow"] = wf
     snap["derived_from_image"] = img.get("id")
@@ -2347,11 +2843,15 @@ def regen(r: dict):
 
 @app.post("/api/regen_batch")
 def regen_batch(r: BatchRegenReq):
-    """批量再生成：每张图 N 个变体；可选 LoRA 权重扰动。"""
-    created = []
+    """批量再生成：每张图 N 个变体；可选 LoRA 权重扰动。
+
+    单张缺少参数快照时跳过并计入 skipped，不让一张坏数据毁掉整批。
+    """
+    created, skipped = [], []
     for iid in r.ids:
         img = DB.q("SELECT i.*, t.name FROM images i LEFT JOIN tasks t ON t.id=i.task_id WHERE i.id=?", (iid,), one=True)
         if not img:
+            skipped.append({"id": iid, "reason": "作品不存在"})
             continue
         try:
             loras = json.loads(img.get("loras") or "[]")
@@ -2368,18 +2868,23 @@ def regen_batch(r: BatchRegenReq):
             try:
                 created.append(_add_regen_task(img, r.batch, seed, l2))
             except HTTPException as e:
-                return JSONResponse(status_code=e.status_code, content={"error": e.detail, "created": created})
-    return ok(tasks=created, count=len(created))
+                if e.status_code == 409:
+                    skipped.append({"id": iid, "name": img.get("name"), "reason": e.detail})
+                    break
+                return JSONResponse(status_code=e.status_code,
+                                    content={"error": e.detail, "created": created, "skipped": skipped})
+    if not created and skipped:
+        return JSONResponse(status_code=409, content={
+            "error": skipped[0].get("reason") or "没有可复用的作品",
+            "created": [], "skipped": skipped})
+    return ok(tasks=created, count=len(created), skipped=skipped)
 
 
 def _safe_roots():
     return [os.path.realpath(core.OUT_ROOT)]
 
 
-def _safe(p: str, must_exist=True) -> str:
-    """所有本地文件操作统一白名单校验（输出根目录 / 配置的输出目录 / 样图目录）。"""
-    if not p:
-        raise HTTPException(400, "缺少路径")
+def _allowed_file_roots():
     roots = _safe_roots()
     try:
         out = (core.DB.get_settings().get("outDir") or "").strip()
@@ -2388,7 +2893,15 @@ def _safe(p: str, must_exist=True) -> str:
         roots.append(os.path.realpath(core.SAMPLES))
     except Exception:
         pass
-    roots = [r for r in roots if r and os.path.abspath(r) != os.path.abspath(os.getcwd())]
+    return [r for r in roots if r and os.path.abspath(r) != os.path.abspath(os.getcwd())]
+
+
+def _safe(p: str, must_exist=True, *, roots=None) -> str:
+    """所有本地文件操作统一白名单校验（输出根目录 / 配置的输出目录 / 样图目录）。"""
+    if not p:
+        raise HTTPException(400, "缺少路径")
+    if roots is None:
+        roots = _allowed_file_roots()
     fp = os.path.realpath(p)
     if not any(fp == r or fp.startswith(r + os.sep) for r in roots if r):
         raise HTTPException(403, "路径不在允许的目录内")
@@ -2580,17 +3093,27 @@ DIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dist")
 
 @app.get("/")
 def index():
-    # 新版：Vite 构建产物；未构建时回退到单文件版（v1）
     dist_index = os.path.join(DIST, "index.html")
     if os.path.isfile(dist_index):
         return FileResponse(dist_index)
-    return FileResponse(os.path.join(STATIC, "studio.html"))
+    legacy = os.path.join(STATIC, "studio.html")
+    if os.path.isfile(legacy):        # 本地开发：旧单文件版仍可直接用
+        return FileResponse(legacy)
+    from fastapi.responses import HTMLResponse
+    return HTMLResponse(
+        "<h1>Studio 前端尚未构建</h1>"
+        "<p>在仓库根目录执行：<code>cd web &amp;&amp; npm ci &amp;&amp; npm run build</code>，"
+        "然后刷新本页。</p>", status_code=503)
 
 
 @app.get("/v1")
 def index_v1():
-    """回滚入口：v2.2 单文件版（构建失败或对比用）。"""
-    return FileResponse(os.path.join(STATIC, "studio.html"))
+    """旧的单文件界面；开源仓库不附带，缺失时给出说明。"""
+    legacy = os.path.join(STATIC, "studio.html")
+    if os.path.isfile(legacy):
+        return FileResponse(legacy)
+    from fastapi.responses import HTMLResponse
+    return HTMLResponse("<p>旧单文件界面未包含在仓库中，请使用 / 的新版界面。</p>", status_code=404)
 
 
 if os.path.isdir(os.path.join(DIST, "assets")):
@@ -2602,3 +3125,6 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 @app.on_event("startup")
 def _startup():
     SCH.reconcile()
+    # 后台先探一次 ComfyUI：离线时尽早进入熔断，首屏不用逐项等超时
+    import threading
+    threading.Thread(target=core.comfy_alive, daemon=True).start()

@@ -26,7 +26,12 @@ const colsFixed = ref(Math.max(0, Math.min(8, Number(localStorage.getItem(LS('co
 const crop = ref(localStorage.getItem(LS('crop')) === '1')
 const sort = ref(localStorage.getItem(LS('sort')) || '')
 const detailOpen = ref(localStorage.getItem(LS('detail')) !== '0')
-const detailW = ref(Math.min(560, Math.max(280, Number(localStorage.getItem(LS('detailW')) || 380))))
+function defaultDetailW() {
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1920
+  return Math.min(560, Math.max(360, Math.round(vw * 0.2)))
+}
+const savedDetailW = Number(localStorage.getItem(LS('detailW')) || 0)
+const detailW = ref(savedDetailW ? Math.min(560, Math.max(280, savedDetailW)) : defaultDetailW())
 
 watch([f, layout, cardW, gap, crop, sort, colsFixed], () => {
   localStorage.setItem(LS('filters'), JSON.stringify(f))
@@ -43,29 +48,61 @@ watch([detailOpen, detailW], () => {
 })
 
 /* ---------------- 数据 ---------------- */
-const rows = ref<ImageRow[]>([])
+const pageRows = ref<ImageRow[]>([])
+const located = ref<ImageRow | null>(null)
+const locateId = ref(0)
+const locateLoading = ref(false)
+const locateError = ref('')
+const showLocated = computed(() => {
+  const id = located.value?.id
+  return !!id && !pageRows.value.some(im => im.id === id)
+})
+const rows = computed(() => showLocated.value && located.value ? [located.value, ...pageRows.value] : pageRows.value)
 const total = ref(0)
 const hasMore = ref(false)
-const loading = ref(false)
+const loading = ref(true)
+const loadingMore = ref(false)
+const loadError = ref('')
+const moreError = ref('')
 const stageEl = ref<HTMLElement | null>(null)
 const stageW = ref(1200)
 const sel = reactive<Set<number>>(new Set())
 const focus = ref(0)
+const lastPick = ref(0)
 const hoverId = ref(0)
 const moreOpen = ref(false)
-function pickBatch(id: number) { f.batch = id; load(true) }
-function pickAllBatches() { f.batch = 0; load(true) }
+const temporaryDetail = ref(false)
+const detailVisible = computed(() => detailOpen.value || temporaryDetail.value)
+function pickBatch(id: number) {
+  if (id === f.batch) {
+    load()
+    loadFacets()
+    return
+  }
+  f.batch = id
+}
 const viewerIdx = ref(-1)
 
-const PAGE = 120
+const PAGE = 30
+const PRELOAD_MARGIN = 640
+const moreEl = ref<HTMLElement | null>(null)
+let revision = 0
+let facetsRevision = 0
+let locateRevision = 0
+let offset = 0
+let timer: number | undefined
+let restoreInitialScroll = true
 
+function emptyFacets() { return { models: [], sources: [], ratios: [], tags: [] } }
 /* 筛选项来自库里真实出现过的值（避免选出永远 0 条的模型） */
-const facets = ref<{ models: { v: string; n: number }[]; sources: { v: string; n: number }[]
-  ratios: { v: string; n: number }[]; tags: { v: string; n: number }[] }>({ models: [], sources: [], ratios: [], tags: [] })
+const facets = ref<Awaited<ReturnType<typeof api.galleryFacets>>>(emptyFacets())
 async function loadFacets() {
+  const batch = f.batch
+  const request = ++facetsRevision
   try {
-    facets.value = await api.galleryFacets(f.batch || S.batch, f.batch ? 'batch' : 'all')
-  } catch { /* 离线时保留旧选项 */ }
+    const result = await api.galleryFacets(batch, batch ? 'batch' : 'all')
+    if (request === facetsRevision) facets.value = result
+  } catch { /* 读取失败时保留同一批次的选项 */ }
 }
 
 function query(offset: number) {
@@ -81,43 +118,102 @@ function query(offset: number) {
   } as any
 }
 
-async function load(reset = true) {
-  if (loading.value) return
+function clearSelection() { sel.clear(); lastPick.value = 0 }
+function prepareReload() {
+  revision++
   loading.value = true
+  loadingMore.value = false
+  loadError.value = ''
+  moreError.value = ''
+  hasMore.value = false
+  pageRows.value = []
+  total.value = 0
+  offset = 0
+  focus.value = 0
+  hoverId.value = 0
+  viewerIdx.value = -1
+  clearSelection()
+}
+
+async function appendPage(request: number) {
+  const r = await api.images(f.batch, query(offset))
+  if (request !== revision) return
+  const currentId = rows.value[focus.value]?.id ?? locateId.value
+  const seen = new Set(pageRows.value.map(x => x.id))
+  pageRows.value = pageRows.value.concat(r.items.filter(x => !seen.has(x.id)))
+  offset += r.items.length
+  total.value = r.total
+  hasMore.value = r.items.length > 0 && !!r.has_more
+  focus.value = Math.max(0, rows.value.findIndex(im => im.id === currentId))
+}
+
+async function load(reset = true) {
+  if (reset) {
+    clearTimeout(timer)
+    prepareReload()
+  } else {
+    if (!hasMore.value || loading.value || loadingMore.value) return
+    loadingMore.value = true
+    moreError.value = ''
+  }
+  const request = revision
   try {
-    const r = await api.images(f.batch || S.batch, query(reset ? 0 : rows.value.length))
-    if (reset) { rows.value = r.items; sel.clear(); focus.value = 0 } else {
-      const seen = new Set(rows.value.map(x => x.id))
-      rows.value = rows.value.concat(r.items.filter(x => !seen.has(x.id)))
+    await appendPage(request)
+    if (request !== revision) return
+    if (reset && restoreInitialScroll) {
+      if (located.value && S.detailId === located.value.id) await scrollToWork(located.value.id)
+      else if (!locateId.value) await restoreScroll(request)
     }
-    total.value = r.total
-    hasMore.value = !!r.has_more
-    if (reset) { await restoreScroll(); await loadFacets() }
-  } catch (e: any) { say('读取作品失败：' + e.message) } finally { loading.value = false }
+    if (request === revision) restoreInitialScroll = false
+  } catch (e: any) {
+    if (request !== revision) return
+    if (reset && !pageRows.value.length) loadError.value = e.message || '未知错误'
+    else moreError.value = e.message || '未知错误'
+  } finally {
+    if (request === revision) {
+      loading.value = false
+      loadingMore.value = false
+    }
+  }
 }
 
-let timer: number | undefined
 watch(() => ({ ...f, sort: sort.value }), () => {
-  if (timer) clearTimeout(timer)
-  timer = window.setTimeout(() => load(true), 260)
-}, { deep: true })
-watch(() => S.batch, () => { if (!f.batch) load(true) })
+  clearTimeout(timer)
+  restoreInitialScroll = false
+  prepareReload()
+  timer = window.setTimeout(() => load(), 260)
+}, { flush: 'sync' })
+watch(() => f.batch, () => {
+  facets.value = emptyFacets()
+  loadFacets()
+}, { flush: 'sync' })
 
-async function loadMore() {
-  if (!hasMore.value || loading.value) return
-  await load(false)
-}
+/* 预加载哨兵位于画廊滚动容器内。每批结束后重新观察，覆盖内容不足一屏的情况。 */
+watch([stageEl, moreEl, loading, loadingMore, moreError, viewerIdx], ([stage, target, busy, adding, error, viewer], _, cleanup) => {
+  if (!stage || !target || busy || adding || error || viewer >= 0) return
+  const observer = new IntersectionObserver(entries => {
+    if (entries.some(entry => entry.isIntersecting)) void load(false)
+  }, { root: stage, rootMargin: `0px 0px ${PRELOAD_MARGIN}px 0px` })
+  observer.observe(target)
+  cleanup(() => observer.disconnect())
+}, { flush: 'post' })
 
 /* 滚动位置：切换页面/刷新后恢复 */
 function onScroll() {
-  if (!stageEl.value) return
+  if (!stageEl.value || restoreInitialScroll && loading.value) return
   sessionStorage.setItem(LS('scroll'), String(stageEl.value.scrollTop))
 }
-async function restoreScroll() {
-  const v = Number(sessionStorage.getItem(LS('scroll')) || 0)
-  if (!v) return
+async function restoreScroll(request: number) {
+  const top = Number(sessionStorage.getItem(LS('scroll')) || 0)
+  if (!top) return
   await nextTick()
-  if (stageEl.value) stageEl.value.scrollTop = v
+  const stage = stageEl.value
+  if (!stage) return
+  while (request === revision && hasMore.value && stage.scrollHeight - stage.clientHeight < top) {
+    await appendPage(request)
+    await nextTick()
+  }
+  if (request === revision) stage.scrollTop = top
 }
 
 /* ---------------- 布局 ---------------- */
@@ -137,7 +233,6 @@ const gridStyle = computed(() => ({
 }))
 
 /* ---------------- 选择 / 评分 / 删除 ---------------- */
-const lastPick = ref(0)
 function toggleSel(im: ImageRow, e?: MouseEvent) {
   if (e?.shiftKey && lastPick.value) {
     const i0 = rows.value.findIndex(x => x.id === lastPick.value)
@@ -153,30 +248,43 @@ function toggleSel(im: ImageRow, e?: MouseEvent) {
   lastPick.value = im.id
 }
 function onCardClick(im: ImageRow, e: MouseEvent) {
-  // Ctrl / ⌘ + 左键：切换该图的多选状态，不动详情与当前浏览位置
-  if (e.ctrlKey || e.metaKey) {
+  if (e.shiftKey || e.ctrlKey || e.metaKey) {
+    e.preventDefault()
     toggleSel(im, e)
     return
   }
-  selectOnly(im)
-}
-function selectOnly(im: ImageRow) {
+  lastPick.value = im.id
+  focus.value = Math.max(0, rows.value.findIndex(x => x.id === im.id))
   S.detailId = im.id
   S.inspMode = 'detail'
-  if (detailOpen.value) return
+  temporaryDetail.value = false
   detailOpen.value = true
 }
-async function rate(im: ImageRow, n: number, e?: Event) {
-  e?.stopPropagation()
-  const r = await api.rate(im.id, { rating: n })
-  im.rating = r.image.rating
-  im.fav = r.image.fav
+const updating = reactive(new Set<number>())
+const detailVersion = ref(0)
+async function updateRating(im: ImageRow, patch: { rating?: number; fav?: boolean }, success: string, error: string) {
+  if (updating.has(im.id)) return
+  updating.add(im.id)
+  try {
+    const { image } = await api.rate(im.id, patch)
+    if (!image) throw new Error('作品不存在')
+    const current = pageRows.value.find(x => x.id === im.id)
+    if (current) Object.assign(current, image)
+    if (located.value?.id === im.id) Object.assign(located.value, image)
+    if (S.detailId === im.id && detailVisible.value) detailVersion.value++
+    say(success)
+  } catch (e: any) {
+    say(`${error}：${e.message || '未知错误'}`)
+  } finally {
+    updating.delete(im.id)
+  }
 }
-async function fav(im: ImageRow, e?: Event) {
-  e?.stopPropagation()
-  const r = await api.rate(im.id, { fav: !im.fav })
-  im.rating = r.image.rating
-  im.fav = r.image.fav
+function rate(im: ImageRow, n: number) {
+  return updateRating(im, { rating: n }, n ? `已评为 ${n} 星` : '已清除评分', '评分失败')
+}
+function fav(im: ImageRow) {
+  const next = !im.fav
+  return updateRating(im, { fav: next }, next ? '已收藏作品' : '已取消收藏', '收藏操作失败')
 }
 const selRating = computed(() => {
   if (!sel.size) return -1
@@ -212,6 +320,54 @@ async function exportSel() {
   } catch (e: any) { say('导出失败：' + e.message) }
 }
 
+/* ---------------- 批量再生成 / 联系表（旧版批量出图的两个核心动作） ---------------- */
+const regenBox = ref<{ variants: number; jitter: boolean; seedMode: 'new' | 'same' } | null>(null)
+const sheetBox = ref<{ cols: number } | null>(null)
+const bulkBusy = ref<'' | 'regen' | 'sheet'>('')
+/** 画廊可能停在「全部批次」上，取当前可写入的目标批次 */
+const targetBatch = computed(() => S.batch || f.batch || 0)
+
+function askRegen() {
+  if (!sel.size) return say('先选择作品')
+  if (!targetBatch.value) return say('先选定一个批次，再批量再生成')
+  regenBox.value = { variants: 3, jitter: false, seedMode: 'new' }
+}
+async function doRegenBatch() {
+  const bx = regenBox.value
+  if (!bx || bulkBusy.value) return
+  const n = Math.max(1, Math.min(8, Math.round(bx.variants) || 1))
+  const ids = [...sel]
+  bulkBusy.value = 'regen'
+  try {
+    const r = await api.regenBatch(ids, targetBatch.value, n, bx.seedMode, bx.jitter)
+    regenBox.value = null
+    const sk = r.skipped || []
+    const tail = sk.length ? `；${sk.length} 张无参数快照已跳过（${sk.slice(0, 2).map(x => '#' + x.id).join('、')}${sk.length > 2 ? ' 等' : ''}）` : ''
+    sayAction(`已为 ${ids.length - sk.length} 张新建 ${r.count} 个待生成任务（未开始）${tail}`, '去任务中心', () => { S.ws = 'queue' })
+  } catch (e: any) {
+    say('批量再生成失败：' + e.message)
+  } finally { bulkBusy.value = '' }
+}
+
+function askSheet() {
+  sheetBox.value = { cols: 5 }
+}
+async function doSheet() {
+  const bx = sheetBox.value
+  if (!bx || bulkBusy.value) return
+  const ids = [...sel]
+  if (!ids.length && !targetBatch.value) return say('先选择作品，或选定一个批次')
+  bulkBusy.value = 'sheet'
+  try {
+    const r = await api.sheetGen(ids, targetBatch.value, Math.max(1, Math.min(10, Math.round(bx.cols) || 5)))
+    sheetBox.value = null
+    window.open('/api/sheet/view?p=' + encodeURIComponent(r.path), '_blank')
+    say(`联系表已生成：${r.count} 张`)
+  } catch (e: any) {
+    say('联系表失败：' + e.message)
+  } finally { bulkBusy.value = '' }
+}
+
 const delBox = ref<{ ids: number[]; mode: 'trash' | 'record' | 'purge' } | null>(null)
 function askDelete(ids: number[]) {
   if (!ids.length) return say('先选择作品')
@@ -223,7 +379,8 @@ async function doDelete() {
   try {
     const r = await api.deleteImages(d.ids, d.mode)
     delBox.value = null
-    sel.clear()
+    clearSelection()
+    if (d.ids.includes(locateId.value)) dismissLocation()
     if (S.detailId && d.ids.includes(S.detailId)) S.detailId = 0
     const label = d.mode === 'trash' ? `已移入回收站 ${r.trashed} 张`
       : d.mode === 'record' ? `已删除记录 ${r.deleted} 张（文件保留）` : `已永久删除 ${r.purged} 张`
@@ -244,6 +401,9 @@ function openViewer(im?: ImageRow) {
   const i = im ? rows.value.findIndex(x => x.id === im.id) : focus.value
   viewerIdx.value = Math.max(0, i)
 }
+function onCardDoubleClick(im: ImageRow, e: MouseEvent) {
+  if (!e.shiftKey && !e.ctrlKey && !e.metaKey) openViewer(im)
+}
 function closeViewer() { viewerIdx.value = -1 }
 function addDetailWidth(e: PointerEvent) {
   const sx = e.clientX
@@ -261,7 +421,8 @@ function openCtx(im: ImageRow, e: MouseEvent) {
   e.preventDefault()
   focus.value = Math.max(0, rows.value.findIndex(x => x.id === im.id))
   S.detailId = im.id
-  if (!detailOpen.value) detailOpen.value = true
+  if (!detailVisible.value) detailOpen.value = true
+  lastPick.value = im.id
   ctx.value = { x: Math.min(e.clientX, window.innerWidth - 190), y: Math.min(e.clientY, window.innerHeight - 210), im }
 }
 function copyTaskId(im: ImageRow) {
@@ -352,7 +513,8 @@ function key(e: KeyboardEvent) {
     return
   }
   if (e.key === 'Escape') {
-    if (sel.size) { sel.clear(); e.preventDefault() }
+    if (sel.size) e.preventDefault()
+    clearSelection()
     return
   }
   if (e.key === 'Delete') {
@@ -369,9 +531,67 @@ function key(e: KeyboardEvent) {
 }
 function onKeyDown(e: KeyboardEvent) { key(e) }
 
-onMounted(async () => {
-  f.batch = f.batch || S.batch
-  await load(true)
+async function scrollToWork(id: number) {
+  await nextTick()
+  stageEl.value?.querySelector(`[data-gid="${id}"]`)?.scrollIntoView({ block: 'center' })
+}
+async function locateWork(id: number) {
+  const request = ++locateRevision
+  locateId.value = id
+  locateLoading.value = true
+  locateError.value = ''
+  located.value = null
+  try {
+    const hit = pageRows.value.find(im => im.id === id)
+    if (hit) {
+      located.value = { ...hit }
+    } else {
+      const detail = await api.imageDetail(id)
+      if (request !== locateRevision) return
+      if (detail.image?.id !== id) throw new Error('未返回该作品的信息')
+      located.value = {
+        ...detail.image, name: detail.task?.name || '', loras: JSON.stringify(detail.loras || []),
+        prompt: detail.prompts?.final || '', neg: detail.prompts?.negative || '',
+      }
+    }
+    focus.value = Math.max(0, rows.value.findIndex(im => im.id === id))
+    lastPick.value = id
+    S.detailId = id
+    S.inspMode = 'detail'
+    temporaryDetail.value = true
+    await scrollToWork(id)
+  } catch (e: any) {
+    if (request === locateRevision) locateError.value = e.message === '404' ? '作品不存在' : e.message || '未知错误'
+  } finally {
+    if (request === locateRevision) locateLoading.value = false
+  }
+}
+function dismissLocation() {
+  const current = rows.value[focus.value]?.id
+  const id = locateId.value
+  locateRevision++
+  locateId.value = 0
+  locateLoading.value = false
+  locateError.value = ''
+  located.value = null
+  if (!pageRows.value.some(im => im.id === id)) {
+    sel.delete(id)
+    if (lastPick.value === id) lastPick.value = 0
+    if (S.detailId === id) {
+      S.detailId = 0
+      temporaryDetail.value = false
+    }
+    closeViewer()
+  }
+  focus.value = Math.max(0, rows.value.findIndex(im => im.id === current))
+}
+function toggleDetail() {
+  const next = !detailVisible.value
+  temporaryDetail.value = false
+  detailOpen.value = next
+}
+
+onMounted(() => {
   const ro = new ResizeObserver(() => { if (stageEl.value) stageW.value = stageEl.value.clientWidth })
   if (stageEl.value) { stageW.value = stageEl.value.clientWidth; ro.observe(stageEl.value) }
   window.addEventListener('keydown', onKeyDown)
@@ -382,24 +602,29 @@ onMounted(async () => {
     window.removeEventListener('keydown', onKeyDown)
     window.removeEventListener('ks:select-all', selAll)
   }
-  // 从工作台点「当前结果」进来：定位该作品并打开详情
-  if (S.galleryFocus) {
-    const id = S.galleryFocus
-    const hit = rows.value.find(x => x.id === id)
-    if (hit) {
-      focus.value = rows.value.indexOf(hit)
-      S.detailId = id
-      document.querySelector(`[data-gid="${id}"]`)?.scrollIntoView({ block: 'center' })
-    } else if (f.batch) {
-      f.batch = 0
-      await load(true)
-      const h2 = rows.value.find(x => x.id === id)
-      if (h2) { focus.value = rows.value.indexOf(h2); S.detailId = id }
-    }
+  const id = S.galleryFocus
+  const wantViewer = S.galleryFocusViewer
+  if (id) {
+    S.galleryFocus = 0
+    S.galleryFocusViewer = false
+    locateWork(id).then(() => {
+      if (wantViewer && S.detailId === id) {
+        const at = rows.value.findIndex(im => im.id === id)
+        if (at >= 0) viewerIdx.value = at
+      }
+    })
   }
+  load()
+  loadFacets()
 })
 let unsubScroll: (() => void) | null = null
-onUnmounted(() => { unsubScroll?.(); if (timer) clearTimeout(timer) })
+onUnmounted(() => {
+  revision++
+  facetsRevision++
+  locateRevision++
+  unsubScroll?.()
+  clearTimeout(timer)
+})
 
 function clearFilters() {
   Object.assign(f, { q: '', name: '', lora: '', unet: '', rating: 0, fav: false, ratio: '', source: '', tag: '', days: 0 })
@@ -454,14 +679,14 @@ const ratioOpts = computed(() => {
       <button class="ghost" :class="{ on: crop }" title="关闭则保留原始画幅比例"
               @click="crop = !crop">{{ crop ? '统一比例裁切' : '原始比例' }}</button>
       <div class="grow"></div>
-      <span class="mono dim">{{ rows.length }} / {{ total }} 张</span>
+      <span class="mono dim">{{ pageRows.length }} / {{ total }} 张</span>
       <select v-model="sort" aria-label="排序" class="sorts">
         <option value="">最新优先</option>
         <option value="old">最早优先</option>
         <option value="rating">星级优先</option>
         <option value="fav">收藏优先</option>
       </select>
-      <button class="ghost" :class="{ on: detailOpen }" title="详情面板" @click="detailOpen = !detailOpen">
+      <button class="ghost" :class="{ on: detailVisible }" title="详情面板" @click="toggleDetail">
         <Icon n="list" :s="14" /> 详情
       </button>
     </div>
@@ -473,6 +698,7 @@ const ratioOpts = computed(() => {
       
       <select v-model="f.unet" aria-label="模型" class="w180">
         <option value="">全部模型（{{ facets.models.length }}）</option>
+        <option v-if="f.unet && !facets.models.some(m => m.v === f.unet)" :value="f.unet">{{ shortName(f.unet) }}</option>
         <option v-for="m in facets.models" :key="m.v" :value="m.v">{{ shortName(m.v) }} · {{ m.n }}</option>
       </select>
       <span class="vf"></span>
@@ -503,9 +729,11 @@ const ratioOpts = computed(() => {
       <input v-model="f.name" class="w140" placeholder="作品名称" aria-label="作品名称" />
       <input v-model="f.lora" class="w140" placeholder="LoRA 名称" aria-label="LoRA 名称" /><select v-model="f.ratio" aria-label="比例" class="w100">
         <option value="">全部比例</option>
+        <option v-if="f.ratio && !ratioOpts.some(r => r.v === f.ratio)" :value="f.ratio">{{ f.ratio }}</option>
         <option v-for="r in ratioOpts" :key="r.v" :value="r.v">{{ r.v }}<template v-if="r.n"> · {{ r.n }}</template></option>
       </select><select v-model="f.source" aria-label="生成来源" class="w120">
         <option value="">全部来源</option>
+        <option v-if="f.source && !sourceOpts.some(o => o.v === f.source)" :value="f.source">{{ SRC_LBL[f.source] || f.source }}</option>
         <option v-for="o in sourceOpts" :key="o.v" :value="o.v">{{ o.t }}<template v-if="o.n"> · {{ o.n }}</template></option>
       </select><input v-model="f.tag" class="w120" list="g-tags" placeholder="标签" aria-label="标签" /><select v-model.number="f.days" aria-label="日期" class="w120">
         <option :value="0">全部时间</option>
@@ -526,33 +754,47 @@ const ratioOpts = computed(() => {
       <button class="ghost tiny" :class="{ on: selFavAll }" title="收藏选中" @click="bulkFav">♥</button>
       <span class="sepv"></span>
       <button class="tiny" @click="exportSel">导出原图</button>
+      <button class="tiny" title="用选中作品的快照批量新建待生成任务（每张多个变体）" @click="askRegen">批量再生成</button>
+      <button class="tiny" title="把选中作品（或整批）拼成一张对照图" @click="askSheet">联系表</button>
       <button class="tiny" :disabled="sel.size !== 1" :title="sel.size !== 1 ? '仅单张可用' : '复用这张作品的配置'"
               @click="reuseOpen = true">复用配置…</button>
       <span class="sepv"></span>
       <button class="tiny danger" title="移入回收站（可恢复）" @click="askDelete([...sel])">移入回收站</button>
       <button class="tiny ghost" title="恢复最近一次删除" @click="restoreLast">撤销删除</button>
-      <button class="tiny ghost" @click="sel.clear()">取消选择</button>
+      <button class="tiny ghost" @click="clearSelection">取消选择</button>
     </div>
 
     <div class="gsplit">
       <aside class="gproj">
-        <button class="allbtn" :class="{ on: !f.batch }" @click="pickAllBatches">全部批次</button>
+        <button class="allbtn" :class="{ on: !f.batch }" @click="pickBatch(0)">全部批次</button>
         <ProjectPanel mode="filter" :active-id="f.batch" @pick="pickBatch" />
       </aside>
       <div class="gbody">
       <div ref="stageEl" class="gstage scroll" @scroll="onScroll">
+        <div v-if="locateLoading || locateError || showLocated" class="locatebar" role="status">
+          <span v-if="locateLoading">正在定位作品 #{{ locateId }}…</span>
+          <span v-else-if="locateError">无法定位作品 #{{ locateId }}（{{ locateError }}）</span>
+          <span v-else>已临时显示作品 #{{ locateId }}，该作品不在当前已加载的结果中</span>
+          <button v-if="locateError" class="ghost" @click="locateWork(locateId)">重试定位</button>
+          <button class="ghost" @click="dismissLocation">关闭定位</button>
+        </div>
         <!-- 瀑布流 -->
         <div v-if="layout === 'masonry'" class="mason" :style="{ columnCount: cols, columnGap: gap + 'px' }">
           <figure v-for="im in rows" :key="im.id" :data-gid="im.id" class="card"
                   :class="{ sel: sel.has(im.id), cur: im.id === S.detailId }"
-                  @mouseenter="hoverId = im.id" @click="onCardClick(im, $event)" @dblclick="openViewer(im)" @contextmenu="openCtx(im, $event)">
-            <button class="pick" :class="{ on: sel.has(im.id) }" @click.stop="toggleSel(im, $event)">{{ sel.has(im.id) ? '✓' : '' }}</button>
+                  @mouseenter="hoverId = im.id" @mouseleave="hoverId = 0" @click="onCardClick(im, $event)"
+                  @dblclick="onCardDoubleClick(im, $event)" @contextmenu="openCtx(im, $event)">
+            <button class="pick" :class="{ on: sel.has(im.id) }" :aria-pressed="sel.has(im.id)"
+                    title="选择作品（Shift 选择连续区间）" @click.stop="toggleSel(im, $event)" @dblclick.stop>{{ sel.has(im.id) ? '✓' : '' }}</button>
             <span v-if="im.rating" class="rstars">{{ '★'.repeat(im.rating) }}</span>
-            <img :src="`/api/thumb?id=${im.id}`" loading="lazy" alt="" :style="{ marginBottom: gap + 'px' }" />
+            <img :src="`/api/thumb?id=${im.id}`" :width="im.w || undefined" :height="im.h || undefined" loading="lazy" alt="" :style="{ marginBottom: gap + 'px' }" />
 
-            <div v-if="hoverId === im.id" class="ratebar" @click.stop>
-              <button v-for="n in 5" :key="n" :class="{ on: (im.rating || 0) >= n }"
-                      :title="`${n} 星`" @click.stop="rate(im, n, $event)">★</button>
+            <div class="ratebar" @click.stop @dblclick.stop>
+              <button v-for="n in 5" :key="n" class="ghost st" :class="{ on: (im.rating || 0) >= n }"
+                      :disabled="updating.has(im.id)" :title="`${n} 星`" @click="rate(im, n)">★</button>
+              <button class="ghost st x" :disabled="updating.has(im.id)" title="清除评分" @click="rate(im, 0)">×</button>
+              <button class="ghost st" :class="{ on: im.fav }" :disabled="updating.has(im.id)"
+                      :title="im.fav ? '取消收藏' : '收藏'" :aria-pressed="!!im.fav" @click="fav(im)"><Icon n="heart" :s="13" /></button>
             </div>
           </figure>
         </div>
@@ -561,37 +803,47 @@ const ratioOpts = computed(() => {
         <div v-else class="grid" :style="gridStyle">
           <figure v-for="im in rows" :key="im.id" :data-gid="im.id" class="card"
                   :class="{ sel: sel.has(im.id), cur: im.id === S.detailId, crop }"
-                  @mouseenter="hoverId = im.id" @click="onCardClick(im, $event)" @dblclick="openViewer(im)" @contextmenu="openCtx(im, $event)">
-            <button class="pick" :class="{ on: sel.has(im.id) }" @click.stop="toggleSel(im, $event)">{{ sel.has(im.id) ? '✓' : '' }}</button>
+                  @mouseenter="hoverId = im.id" @mouseleave="hoverId = 0" @click="onCardClick(im, $event)"
+                  @dblclick="onCardDoubleClick(im, $event)" @contextmenu="openCtx(im, $event)">
+            <button class="pick" :class="{ on: sel.has(im.id) }" :aria-pressed="sel.has(im.id)"
+                    title="选择作品（Shift 选择连续区间）" @click.stop="toggleSel(im, $event)" @dblclick.stop>{{ sel.has(im.id) ? '✓' : '' }}</button>
             <span v-if="im.rating" class="rstars">{{ '★'.repeat(im.rating) }}</span>
-            <img :src="`/api/thumb?id=${im.id}`" loading="lazy" alt="" />
+            <img :src="`/api/thumb?id=${im.id}`" :width="im.w || undefined" :height="im.h || undefined" loading="lazy" alt="" />
             <div class="ov">
               <span class="mono">#{{ String(im.task_id).padStart(3, '0') }}</span>
               <span class="mono dim">{{ im.w }}×{{ im.h }}</span>
               <div class="grow"></div>
-              <button class="ghost st" :class="{ on: im.fav }" @click="fav(im, $event)"><Icon n="heart" :s="13" /></button>
+              <button class="ghost st" :class="{ on: im.fav }" :disabled="updating.has(im.id)"
+                      :title="im.fav ? '取消收藏' : '收藏'" :aria-pressed="!!im.fav" @click.stop="fav(im)" @dblclick.stop><Icon n="heart" :s="13" /></button>
             </div>
-            <div class="ratebar" @click.stop>
+            <div class="ratebar" @click.stop @dblclick.stop>
               <button v-for="n in 5" :key="n" class="ghost st" :class="{ on: n <= (im.rating || 0) }"
-                      @click="rate(im, n, $event)">★</button>
-              <button class="ghost st x" title="清除评分" @click="rate(im, 0, $event)">×</button>
+                      :disabled="updating.has(im.id)" :title="`${n} 星`" @click="rate(im, n)">★</button>
+              <button class="ghost st x" :disabled="updating.has(im.id)" title="清除评分" @click="rate(im, 0)">×</button>
             </div>
           </figure>
         </div>
 
-        <div v-if="hasMore" class="morebar">
-          <button class="ghost" :disabled="loading" @click="loadMore">
-            {{ loading ? '读取中…' : `加载更多（已显示 ${rows.length} / ${total}）` }}
-          </button>
+        <div v-if="loading" class="empty" role="status">正在读取作品…</div>
+        <div v-else-if="loadError" class="empty" role="alert">
+          <b>读取作品失败</b><span>{{ loadError }}</span>
+          <button class="ghost" @click="load()">重试</button>
         </div>
-        <div v-if="!rows.length && !loading" class="empty">
+        <div v-else-if="!pageRows.length" class="empty" role="status">
           <b>没有匹配的作品</b><span>调整筛选或切换到「全部批次」</span>
+        </div>
+        <div v-if="hasMore" ref="moreEl" class="morebar">
+          <template v-if="moreError">
+            <span role="alert">加载更多失败（{{ moreError }}）</span>
+            <button class="ghost" @click="load(false)">重试加载更多</button>
+          </template>
+          <span v-else-if="loadingMore" role="status">正在加载更多…</span>
         </div>
       </div>
 
-      <aside v-if="detailOpen && S.detailId" class="gdetail" :style="{ width: detailW + 'px' }" @pointerdown.self>
+      <aside v-if="detailVisible && S.detailId" class="gdetail" :style="{ width: detailW + 'px' }" @pointerdown.self>
         <div class="dresizer" title="拖动调整详情宽度" @pointerdown="addDetailWidth"></div>
-        <InspectorDetail embedded />
+        <InspectorDetail :key="`${S.detailId}:${detailVersion}`" embedded />
       </aside>
       </div>
     </div>
@@ -600,7 +852,7 @@ const ratioOpts = computed(() => {
       <button @click="copyTaskId(ctx.im)">复制任务号</button>
       <button @click="openFile(ctx.im)">打开文件位置</button>
       <button @click="chooseSample(ctx.im)">设为 LoRA 样图…</button>
-      <button @click="sel.clear(); sel.add(ctx.im.id); reuseOpen = true; ctx = null">复用配置…</button>
+      <button @click="clearSelection(); sel.add(ctx.im.id); reuseOpen = true; ctx = null">复用配置…</button>
       <button @click="askDelete([ctx.im.id]); ctx = null">移到回收站</button>
       <button class="danger" @click="askDelete([ctx.im.id]); if (delBox) delBox.mode = 'purge'; ctx = null">永久删除</button>
     </div>
@@ -639,6 +891,46 @@ const ratioOpts = computed(() => {
       </div>
     </div>
 
+    <!-- 批量再生成 -->
+    <div v-if="regenBox" class="mask" @click.self="regenBox = null">
+      <div class="dlg">
+        <h4>批量再生成 {{ sel.size }} 张</h4>
+        <p class="mono dim">按每张作品自己的提示词 / LoRA / 参数快照新建任务；新任务属于待生成，不会自动开跑。</p>
+        <div class="regenform">
+          <label class="opt">每张变体数
+            <input v-model.number="regenBox.variants" type="number" min="1" max="8" class="mono" style="width:64px" />
+          </label>
+          <label class="opt"><input v-model="regenBox.seedMode" type="radio" value="new" /> 全部新 Seed</label>
+          <label class="opt"><input v-model="regenBox.seedMode" type="radio" value="same" /> 首张沿用原 Seed</label>
+          <label class="opt"><input v-model="regenBox.jitter" type="checkbox" /> 轻微扰动 LoRA 权重（±0.1 阶梯）</label>
+        </div>
+        <p class="warn">将新建 {{ Math.max(1, Math.min(8, Math.round(regenBox.variants) || 1)) * sel.size }} 个任务。</p>
+        <div class="acts">
+          <button class="ghost" @click="regenBox = null">取消</button>
+          <button class="primary" :disabled="bulkBusy === 'regen'" @click="doRegenBatch">
+            {{ bulkBusy === 'regen' ? '创建中…' : '创建任务' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 联系表 -->
+    <div v-if="sheetBox" class="mask" @click.self="sheetBox = null">
+      <div class="dlg">
+        <h4>生成联系表</h4>
+        <p class="mono dim">{{ sel.size ? `用选中的 ${sel.size} 张拼图` : '未选作品，将使用当前批次的全部作品' }}；原始作品不会被修改。</p>
+        <label class="opt">每行张数
+          <input v-model.number="sheetBox.cols" type="number" min="1" max="10" class="mono" style="width:64px" />
+        </label>
+        <div class="acts">
+          <button class="ghost" @click="sheetBox = null">取消</button>
+          <button class="primary" :disabled="bulkBusy === 'sheet'" @click="doSheet">
+            {{ bulkBusy === 'sheet' ? '生成中…' : '生成并打开' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
     <div v-if="delBox" class="mask" @click.self="delBox = null">
       <div class="dlg">
         <h4>删除作品</h4>
@@ -654,11 +946,35 @@ const ratioOpts = computed(() => {
       </div>
     </div>
 
-    <Viewer v-if="viewerIdx >= 0 && rows.length" :images="rows" :start="viewerIdx" @close="closeViewer" />
+    <Viewer v-if="viewerIdx >= 0 && rows.length" :images="rows" :start="viewerIdx" @close="closeViewer">
+      <template #review="{ image }">
+        <div class="viewer-review" role="group" aria-label="收藏与评分">
+          <button type="button" class="ghost" :class="{ marked: image.fav }" :disabled="updating.has(image.id)"
+                  :aria-pressed="!!image.fav" :aria-label="image.fav ? '取消收藏' : '收藏'"
+                  :title="image.fav ? '取消收藏' : '收藏'" @click="fav(image)">
+            <Icon n="heart" :s="16" />
+          </button>
+          <div class="viewer-stars" role="group" :aria-label="image.rating ? `当前评分 ${image.rating} 星` : '当前未评分'">
+            <button v-for="n in 5" :key="n" type="button" class="ghost" :class="{ marked: n <= (image.rating || 0) }"
+                    :disabled="updating.has(image.id)" :aria-pressed="image.rating === n"
+                    :aria-label="image.rating === n ? `清除 ${n} 星评分` : `评为 ${n} 星`"
+                    :title="image.rating === n ? '再次点击清除评分' : `${n} 星`"
+                    @click="rate(image, image.rating === n ? 0 : n)">
+              <Icon n="star" :s="15" />
+            </button>
+          </div>
+        </div>
+      </template>
+    </Viewer>
   </main>
 </template>
 
 <style scoped>
+.viewer-review,.viewer-stars{display:flex;align-items:center;gap:2px}
+.viewer-review{padding-right:8px;border-right:1px solid var(--border-subtle)}
+.viewer-review button{display:grid;place-items:center;width:28px;height:30px;padding:0;color:var(--text-secondary)}
+.viewer-review button:hover,.viewer-review button:focus-visible,.viewer-review button.marked{color:var(--text-primary)}
+.viewer-review button.marked :deep(svg){fill:currentColor}
 .gal{grid-row:2;display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--bg-canvas)}
 .grow{flex:1}
 
@@ -726,22 +1042,24 @@ const ratioOpts = computed(() => {
 .card .pick{position:absolute;left:6px;top:6px;width:16px;height:16px;padding:0;font-size:11px;line-height:1;
   border-radius:3px;background:#000000a0;border:1px solid rgba(255,255,255,.25);color:var(--accent);z-index:2;
   opacity:0;transition:opacity var(--dur) var(--ease)}
-.card:hover .pick,.pick.on{opacity:1}
+.card:hover .pick,.pick.on,.pick:focus-visible{opacity:1}
 .card .ov{position:absolute;left:0;right:0;top:0;display:flex;align-items:center;gap:6px;padding:4px 6px;
   font-size:10px;color:#ddd;background:linear-gradient(rgba(0,0,0,.62),transparent);opacity:0;
   transition:opacity var(--dur) var(--ease)}
-.card:hover .ov{opacity:1}
+.card:hover .ov,.ov:focus-within{opacity:1}
 .card .ov .dim{color:#9aa0aa}
 .card .ov .st{color:#bbb}
 .card .ov .st.on{color:var(--accent)}
 .ratebar{position:absolute;left:0;right:0;bottom:0;display:flex;justify-content:center;gap:0;
   padding:14px 4px 3px;background:linear-gradient(transparent,rgba(0,0,0,.7));opacity:0;
   transition:opacity var(--dur) var(--ease)}
-.card:hover .ratebar{opacity:1}
+.card:hover .ratebar,.ratebar:focus-within{opacity:1}
 .st{font-size:11px;padding:0 1px;color:#9AA0AA;background:transparent;border:0;box-shadow:none;line-height:1}
 .st.on{color:var(--accent)}
 .st.x{font-size:10px;color:var(--text-group)}
-.morebar{display:flex;justify-content:center;padding:14px}
+.morebar,.locatebar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;color:var(--text-secondary);font-size:12px}
+.morebar{justify-content:center;padding:14px}
+.locatebar{margin-bottom:10px}
 .empty{display:flex;flex-direction:column;align-items:center;gap:6px;padding:60px 0;color:var(--text-group);font-size:12px}
 
 /* 详情面板 */
@@ -763,6 +1081,7 @@ const ratioOpts = computed(() => {
 .dlg p{margin:0;font-size:11.5px;color:var(--text-secondary)}
 .reuse{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
 .reuse button{font-size:11.5px;padding:4px 9px}
+.regenform{display:flex;flex-direction:column;gap:7px;margin:2px 0}
 .opt{display:flex;gap:8px;align-items:center;font-size:12px}
 .opt input{width:auto}
 .acts{display:flex;justify-content:flex-end;gap:8px}

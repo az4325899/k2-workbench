@@ -6,18 +6,34 @@ import Icon from '../components/Icon.vue'
 import Composer from '../components/Composer.vue'
 import InspirationDrawer from '../components/InspirationDrawer.vue'
 import Viewfinder from '../components/Viewfinder.vue'
-import { S, say, pullState, refresh, loadScope } from '../stores/useApp'
-import { api } from '../api'
+import { S, say, pullState, refresh, selectBatch, loadScope } from '../stores/useApp'
+import { api, type ImageRow, type Settings } from '../api'
 import { P } from '../stores/useProgress'
 
 const composer = ref<InstanceType<typeof Composer> | null>(null)
 const creation = ref<InstanceType<typeof InspirationDrawer> | null>(null)
 const previewOpen = ref(localStorage.getItem('ks_wb_preview') !== '0')
-
-function onInspire(tab: string, text: string) {
-  const map: Record<string, string> = { create: 'ai', recipes: 'recipe', tags: 'draw', assets: 'asset' }
-  creation.value?.show(map[tab] || tab, text)
+/** 结果缩略图尺寸：与画廊同一套手感，滑到最大就是单张大图预览 */
+function defaultThumbW() {
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1920
+  return Math.min(260, Math.max(168, Math.round(vw / 12)))
 }
+const savedThumbW = Number(localStorage.getItem('ks_wb_thumbW') || 0)
+const thumbW = ref(savedThumbW ? Math.min(420, Math.max(140, savedThumbW)) : defaultThumbW())
+const thumbsStyle = computed(() => ({
+  gridTemplateColumns: `repeat(auto-fill, minmax(${thumbW.value}px, 1fr))`,
+}))
+/** 放大预览时按作品真实画幅显示，避免 16:9 塞进 3:4 框留大片黑边 */
+const arOf = (im: ImageRow) => im.w && im.h ? `${im.w} / ${im.h}` : '3 / 4'
+const dpr = window.devicePixelRatio || 1
+/** 按幻灯片实际像素取图：大图模式至少 1280 档（竖图长边），避免拉伸发糊 */
+const thumbSrc = (id: number) => {
+  const need = Math.ceil((thumbW.value * dpr) / 160) * 160
+  const w = Math.max(thumbW.value >= 260 ? 1280 : 0, Math.min(1600, need))
+  return `/api/thumb?id=${id}` + (w ? `&w=${w}` : '')
+}
+watch(thumbW, v => localStorage.setItem('ks_wb_thumbW', String(v)))
+
 function onFill(prompt: string, neg: string, origin: any) {
   const ok = composer.value?.fill(prompt, neg, origin)
   if (ok) S.handoff = null
@@ -46,16 +62,8 @@ const runningTask = computed(() => {
   return t || { id: 0, name: '正在生成', ratio: '2:3', prompt: '' }
 })
 
-async function switchBatch(id: number) {
-  if (!id || id === S.batch) return
-  S.batch = id
-  localStorage.setItem('ks_batch', String(id))
-  S.selTasks.clear()
-  await refresh()
-  await loadScope()
-}
 async function job(kind: 'run' | 'pause' | 'resume' | 'stop') {
-  if (kind === 'run' && busy.value) return
+  if (busy.value || S.stateError) return
   busy.value = true
   try {
     if (kind === 'run') {
@@ -73,33 +81,129 @@ async function job(kind: 'run' | 'pause' | 'resume' | 'stop') {
 const results = computed(() => S.images.slice(0, 24))
 const pending = computed(() => S.tasks.filter(t => t.status === 'pending').length)
 const draftN = computed(() => S.tasks.filter(t => t.status === 'draft').length)
+/** 本批任务概览：读后端实时状态分布（3s 轮询），含需人工确认与待补存，不把异常藏进"失败 0" */
+const cn = computed(() => (S.stat.counts || {}) as Record<string, number>)
+const nOf = (...keys: string[]) => keys.reduce((a, k) => a + (cn.value[k] || 0), 0)
+const stats = computed(() => [
+  { k: 'wait', label: '等待', n: nOf('pending'), filter: 'pending' },
+  { k: 'run', label: '执行', n: nOf('submitting', 'submitted', 'running', 'saving'), filter: 'active' },
+  { k: 'done', label: '完成', n: nOf('completed'), filter: 'completed' },
+  { k: 'bad', label: '待处理', n: nOf('failed', 'interrupted', 'save_failed', 'recovery_required'), filter: 'issues' },
+])
+function gotoQueue(filter: string) {
+  S.queueFilter = filter
+  S.ws = 'queue'
+}
 
+const reuseBusy = ref(false)
+const reusedImage = ref(0)
+let clickTimer: number | undefined
+const reusableParams = [
+  'unet', 'clip', 'clipType', 'vae', 'steps', 'cfg', 'sampler', 'scheduler', 'denoise',
+  'up', 'upMode', 'upSteps', 'upDen', 'upCfg', 'upSampler', 'upScheduler', 'upMax',
+  'pxScale', 'outW', 'outH', 'ratio', 'pre', 'post', 'injectTrigger', 'sharpen',
+  'loraExclude', 'loraDisabled',
+]
+function imageSnapshot(im: ImageRow): Settings {
+  const raw = im.snapshot || S.tasks.find(task => task.id === im.task_id)?.snapshot
+  const snap = raw ? JSON.parse(raw) : null
+  if (!snap?.unet || !snap.sampler || !snap.steps || !Array.isArray(snap.loras)) {
+    throw new Error('这张图没有完整的生成快照，无法按原参数出图')
+  }
+  return snap
+}
+async function reuseResult(im: ImageRow) {
+  if (reuseBusy.value || !S.batch || !composer.value) return
+  const batch = S.batch
+  reuseBusy.value = true
+  try {
+    const snap = imageSnapshot(im)
+    const prompt = snap.rawPrompt ?? snap.finalPrompt ?? im.prompt
+    const negative = snap.rawNegative ?? snap.finalNegative ?? snap.negative ?? im.neg ?? ''
+    if (!String(prompt || '').trim()) throw new Error('快照中没有可用的正向提示词')
+    const patch: Settings = Object.fromEntries(reusableParams.filter(key => snap[key] != null).map(key => [key, snap[key]]))
+    Object.assign(patch, {
+      outW: snap.outW ?? 0, outH: snap.outH ?? 0, upMode: snap.upMode ?? 'latent',
+      pre: snap.rawPrompt == null ? '' : snap.prefix ?? snap.pre ?? '',
+      post: snap.rawPrompt == null ? '' : snap.suffix ?? snap.post ?? '',
+      injectTrigger: snap.rawPrompt != null && Boolean(snap.injectTrigger ?? snap.injectedTriggers?.length),
+      loraMode: snap.loras.length ? 'fixed' : 'none', loraFixed: snap.loras,
+      upCfg: snap.upCfg ?? snap.cfg, upSampler: snap.upSampler ?? snap.sampler,
+      upScheduler: snap.upScheduler ?? snap.scheduler,
+    })
+    const previous = (await api.scope(batch, [])).batch
+    if (S.batch !== batch || S.ws !== 'work') return
+    await api.batchOverrides(batch, patch)
+    if (S.batch !== batch || S.ws !== 'work') return
+    S.selTasks.clear()
+    S.scope = 'batch'
+    S.inspMode = 'config'
+    S.detailId = 0
+    S.handoff = null
+    await loadScope()
+    if (S.batch !== batch || S.ws !== 'work') return
+    const restore = Object.fromEntries(Object.keys(patch).map(key => [key, previous[key] ?? null]))
+    composer.value?.fillFromResult(prompt, negative, im.id, async () => {
+      await api.batchOverrides(batch, restore)
+      await loadScope()
+      reusedImage.value = 0
+    })
+    reusedImage.value = im.id
+    say('已载入作品提示词与参数，下次生成使用新种子')
+  } catch (error) {
+    say('载入作品失败：' + (error as Error).message)
+  } finally { reuseBusy.value = false }
+}
+function onResultClick(im: ImageRow, event: MouseEvent) {
+  clearTimeout(clickTimer)
+  if (event.detail === 0) void reuseResult(im)
+  else if (event.detail === 1) clickTimer = window.setTimeout(() => void reuseResult(im), 450)
+}
 function openInGallery(id: number) {
+  clearTimeout(clickTimer)
   S.galleryFocus = id
+  S.galleryFocusViewer = true
   S.ws = 'gallery'
 }
+watch(() => S.batch, () => { clearTimeout(clickTimer); reusedImage.value = 0 })
 watch(previewOpen, v => localStorage.setItem('ks_wb_preview', v ? '1' : '0'))
 
-/* 生成中定时刷新结果，完成后自动出现 */
+/* 生成中定时刷新结果；结束前后多补几次，避免最后一两张图落库晚于状态切换 */
 let tick: number | undefined
+let settle: number[] = []
+function settleRefresh() {
+  settle.forEach(window.clearTimeout)
+  settle = [300, 900, 2200, 4000].map(ms => window.setTimeout(refresh, ms))
+}
 watch(() => S.stat.mode, m => {
-  if (['running', 'paused', 'draining'].includes(m)) {
-    if (!tick) tick = window.setInterval(() => { refresh(); pullState() }, 4000)
-  } else if (tick) { clearInterval(tick); tick = undefined; refresh() }
+  if (['running', 'paused', 'draining', 'stopping'].includes(m)) {
+    if (!tick) tick = window.setInterval(refresh, 2500)
+  } else {
+    if (tick) { clearInterval(tick); tick = undefined }
+    settleRefresh()
+  }
 }, { immediate: true })
+/** 完成数变化就立刻拉一次，不等下一次轮询 */
+watch(() => S.stat.done, (n, prev) => { if (n !== prev) refresh() })
+function onVisible() { if (document.visibilityState === 'visible') refresh() }
 
 onMounted(() => {
   window.addEventListener('ks:restore-creation', restoreCreation)
   window.addEventListener('ks:wb-focus', focusPrompt as any)
+  document.addEventListener('visibilitychange', onVisible)
+  refresh()
 })
 onUnmounted(() => {
   window.removeEventListener('ks:restore-creation', restoreCreation)
   window.removeEventListener('ks:wb-focus', focusPrompt as any)
+  document.removeEventListener('visibilitychange', onVisible)
   if (tick) clearInterval(tick)
+  settle.forEach(window.clearTimeout)
+  settle = []
+  clearTimeout(clickTimer)
 })
 function focusPrompt() {
-  const ta = document.querySelector('.comp textarea.ta') as HTMLTextAreaElement | null
-  ta?.focus()
+  void composer.value?.focusPrompt()
 }
 function applyHandoff() {
   const h = S.handoff
@@ -112,31 +216,35 @@ function applyHandoff() {
 <template>
   <main class="wb">
     <header class="wbh">
-      <select class="batchsel" :value="S.batch" title="生成目标批次（批次管理在作品画廊）"
-              @change="switchBatch(+($event.target as HTMLSelectElement).value)">
-        <option v-for="b in S.batches" :key="b.id" :value="b.id">{{ b.name }}</option>
-      </select>
-      <span class="vsep"></span>
-      <button class="ghost" title="聚焦提示词编辑器" @click="focusPrompt"><Icon n="edit" :s="14" /> 自由创作</button>
-      <button class="ghost" @click="openPanel('ai')">AI 灵感抽卡</button>
-      <button class="ghost" @click="openPanel('draw')">标签超市</button>
-      <button class="ghost" @click="openPanel('recipe')">创作配方</button>
-      <button class="ghost" title="批量导入" @click="S.drawer = 'import'"><Icon n="upload" :s="14" /> 导入</button>
-      <span class="vsep"></span>
-      <button class="ghost" title="用选中作品填入" @click="composer?.useHistory()">用历史</button>
-      <button class="ghost" @click="composer?.copyPrompt()">复制</button>
-      <button class="ghost" @click="composer?.clearAll()">清空</button>
-      <button class="ghost" @click="composer?.openModal()">长文本</button>
-      <div class="grow"></div>
-      <button v-if="pending" class="ghost tiny" title="点击开始跑队列里的任务" @click="job('run')">待生成 {{ pending }}</button>
-      <button v-if="draftN" class="ghost tiny draftbtn" title="参数体检未通过的任务，去任务中心查看原因"
-              @click="S.ws = 'queue'">待修正 {{ draftN }}</button>
-      <span v-if="running" class="state live"><i></i>{{ modeLabel }} {{ progress }}%</span>
-      <button v-if="S.stat.mode !== 'paused'" :disabled="S.stat.mode !== 'running'" title="暂停" @click="job('pause')">
-        <Icon n="pause" :s="14" />
-      </button>
-      <button v-else title="继续" @click="job('resume')"><Icon n="play" :s="14" /></button>
-      <button :disabled="S.stat.mode === 'idle'" title="停止" @click="job('stop')"><Icon n="stop" :s="14" /></button>
+      <div class="create-tools">
+        <select class="batchsel" :value="S.batch" aria-label="生成目标批次" title="生成目标批次（在作品画廊管理批次）"
+                @change="selectBatch(+($event.target as HTMLSelectElement).value)">
+          <option v-if="!S.batch" :value="0" disabled>未选择批次</option>
+          <option v-for="b in S.batches.filter(b => !b.archived || b.id === S.batch)" :key="b.id" :value="b.id">{{ b.name }}</option>
+        </select>
+        <button class="ghost" @click="openPanel('ai')">AI 灵感抽卡</button>
+        <button class="ghost" @click="openPanel('draw')">标签超市</button>
+        <button class="ghost" @click="openPanel('recipe')">创作配方</button>
+      </div>
+      <div class="queue-tools" role="group" aria-label="运行控制">
+        <button class="primary tiny" :disabled="busy || !!S.stateError || running || !pending"
+                :title="pending ? `运行当前批次队列（${pending} 个待生成）` : '没有待生成任务：先写提示词，或批量导入'"
+                @click="job('run')">{{ pending ? `开始生成 ${pending}` : '开始生成' }}</button>
+        <button v-if="S.stat.mode !== 'paused'" class="ghost ic" title="暂停派发（当前这张会跑完）"
+                :disabled="busy || !!S.stateError || S.stat.mode !== 'running'" @click="job('pause')">
+          <Icon n="pause" :s="14" />
+        </button>
+        <button v-else class="ghost ic" title="继续派发" :disabled="busy || !!S.stateError" @click="job('resume')">
+          <Icon n="play" :s="14" />
+        </button>
+        <button class="ghost ic" title="停止派发（当前这张会跑完）"
+                :disabled="busy || !!S.stateError || !running" @click="job('stop')">
+          <Icon n="stop" :s="14" />
+        </button>
+        <button v-if="draftN" class="ghost tiny draftbtn" title="查看待修正任务"
+                @click="S.queueFilter = 'needs_fix'; S.ws = 'queue'">待修正 {{ draftN }}</button>
+        <span v-if="running" class="state"><i></i>{{ modeLabel }} {{ progress }}%</span>
+      </div>
     </header>
 
     <div v-if="S.handoff" class="handoff">
@@ -153,7 +261,17 @@ function applyHandoff() {
         <button class="ghost tiny" :title="previewOpen ? '折叠当前结果' : '展开当前结果'">{{ previewOpen ? '▾' : '▸' }}</button>
         <b>当前批次结果</b>
         <span class="mono dim">{{ S.images.length }} 张</span>
+        <div class="qsum" role="group" aria-label="本批任务概览">
+          <button v-for="s in stats" :key="s.k" class="qchip" :class="s.k" :disabled="!s.n"
+                  :title="s.n ? `查看「${s.label}」的任务` : `暂无${s.label}的任务`"
+                  @click.stop="gotoQueue(s.filter)">{{ s.label }} <b>{{ s.n }}</b></button>
+        </div>
         <div class="grow"></div>
+        <label v-if="previewOpen && results.length" class="rng" title="结果预览大小，只影响这里的显示" @click.stop>
+          <span class="dim">预览大小</span>
+          <input v-model.number="thumbW" type="range" min="140" max="420" step="1" aria-label="结果预览大小" />
+          <span class="mono dim">{{ thumbW }}</span>
+        </label>
         <button class="ghost tiny" @click.stop="S.ws = 'gallery'">在作品画廊查看全部 →</button>
       </div>
       <div v-show="previewOpen" class="rbody">
@@ -161,20 +279,30 @@ function applyHandoff() {
           <Viewfinder :ratio="runningTask.ratio || '2:3'" :step="P.step" :total="P.total"
                       :preview="P.preview" :label="runningTask.name" />
         </div>
-        <div class="thumbs">
-          <figure v-for="im in results" :key="im.id" class="th" @click="openInGallery(im.id)">
-            <img :src="`/api/thumb?id=${im.id}`" loading="lazy" alt="" />
+        <div class="thumbs" :class="{ big: thumbW >= 260 }" :style="thumbsStyle">
+          <figure v-for="im in results" :key="im.id" class="th"
+                  :class="{ on: reusedImage === im.id }"
+                  :style="{ '--ar': arOf(im) }"
+                  :title="`单击：按这张图的提示词与参数再出一张（换新种子）\n双击：到作品画廊看大图`"
+                  @click="onResultClick(im, $event)" @dblclick="openInGallery(im.id)"
+                  @keydown.enter.prevent="reuseResult(im)" tabindex="0">
+            <img :src="thumbSrc(im.id)" loading="lazy" decoding="async" alt="" />
             <figcaption class="mono">#{{ String(im.task_id).padStart(3, '0') }}</figcaption>
           </figure>
-          <div v-if="!results.length" class="empty">
-            还没有作品。写下提示词后点「立即生成」，结果会出现在这里；完整历史在作品画廊。
+          <div v-if="S.resultsError" class="empty" role="alert">
+            读取批次失败：{{ S.resultsError }} <button class="ghost" @click="refresh">重试</button>
+          </div>
+          <div v-else-if="S.resultsLoading && !results.length" class="empty" role="status">正在读取批次结果…</div>
+          <div v-else-if="!results.length" class="empty">
+            <template v-if="S.batch">此批次还没有作品。 <button class="ghost" @click="focusPrompt">写提示词</button></template>
+            <button v-else class="ghost" @click="S.ws = 'gallery'">前往画廊创建批次</button>
           </div>
         </div>
       </div>
     </section>
 
     <section class="editor">
-      <Composer ref="composer" hide-tools :class="{ big: true }" @inspire="onInspire" />
+      <Composer ref="composer" />
     </section>
 
     <InspirationDrawer ref="creation" @fill="onFill" />
@@ -184,15 +312,16 @@ function applyHandoff() {
 <style scoped>
 .wb{grid-row:2;display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--bg-canvas)}
 .wbh{display:flex;align-items:center;gap:2px;height:36px;padding:0 10px;background:var(--bg-surface);
-  border-bottom:1px solid var(--border-subtle);flex:0 0 auto;flex-wrap:nowrap;overflow-x:auto;white-space:nowrap}
-.wbh > *{flex-shrink:0}
+  border-bottom:1px solid var(--border-subtle);flex:0 0 auto;white-space:nowrap}
+.create-tools,.queue-tools{display:flex;align-items:center;gap:4px}
+.create-tools{flex:1;min-width:0;height:100%;overflow-x:auto;scrollbar-width:thin}
+.create-tools > *,.queue-tools{flex:none}
+.queue-tools{padding-left:6px;border-left:1px solid var(--border-subtle)}
 .ttl{font-size:12.5px;letter-spacing:.02em}
 .wchip{font-size:10.5px;color:var(--text-secondary);background:var(--bg-input);border:1px solid var(--border-subtle);
   border-radius:2px;padding:1px 6px;max-width:220px;overflow:hidden;text-overflow:ellipsis}
-.state{display:flex;align-items:center;gap:5px;font-size:11px;color:var(--text-group)}
-.state i{width:6px;height:6px;border-radius:50%;background:var(--text-group)}
-.state.live{color:var(--accent)}
-.state.live i{background:var(--accent)}
+.state{display:flex;align-items:center;gap:5px;font-size:11px;color:var(--text-primary)}
+.state i{width:6px;height:6px;border-radius:50%;background:var(--accent)}
 .wbh button{font-size:11.5px;padding:3px 8px}
 .wbh .draftbtn{color:var(--warning)}
 .wbh .batchsel{width:172px;height:24px;font-size:11.5px;padding:0 22px 0 8px;flex:none}
@@ -205,7 +334,7 @@ function applyHandoff() {
   background:var(--bg-surface);flex:0 0 auto;overflow-x:auto;white-space:nowrap}
 .entries > *{flex-shrink:0}
 .entries button{font-size:11.5px;padding:3px 9px}
-.editor{flex:0 0 auto;display:flex;flex-direction:column;padding:0 12px 8px;min-height:164px}
+.editor{flex:0 0 auto;display:flex;flex-direction:column;padding:4px 12px 8px;min-width:0}
 .editor :deep(.comp){flex:0 0 auto;min-height:0}
 .editor :deep(.comp .ta){font-size:13px;line-height:1.6}
 .results{flex:1 1 auto;border-bottom:1px solid var(--border-subtle);background:var(--bg-canvas);
@@ -213,14 +342,34 @@ function applyHandoff() {
 .results.shut{flex:0 0 auto}
 .rh{display:flex;align-items:center;gap:8px;padding:5px 12px;font-size:11.5px;cursor:pointer;flex:0 0 auto}
 .rh b{font-weight:600;color:var(--text-primary)}
+.qsum{display:flex;align-items:center;gap:4px;margin-left:2px}
+.qchip{padding:1px 6px;font-size:10.5px;line-height:16px;background:transparent;border:1px solid var(--border-subtle);
+  border-radius:3px;color:var(--text-group);box-shadow:none;flex:none}
+.qchip b{font-weight:600;color:var(--text-secondary);margin-left:2px}
+.qchip:hover:not(:disabled){border-color:var(--border-selected);color:var(--text-primary)}
+.qchip:disabled{opacity:.45;cursor:default}
+.qchip.run b{color:var(--accent)}
+.qchip.bad b{color:var(--danger)}
 .rbody{display:flex;gap:12px;padding:0 12px 12px;min-height:0;overflow:hidden;flex:1}
-.live{flex:0 0 clamp(180px,22vw,280px);max-height:min(52vh,520px)}
-.thumbs{display:flex;gap:8px;overflow-x:auto;min-width:0;padding-bottom:2px}
-.th{margin:0;flex:0 0 auto;cursor:pointer;background:var(--bg-input);box-shadow:inset 0 0 0 1px rgba(255,255,255,.06)}
-.th img{height:min(46vh,420px);width:auto;display:block;object-fit:contain}
-.th figcaption{font-size:9.5px;color:var(--text-group);padding:2px 4px;text-align:center}
+.live{flex:0 0 clamp(150px,16vw,220px);min-height:0;max-height:100%;overflow:hidden}
+.thumbs{flex:1;min-width:0;min-height:0;overflow-y:auto;display:grid;align-content:start;
+  grid-auto-rows:max-content;grid-template-columns:repeat(auto-fill,minmax(148px,1fr));
+  gap:8px;padding:0 2px 4px}
+.th{position:relative;margin:0;cursor:pointer;background:var(--bg-input);overflow:hidden;border-radius:2px;
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,.06);aspect-ratio:3/4}
+.th:focus-visible{outline:2px solid var(--text-primary);outline-offset:1px}
+.th.on{box-shadow:inset 0 0 0 1px var(--border-selected)}
+.th img{display:block;width:100%;height:100%;object-fit:cover}
+/* 放大预览时按作品真实画幅，不裁边也不留黑边 */
+.thumbs.big{align-items:start}
+.thumbs.big .th{aspect-ratio:var(--ar, 3 / 4)}
+.thumbs.big .th img{object-fit:cover}
+.th figcaption{position:absolute;left:0;right:0;bottom:0;font-size:10px;color:#e8e8ea;
+  padding:2px 5px;background:rgba(0,0,0,.55);text-align:left}
 .th:hover{box-shadow:inset 0 0 0 1px var(--border-selected)}
-.empty{font-size:11.5px;color:var(--text-group);padding:18px 4px}
+.empty{grid-column:1/-1;font-size:11.5px;color:var(--text-group);padding:18px 4px}
+.rng{display:flex;align-items:center;gap:6px;font-size:10.5px;color:var(--text-group);flex:none}
+.rng input[type=range]{width:104px;height:16px}
 .grow{flex:1}
 .dim{color:var(--text-group)}
 .ell{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:340px}

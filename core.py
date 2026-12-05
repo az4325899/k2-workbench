@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import mimetypes
 import os
 import re
@@ -34,9 +35,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 WS = os.path.dirname(HERE)
 DATA = os.path.join(HERE, "data")
 STATIC = os.path.join(HERE, "static")
-DB = os.path.join(DATA, "studio.db")
+DB = os.environ.get("STUDIO_DB") or os.path.join(DATA, "studio.db")
 COMFY = os.environ.get("COMFY_URL", "http://127.0.0.1:8188")
-OUT_ROOT = os.path.join(WS, "output")
+# ComfyUI 根目录：克隆到别的机器时用 COMFY_DIR 指定，默认沿用常见安装位置
+COMFY_ROOT = os.environ.get("COMFY_DIR") or r"E:/ai/ComfyUI"
+OUT_ROOT = os.environ.get("STUDIO_OUT_DIR") or os.path.join(WS, "output")
 # 备注/样图允许两处：工程根目录，或打包后的 legacy/data（交付包结构）
 def _pick(paths):
     for p in paths:
@@ -49,7 +52,7 @@ LORA_NOTES = _pick([os.path.join(WS, "lora_notes.json"),
                     os.path.join(WS, "legacy", "data", "lora_notes.json")])
 SAMPLES = _pick([os.path.join(WS, "lora_samples"),
                  os.path.join(WS, "legacy", "lora_samples")])
-LORA_DIR = r"E:/ai/ComfyUI/models/loras"
+LORA_DIR = os.environ.get("STUDIO_LORA_DIR") or os.path.join(COMFY_ROOT, "models", "loras")
 
 OP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -68,6 +71,12 @@ DEFAULTS = {
     "upDen": 0.42,
     "upMax": 2816,
     "upMode": "latent",      # latent=latent 放大后二次采样重绘 | direct=按放大后的尺寸直出（单阶段）
+    "upPasses": 2,           # 总采样轮次：2=基图+二阶段；3/4=在二阶段结果上继续放大重采样
+    "upPassFactor": 1.35,    # 每追加一轮的放大倍数
+    "upPassDenoise": 0.3,    # 追加轮次的重绘幅度
+    "upPassSteps": 8,        # 追加轮次的采样步数
+    "upPassMax": 4096,       # 追加后长边上限（超过则拒绝，避免 8G 显存直接爆）
+    "universalNeg": "",      # 通用反向提示词：任务自身没写反向时用它
     "pxScale": 1.0,
     "ratio": "2:3",
     "outW": 0,               # >0 且 outH>0 时直接作为最终输出尺寸，忽略比例与基图倍率
@@ -87,6 +96,7 @@ DEFAULTS = {
     "loraCore": [],             # core_aux: 必选
     "loraAux": [],              # core_aux: 随机池
     "loraExclude": [],
+    "loraGroups": [],        # 分类型随机：[{category, members[], min, max}]，只从各自成员里抽
     "loraSeed": 0,              # 0=跟随任务 seed
     "injectTrigger": False,
     "sharpen": 30,
@@ -322,6 +332,8 @@ RE_POS = re.compile(r"^(?:正向提示词|正面提示词|正向|提示词|posit
 RE_NEG = re.compile(r"^(?:反向提示词|负面提示词|负向提示词|反向|负面|negative\s*prompt|negative)\s*[:：]?\s*(.*)$", re.I)
 RE_RATIO = re.compile(r"^(?:建议比例|推荐比例|比例|画幅|尺寸比|aspect\s*ratio|aspect|ratio|--ar)\s*[:：]?\s*(.*)$", re.I)
 RE_HEAD = re.compile(r"^(?:\((\d{1,5})\)|(\d{1,5})\s*[.)、:：\-–—·•|｜）】\]]|第\s*(\d{1,5})\s*[条项章节]?\s*[：:、.\-]?|([①-⑳]))\s*(.+)$")
+# Markdown 标题：`## 001｜标题` —— 编号是名字，不是提示词正文
+RE_MD_HEAD = re.compile(r"^#{1,6}\s*(?:(\d{1,5})\s*[｜|.、:：\-–—]\s*)?(\S.*)$")
 RE_PURE_RATIO = re.compile(r"^[\d\s:：x×]{3,14}$")
 
 
@@ -391,6 +403,16 @@ def parse_prompts(text: str) -> list[dict]:
             push()
             mode = "idle"
             continue
+        mh = RE_MD_HEAD.match(t)
+        if mh and not RE_PURE_RATIO.match(t):
+            if heads == 0:
+                cur = None
+            else:
+                push()
+            heads += 1
+            cur = {"name": (mh.group(2) or "").strip(" #*"), "prompt": "", "neg": "", "ratio": ""}
+            mode = "head"
+            continue
         if RE_PURE_RATIO.match(t):
             r = norm_ratio(t)
             if r:
@@ -446,7 +468,13 @@ def parse_prompts(text: str) -> list[dict]:
             if r:
                 cur["ratio"] = r
         elif mode == "head":
-            cur["name"] += " " + t
+            if not cur["prompt"] and len(t) > 60:
+                cur["prompt"] = t
+                mode = "body"
+            else:
+                cur["name"] += " " + t
+        elif mode == "body":
+            cur["prompt"] += " " + t
         elif mode == "theme":
             pass
         else:
@@ -583,6 +611,29 @@ def fmt_ratio(w: int, h: int) -> str:
     return best
 
 
+RATIO_PRESETS = [("1:1", 1.0), ("4:5", 0.8), ("2:3", 2 / 3), ("3:4", 0.75),
+                 ("16:9", 16 / 9), ("9:16", 9 / 16), ("3:2", 1.5), ("4:3", 4 / 3)]
+
+
+def ratio_label(w: int, h: int, fallback: str = "") -> str:
+    """按真实宽高给出画幅比例；接近常用档位用档位名，否则用最简整数比。
+
+    手填 outW/outH 时原 ratio 会与实际尺寸脱节，记录与筛选必须以此为准。
+    """
+    try:
+        w, h = int(w), int(h)
+    except Exception:
+        return fallback
+    if w <= 0 or h <= 0:
+        return fallback
+    a = w / h
+    for name, v in RATIO_PRESETS:
+        if abs(a - v) <= v * 0.012:
+            return name
+    g = math.gcd(w, h)
+    return f"{w // g}:{h // g}"
+
+
 def ratio_size(ratio: str, scale: float) -> tuple[int, int]:
     try:
         a, b = [float(x) for x in str(ratio).replace("×", ":").replace("x", ":").replace("：", ":").split(":")[:2]]
@@ -606,18 +657,52 @@ def final_size(bw: int, bh: int, up: float, max_edge: int) -> tuple[int, int]:
 
 
 # ------------------------------------------------------------------ ComfyUI 客户端
+_COMFY_DOWN = {"until": 0.0, "err": ""}
+_COMFY_DOWN_SECONDS = 15
+
+
+def comfy_is_down() -> bool:
+    return _COMFY_DOWN["until"] > time.time()
+
+
+def comfy_down_reason() -> str:
+    return _COMFY_DOWN["err"] if comfy_is_down() else ""
+
+
+def comfy_probe(path: str, timeout: float = 3) -> dict:
+    """只读探测：连接层失败后短路 15 秒，避免离线时每个面板都等满超时。
+
+    写操作（提交/中断/释放）仍走 comfy()，永远真连，不受熔断影响。
+    """
+    if comfy_is_down():
+        raise RuntimeError(f"ComfyUI 未响应，{int(_COMFY_DOWN['until'] - time.time())}s 后重试")
+    try:
+        out = comfy(path, timeout=timeout)
+    except urllib.error.HTTPError:
+        raise            # 业务错误说明服务是活的
+    except Exception as e:
+        _COMFY_DOWN["until"] = time.time() + _COMFY_DOWN_SECONDS
+        _COMFY_DOWN["err"] = str(e) or e.__class__.__name__
+        raise
+    _COMFY_DOWN["until"] = 0.0
+    _COMFY_DOWN["err"] = ""
+    return out
+
+
 def comfy(path, payload=None, timeout=60, method=None):
     body = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(COMFY + path, data=body, method=method or ("POST" if body else "GET"),
                                  headers={"Content-Type": "application/json"} if body else {})
     with OP.open(req, timeout=timeout) as r:
         txt = r.read().decode()
-        return json.loads(txt) if txt.strip() else {}
+    return json.loads(txt) if txt.strip() else {}
 
 
 def comfy_alive() -> bool:
+    if comfy_is_down():
+        return False
     try:
-        comfy("/system_stats", timeout=3)
+        comfy_probe("/system_stats", timeout=3)
         return True
     except Exception:
         return False
@@ -776,12 +861,82 @@ def model_status(kind: str, name: str) -> dict:
     return {"status": "missing", "name": name}
 
 
-def comfy_models(kind: str, field: str, node: str) -> list[str]:
+MODELS_CACHE = os.path.join(DATA, "models_cache.json")
+_MODELS_MEM: dict[str, tuple[float, list[str]]] = {}
+
+
+def _models_cache_read() -> dict:
     try:
-        d = comfy(f"/object_info/{node}", timeout=8)
-        return list(d[node]["input"]["required"][field][0])
+        with open(MODELS_CACHE, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
     except Exception:
-        return []
+        return {}
+
+
+def _models_cache_write(node: str, items: list[str]):
+    try:
+        data = _models_cache_read()
+        data[node] = items
+        os.makedirs(os.path.dirname(MODELS_CACHE), exist_ok=True)
+        tmp = MODELS_CACHE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, MODELS_CACHE)
+    except Exception:
+        pass
+
+
+MODEL_DIRS = {
+    "unet": ("unet", "diffusion_models"),
+    "clip": ("clip", "text_encoders"),
+    "vae": ("vae",),
+    "lora": ("loras",),
+}
+
+
+def scan_models(kind: str) -> list[str]:
+    """按目录扫描模型文件（ComfyUI 离线时兜底，避免下拉全空）。"""
+    root = os.path.dirname(os.path.abspath(LORA_DIR))
+    out, seen = [], set()
+    for sub in MODEL_DIRS.get(kind, ()):
+        d = os.path.join(root, sub)
+        if not os.path.isdir(d):
+            continue
+        for dirpath, _dirs, files in os.walk(d):
+            for f in files:
+                if not f.lower().endswith((".safetensors", ".gguf", ".ckpt", ".pt")):
+                    continue
+                rel = os.path.relpath(os.path.join(dirpath, f), d).replace("\\", "/")
+                if rel not in seen:
+                    seen.add(rel)
+                    out.append(rel)
+    return sorted(out)
+
+
+def comfy_models(kind: str, field: str, node: str, force: bool = False) -> list[str]:
+    """模型列表。成功时始终读实时结果；连不上才依次落到失败缓存、磁盘缓存、目录扫描。
+
+    只给失败结果做短缓存，避免「ComfyUI 恢复后还拿旧列表」。
+    """
+    try:
+        d = comfy_probe(f"/object_info/{node}", timeout=3)
+        out = list(d[node]["input"]["required"][field][0])
+        _MODELS_MEM.pop(node, None)
+        _models_cache_write(node, out)
+        return out
+    except Exception:
+        hit = _MODELS_MEM.get(node)
+        if hit and not force and time.time() - hit[0] < _COMFY_DOWN_SECONDS:
+            return list(hit[1])
+        cached = _models_cache_read().get(node)
+        if isinstance(cached, list) and cached:
+            _MODELS_MEM[node] = (time.time(), cached)
+            return list(cached)
+        # 只有确认连不上（已熔断）才扫目录兜底；单纯接口异常仍返回空，避免误判模型缺失
+        out = scan_models(kind) if comfy_is_down() else []
+        _MODELS_MEM[node] = (time.time(), out)
+        return out
 
 
 # ------------------------------------------------------------------ LoRA 池与随机
@@ -799,7 +954,7 @@ def lora_lib(force: bool = False) -> list[str]:
         return list(_LIB_CACHE["v"])
     out = []
     try:
-        out = comfy_models("lora", "lora_name", "LoraLoaderModelOnly")
+        out = comfy_models("lora", "lora_name", "LoraLoaderModelOnly", force=force)
     except Exception:
         out = []
     if not out:
@@ -1028,6 +1183,13 @@ def build_pool(s: dict, lib: list[str], nt: dict) -> list[str]:
     if mode == "category":
         cat = s.get("loraCategory") or "官方风格"
         return [n for n in ok if lora_category(n, (nt or {}).get(n)) == cat]
+    if mode == "groups":
+        names = []
+        for g in (s.get("loraGroups") or []):
+            for n in (g.get("members") or []):
+                if n in ok and n not in names:
+                    names.append(n)
+        return names
     if mode == "workflow":
         return [l["name"] for l in (s.get("loraFixed") or [])
                 if l.get("name") in ok and l.get("on") is not False]
@@ -1056,6 +1218,10 @@ def lora_pool_diag(s: dict, lib: list[str], nt: dict) -> str:
         return f"自定义池 {len(miss)}/{len(picks)} 个不兼容或被禁用，本张不会挂 LoRA"
     if pm == "category":
         return f"分类「{s.get('loraCategory')}」没有兼容且启用的 LoRA，本张不会挂 LoRA"
+    if pm == "groups":
+        if not (s.get("loraGroups") or []):
+            return "分类型随机还没配置分组，本张不会挂 LoRA"
+        return "分类型随机的分组里没有兼容且启用的 LoRA，本张不会挂 LoRA"
     return "没有兼容且启用的 LoRA，本张不会挂 LoRA"
 
 
@@ -1073,6 +1239,54 @@ def mulberry32(a: int):
     return rnd
 
 
+def resolve_group_loras(s: dict, seed: int, idx: int, lib: list[str], nt: dict) -> list[dict]:
+    """分类型随机：每个分组只从自己的成员里抽 min–max 个，再合并。
+
+    同一 seed/idx 结果固定；分组之间互不串池，禁用/不兼容/已抽中的自动跳过。
+    """
+    groups = [g for g in (s.get("loraGroups") or []) if isinstance(g, dict)]
+    ok, _bad = compatible_loras(lib, nt, s.get("unet"))
+    ok_set = set(ok)
+    disabled = set(s.get("loraExclude") or []) | set(s.get("loraDisabled") or [])
+    rs = int(s.get("loraSeed") or 0) or seed
+    rnd = mulberry32((rs ^ ((idx + 1) * 2654435761)) & 0xFFFFFFFF)
+    wmin, wmax = sorted([float(s.get("loraWMin", 0.3)), float(s.get("loraWMax", 0.85))])
+    clip_from_fixed = {l["name"]: float(l.get("clipWeight") or 0)
+                       for l in (s.get("loraFixed") or []) if l.get("name")}
+    out: list[dict] = []
+    seen: set[str] = set()
+    for g in groups:
+        members = [n for n in (g.get("members") or [])
+                   if n and n not in seen and n not in disabled and n in ok_set]
+        if not members:
+            continue
+        try:
+            lo = max(0, int(g.get("min", 1)))
+            hi = max(0, int(g.get("max", lo)))
+        except Exception:
+            lo, hi = 1, 1
+        if hi < lo:
+            lo, hi = hi, lo
+        k = min(len(members), lo + int(rnd() * (hi - lo + 1)))
+        arr = list(members)
+        for i in range(len(arr) - 1, 0, -1):
+            j = int(rnd() * (i + 1))
+            arr[i], arr[j] = arr[j], arr[i]
+        for n in arr[:k]:
+            w = round((wmin + rnd() * (wmax - wmin)) * 20) / 20
+            out.append({"name": n, "weight": max(0.05, round(w, 2)),
+                        "clipWeight": clip_from_fixed.get(n, 0.0)})
+            seen.add(n)
+    cap = float(s.get("loraWSumMax") or 0)
+    if cap > 0 and len(out) > 1:
+        total = sum(x["weight"] for x in out)
+        if total > cap:
+            r = cap / total
+            for x in out:
+                x["weight"] = max(0.05, round(x["weight"] * r, 2))
+    return out
+
+
 def resolve_loras(s: dict, seed: int, idx: int, lib: list[str], nt: dict) -> list[dict]:
     """返回 [{name, weight, clipWeight}]；随机逻辑与前端一致，保证可复现。"""
     mode = s.get("loraMode") or "random"
@@ -1084,6 +1298,8 @@ def resolve_loras(s: dict, seed: int, idx: int, lib: list[str], nt: dict) -> lis
     if mode == "fixed":
         return [{"name": l["name"], "weight": round(float(l.get("weight", 1.0)), 2),
                  "clipWeight": round(float(l.get("clipWeight") or 0), 3)} for l in fixed]
+    if mode in ("random", "custom_pool") and str(s.get("loraPool") or "") == "groups":
+        return resolve_group_loras(s, seed, idx, lib, nt)
 
     core = ([l for l in (s.get("loraCore") or []) if l.get("name") and l.get("on") is not False]
             if mode == "core_aux" else [])
@@ -1172,10 +1388,49 @@ def build_workflow(snap: dict, prompt: str, neg: str, seed: int, w: int, h: int,
     g["7"]["inputs"]["model"] = mo
 
     up = 0.0 if direct else float(snap.get("up") or 1)
+    plan = pass_plan(snap)
+    nid = 60
+
+    def add(cls: str, inputs: dict):
+        nonlocal nid
+        sid = str(nid)
+        nid += 1
+        g[sid] = {"class_type": cls, "inputs": inputs}
+        return [sid, 0]
+
+    init_name = str(snap.get("initImage") or "")
+    if init_name:
+        # 图生图续采样：从已有图片开始，每轮「latent 放大 + 重采样」直到目标轮次
+        pixels = add("LoadImage", {"image": init_name})
+        for i in range(max(1, plan["extra"] or 1)):
+            latent = add("VAEEncode", {"pixels": pixels, "vae": ["3", 0]})
+            latent = add("LatentUpscaleBy", {"samples": latent, "upscale_method": "nearest-exact",
+                                             "scale_by": plan["factor"]})
+            ks = add("KSampler", {
+                "model": mo, "positive": ["4", 0], "negative": ["5", 0], "latent_image": latent,
+                "seed": seed + i * 17, "steps": plan["steps"],
+                "cfg": float(snap.get("cfg", 1.0)),
+                "sampler_name": snap.get("upSampler") or snap.get("sampler", "euler"),
+                "scheduler": snap.get("upScheduler") or snap.get("scheduler", "simple"),
+                "denoise": plan["denoise"]})
+            pixels = add("VAEDecodeTiled", {"samples": ks, "vae": ["3", 0], "tile_size": 512,
+                                            "overlap": 64, "temporal_size": 64, "temporal_overlap": 8})
+        # 续采样不经过文生图起点，去掉空白 latent 与首轮采样，避免留下无用节点
+        for dead in ("6", "7", "8"):
+            g.pop(dead, None)
+        g["9"]["inputs"]["images"] = pixels
+        return g
+
+    head = ["8", 0]
     if up > 1:
-        g["12"] = {"class_type": "LatentUpscaleBy", "inputs": {
-            "samples": ["7", 0], "upscale_method": "nearest-exact",
-            "scale_by": max(fw / max(w, 1), fh / max(h, 1))}}
+        if snap.get("importOutputEdge") or snap.get("importNativeEdge"):
+            g["12"] = {"class_type": "LatentUpscale", "inputs": {
+                "samples": ["7", 0], "upscale_method": "nearest-exact",
+                "width": fw, "height": fh, "crop": "disabled"}}
+        else:
+            g["12"] = {"class_type": "LatentUpscaleBy", "inputs": {
+                "samples": ["7", 0], "upscale_method": "nearest-exact",
+                "scale_by": max(fw / max(w, 1), fh / max(h, 1))}}
         g["13"] = {"class_type": "KSampler", "inputs": {
             "model": mo, "positive": ["4", 0], "negative": ["5", 0], "latent_image": ["12", 0],
             "seed": seed + 11, "steps": int(snap.get("upSteps", 8)),
@@ -1186,7 +1441,21 @@ def build_workflow(snap: dict, prompt: str, neg: str, seed: int, w: int, h: int,
         g["14"] = {"class_type": "VAEDecodeTiled", "inputs": {"samples": ["13", 0], "vae": ["3", 0],
                                                              "tile_size": 512, "overlap": 64,
                                                              "temporal_size": 64, "temporal_overlap": 8}}
-        g["9"]["inputs"]["images"] = ["14", 0]
+        head = ["14", 0]
+    for i in range(plan["extra"]):
+        latent = add("VAEEncode", {"pixels": head, "vae": ["3", 0]})
+        latent = add("LatentUpscaleBy", {"samples": latent, "upscale_method": "nearest-exact",
+                                        "scale_by": plan["factor"]})
+        ks = add("KSampler", {
+            "model": mo, "positive": ["4", 0], "negative": ["5", 0], "latent_image": latent,
+            "seed": seed + 31 + i * 17, "steps": plan["steps"],
+            "cfg": float(snap.get("cfg", 1.0)),
+            "sampler_name": snap.get("upSampler") or snap.get("sampler", "euler"),
+            "scheduler": snap.get("upScheduler") or snap.get("scheduler", "simple"),
+            "denoise": plan["denoise"]})
+        head = add("VAEDecodeTiled", {"samples": ks, "vae": ["3", 0], "tile_size": 512, "overlap": 64,
+                                     "temporal_size": 64, "temporal_overlap": 8})
+    g["9"]["inputs"]["images"] = head
     return g
 
 
@@ -1289,6 +1558,78 @@ def validate_upscale(s: dict) -> list[str]:
     return errs
 
 
+def pass_plan(s: dict) -> dict:
+    """追加采样规划：总轮次 2–4 → 额外轮次 0–2，并给出每轮的倍数与重绘参数。"""
+    try:
+        total = int(s.get("upPasses") or 2)
+    except Exception:
+        total = 2
+    total = max(2, min(4, total))
+    try:
+        factor = float(s.get("upPassFactor") or 1.35)
+    except Exception:
+        factor = 1.35
+    factor = min(2.0, max(1.05, factor))
+    try:
+        denoise = float(s.get("upPassDenoise") if s.get("upPassDenoise") is not None else 0.3)
+    except Exception:
+        denoise = 0.3
+    denoise = min(0.9, max(0.05, denoise))
+    try:
+        steps = int(s.get("upPassSteps") or 8)
+    except Exception:
+        steps = 8
+    return {"total": total, "extra": total - 2, "factor": factor,
+            "denoise": denoise, "steps": max(MIN_UP_STEPS, min(40, steps))}
+
+
+def pass_final_size(s: dict, w: int, h: int) -> tuple[int, int]:
+    """把追加轮次算进最终尺寸（8 对齐），超过长边上限则拒绝而不是悄悄缩水。"""
+    plan = pass_plan(s)
+    if not plan["extra"]:
+        return w, h
+    fw = round(w * plan["factor"] ** plan["extra"])
+    fh = round(h * plan["factor"] ** plan["extra"])
+    fw, fh = max(8, round(fw / 8) * 8), max(8, round(fh / 8) * 8)
+    try:
+        cap = int(s.get("upPassMax") or 4096)
+    except Exception:
+        cap = 4096
+    if max(fw, fh) > cap:
+        raise ValueError(f"追加 {plan['extra']} 轮后长边 {max(fw, fh)}px 超过上限 {cap}px："
+                         f"调小每轮倍数或轮次，或在设置里提高上限")
+    return fw, fh
+
+
+def stage_input_image(path: str) -> str:
+    """把本地图片放进 ComfyUI 的 input 目录，返回 LoadImage 用的文件名。
+
+    只做复制，不改动原图；文件名带来源标记，便于在 ComfyUI 里辨认和清理。
+    """
+    if not path or not os.path.isfile(path):
+        raise ValueError("源图不存在，无法继续采样")
+    base = os.path.dirname(os.path.dirname(os.path.abspath(LORA_DIR)))
+    target = os.path.join(base, "input")
+    os.makedirs(target, exist_ok=True)
+    ext = os.path.splitext(path)[1].lower() or ".png"
+    if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+        ext = ".png"
+    name = f"studio_up_{int(time.time() * 1000)}_{abs(hash(path)) % 10000}{ext}"
+    shutil.copyfile(path, os.path.join(target, name))
+    return name
+
+
+def size_at_long_edge(ratio: str, edge: int) -> tuple[int, int]:
+    try:
+        w, h = (float(x) for x in ratio.replace("×", ":").replace("x", ":").replace("：", ":").split(":", 1))
+        if min(w, h) <= 0 or not all(map(math.isfinite, (w, h))):
+            raise ValueError
+    except ValueError:
+        w, h = 2, 3
+    scale = edge / max(w, h)
+    return max(64, round(w * scale / 8) * 8), max(64, round(h * scale / 8) * 8)
+
+
 def plan_output_size(eff: dict, ratio: str) -> tuple[int, int, int, int]:
     """决定基图与最终尺寸。
 
@@ -1303,8 +1644,24 @@ def plan_output_size(eff: dict, ratio: str) -> tuple[int, int, int, int]:
         if direct:
             return fw, fh, fw, fh
         return (max(8, round(fw / up / 8) * 8), max(8, round(fh / up / 8) * 8), fw, fh)
-    bw, bh = ratio_size(ratio, float(eff.get("pxScale") or 1))
+    native_edge = int(eff.get("importNativeEdge") or 0)
+    output_edge = int(eff.get("importOutputEdge") or 0)
+    if native_edge:
+        bw, bh = size_at_long_edge(ratio, native_edge)
+    else:
+        bw, bh = ratio_size(ratio, float(eff.get("pxScale") or 1))
+    if output_edge:
+        fw, fh = size_at_long_edge(ratio, output_edge)
+        if direct:
+            return fw, fh, fw, fh
+        if bw >= fw or bh >= fh:
+            raise ValueError("首采尺寸必须小于固定输出尺寸，请调小原生分辨率")
+        return bw, bh, fw, fh
+    if native_edge and direct:
+        return bw, bh, bw, bh
     fw, fh = final_size(bw, bh, up, int(eff.get("upMax") or 2816))
+    if native_edge and up > 1 and (fw <= bw or fh <= bh):
+        raise ValueError("二采尺寸上限不足，请调小原生分辨率或提高放大长边上限")
     return bw, bh, fw, fh
 
 
@@ -1320,7 +1677,21 @@ def freeze_plan(row: dict, eff: dict, lib: list, nt: dict) -> tuple[dict, str]:
     seed = int(row.get("seed") or 0) or (int(time.time() * 1000) % 2_000_000_000)
     loras = resolve_loras(eff, seed, int(row.get("idx") or 0), lib, nt)
     ratio = row.get("ratio") or "2:3"
-    bw, bh, fw, fh = plan_output_size(eff, ratio)
+    init_image = str(eff.get("initImage") or "")
+    if init_image:
+        # 续采样：尺寸来自源图，不再按比例推导
+        try:
+            bw, bh = int(eff.get("srcW") or 0), int(eff.get("srcH") or 0)
+        except Exception:
+            bw = bh = 0
+        if bw < 64 or bh < 64:
+            raise ValueError("续采样缺少源图尺寸，请从作品图重新发起")
+        sw, sh = bw, bh
+    else:
+        bw, bh, sw, sh = plan_output_size(eff, ratio)
+    fw, fh = pass_final_size(eff, sw, sh)
+    # 手填 outW/outH 时，记录里的比例必须是真实画幅，不能沿用旧档位
+    ratio = ratio_label(fw, fh, ratio)
 
     # 提示词分字段保存：原始 → 注入触发词 → 加前后缀 → 最终提交
     raw_prompt = row.get("prompt") or ""
@@ -1335,19 +1706,19 @@ def freeze_plan(row: dict, eff: dict, lib: list, nt: dict) -> tuple[dict, str]:
         if triggers:
             injected = ", ".join(triggers) + ", " + raw_prompt
     pos = ", ".join([x for x in [prefix_s, injected, suffix_s] if x])
-    neg = raw_neg or DEFAULT_NEG
+    neg = raw_neg or str(eff.get("universalNeg") or "").strip() or DEFAULT_NEG
 
     snap = dict(eff)
     snap.update({
         "loras": loras, "seed": seed,
-        "bw": bw, "bh": bh, "fw": fw, "fh": fh,
+        "bw": bw, "bh": bh, "stage2w": sw, "stage2h": sh, "fw": fw, "fh": fh,
         "ratio": ratio,
         "rawPrompt": raw_prompt, "rawNegative": raw_neg,
         "prefix": prefix_s, "suffix": suffix_s, "injectedTriggers": triggers,
         "finalPrompt": pos, "finalNegative": neg, "negative": neg,
         "frozen_at": now(), "snapshot_version": 3,
     })
-    wf = build_workflow(snap, pos, neg, seed, bw, bh, fw, fh, loras,
+    wf = build_workflow(snap, pos, neg, seed, bw, bh, sw, sh, loras,
                         f"studio/{safe_name(row.get('name') or 'task')}")
     snap["workflow"] = wf
     cfg_hash = sha(json.dumps([pos, neg, seed, bw, bh, fw, fh, loras, eff.get("unet"),
@@ -1380,10 +1751,11 @@ def freeze_batch(batch_id: int, task_ids=None, force: bool = False) -> dict:
             continue
         eff = effective_settings(batch_id, r)
         snap, cfg_hash = freeze_plan(r, eff, lib, nt)
-        updates.append((json.dumps(snap, ensure_ascii=False), cfg_hash, snap['seed'], snap['fw'], snap['fh'], r['id']))
+        updates.append((json.dumps(snap, ensure_ascii=False), cfg_hash, snap['seed'], snap['fw'], snap['fh'],
+                        snap['ratio'], r['id']))
 
     if updates:
-        DB.many("UPDATE tasks SET snapshot=?, cfg_hash=?, seed=?, w=?, h=? WHERE id=?", updates)
+        DB.many("UPDATE tasks SET snapshot=?, cfg_hash=?, seed=?, w=?, h=?, ratio=? WHERE id=?", updates)
     return {"frozen": len(updates), "skipped": skipped}
 
 
@@ -1396,6 +1768,7 @@ class Scheduler:
         self.cancel_pid = ""        # 用户要求取消的当前 prompt
         self.scope_ids = None
         self.switch_to = None       # 仅执行这些任务（None=整批）
+        self.run_kind = ""          # batch | matrix
         self.current_task = 0
         self.current_prompt = ""
         self.t0 = 0
@@ -1443,7 +1816,7 @@ class Scheduler:
         eta = (elapsed / fin * (total - fin)) if fin and total > fin else 0
         vram = {}
         try:
-            st = comfy("/system_stats", timeout=3)
+            st = comfy_probe("/system_stats", timeout=3)
             for d in st.get("devices", []):
                 vram = {"total": round(d.get("vram_total", 0) / 1024 / 1024),
                         "free": round(d.get("vram_free", 0) / 1024 / 1024)}
@@ -1483,11 +1856,13 @@ class Scheduler:
         self.broadcast({"type": "state"})
         return {"ok": True, "switching": ids, "note": f"当前任务完成后切换到选中的 {len(ids)} 个任务"}
 
-    def run_batch(self, batch_id: int, task_ids=None, mode: str = "append"):
+    def run_batch(self, batch_id: int, task_ids=None, mode: str = "append", kind: str = "batch"):
         with self.lock:
             alive = bool(self.thread and self.thread.is_alive()
                          and self.mode in ("running", "paused", "draining"))
             if alive:
+                if self.run_kind == "matrix" and kind != "matrix":
+                    return {"ok": False, "error": "矩阵正在生成中，请在矩阵完成后再执行普通队列"}
                 # switch：切换派发范围（当前任务照常跑完并保存，之后只跑选中任务）
                 if task_ids and mode == "switch":
                     return self.switch_scope(task_ids)
@@ -1545,6 +1920,7 @@ class Scheduler:
                 pass
             self.running_batch = batch_id
             self.scope_ids = sorted({int(x) for x in task_ids}) if task_ids else None
+            self.run_kind = kind or "batch"
             self.mode = "running"
             self.cancel_pid = ""
             self.t0 = time.time()
@@ -1641,6 +2017,81 @@ class Scheduler:
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
+    def remove_from_scope(self, task_ids):
+        """从当前派发范围剔除任务；若原范围被清空保留空列表，不退回整批。"""
+        drop = {int(x) for x in (task_ids or [])}
+        if not drop:
+            return
+        with self.lock:
+            if self.scope_ids is not None:
+                self.scope_ids = [x for x in self.scope_ids if x not in drop]
+            if self.switch_to is not None:
+                self.switch_to = [x for x in self.switch_to if x not in drop]
+
+    def cancel_tasks(self, task_ids, batch_id=None):
+        """按归属精确取消指定任务：本地等待/草稿直接取消，已提交/运行中需核验 client_id 与 ComfyUI 队列。"""
+        ids = list(dict.fromkeys(int(x) for x in (task_ids or [])))
+        if not ids:
+            return {"ok": False, "cancelled": [], "failed": [], "error": "未指定任务"}
+        marks = ",".join("?" * len(ids))
+        rows = DB.q(f"SELECT id,batch_id,status,prompt_id,client_id FROM tasks WHERE id IN ({marks})", tuple(ids))
+        by_id = {row["id"]: row for row in rows}
+        cancelled, failed = [], []
+        stop_after_current = False
+        for tid in ids:
+            row = by_id.get(tid)
+            if not row or (batch_id is not None and row["batch_id"] != batch_id):
+                failed.append({"id": tid, "error": "任务不存在或不属于当前批次"})
+                continue
+            st = row["status"]
+            if st in ("pending", "draft"):
+                self.remove_from_scope([tid])
+                DB.x("UPDATE tasks SET status='cancelled', error='用户取消' WHERE id=? AND status IN ('pending','draft')", (tid,))
+                self.broadcast({"type": "task", "id": tid, "status": "cancelled"})
+                cancelled.append(tid)
+            elif st in ("running", "submitted"):
+                pid = row.get("prompt_id") or ""
+                cid = row.get("client_id") or ""
+                if cid and cid != CLIENT_ID:
+                    failed.append({"id": tid, "error": "任务归属其他客户端，禁止越权取消"})
+                    continue
+                if tid == self.current_task or (pid and pid == self.current_prompt):
+                    res = self.cancel_current()
+                    if res.get("ok"):
+                        stop_after_current = True
+                        cancelled.append(tid)
+                    else:
+                        failed.append({"id": tid, "error": res.get("error") or res.get("note") or "中断失败"})
+                elif pid and st == "submitted":
+                    try:
+                        q = comfy("/queue", timeout=5)
+                        pend_pids = {it[1] for it in (q.get("queue_pending") or [])}
+                        if pid in pend_pids:
+                            comfy("/queue", {"delete": [pid]}, timeout=5)
+                            q2 = comfy("/queue", timeout=5)
+                            left = {it[1] for it in (q2.get("queue_pending") or [])} | {it[1] for it in (q2.get("queue_running") or [])}
+                            if pid in left:
+                                failed.append({"id": tid, "error": "ComfyUI 队列中仍存在该任务，未取消"})
+                                continue
+                        DB.x("UPDATE tasks SET status='cancelled', error='用户取消排队' WHERE id=?", (tid,))
+                        self.broadcast({"type": "task", "id": tid, "status": "cancelled"})
+                        cancelled.append(tid)
+                    except Exception as e:
+                        failed.append({"id": tid, "error": f"队列核验失败：{e}"})
+                else:
+                    failed.append({"id": tid, "error": "缺少运行归属信息，请通过停止/对账确认"})
+            elif st == "cancelled":
+                failed.append({"id": tid, "error": "任务已处于取消状态"})
+            else:
+                failed.append({"id": tid, "error": f"当前状态（{st}）不支持取消"})
+        if stop_after_current:
+            self.stop_dispatch()
+        if cancelled:
+            self.broadcast({"type": "state"})
+        return {"ok": bool(cancelled) and not failed, "cancelled": cancelled, "failed": failed,
+                "stoppedDispatch": stop_after_current,
+                "error": failed[0]["error"] if failed and not cancelled else ""}
+
     # ---- 主循环
     def _loop(self, batch_id: int, scope_ids=None):
         """scope_ids 非空时只执行这些任务（选中生成），运行中可被 run_batch 追加扩展。"""
@@ -1659,16 +2110,19 @@ class Scheduler:
                 max_retry = int(DB.get_settings().get("maxRetry", 2))
                 # 已耗尽重试的任务不参与自动派发（P0-1：避免死循环）
                 with self.lock:
-                    if self.switch_to:
+                    if self.switch_to is not None:
                         self.scope_ids = sorted(self.switch_to)
                         self.switch_to = None
-                    scope = set(self.scope_ids) if self.scope_ids else None
-                if scope:
-                    qs = ",".join("?" * len(scope))
-                    row = DB.q(
-                        f"SELECT * FROM tasks WHERE id IN ({qs}) AND status IN ('pending','failed','interrupted') "
-                        f"AND COALESCE(attempts, 0) < ? ORDER BY idx LIMIT 1",
-                        (*scope, max(1, max_retry)), one=True)
+                    scope = set(self.scope_ids) if self.scope_ids is not None else None
+                if scope is not None:
+                    if not scope:
+                        row = None
+                    else:
+                        qs = ",".join("?" * len(scope))
+                        row = DB.q(
+                            f"SELECT * FROM tasks WHERE id IN ({qs}) AND status IN ('pending','failed','interrupted') "
+                            f"AND COALESCE(attempts, 0) < ? ORDER BY idx LIMIT 1",
+                            (*scope, max(1, max_retry)), one=True)
                 else:
                     row = DB.q(
                         "SELECT * FROM tasks WHERE batch_id=? AND status IN ('pending','failed','interrupted') "
@@ -1683,6 +2137,7 @@ class Scheduler:
                         with self.lock:
                             if self.mode != "paused":
                                 self.mode = "idle"
+                                self.run_kind = ""
                         break
                     time.sleep(0.2)
                     continue
@@ -1715,6 +2170,7 @@ class Scheduler:
             with self.lock:
                 if self.mode != "paused":
                     self.mode = "idle"
+                    self.run_kind = ""
                 self.current_task = 0
                 self.current_prompt = ""
                 self.cancel_pid = ""
@@ -1781,7 +2237,9 @@ class Scheduler:
         pos, neg = snap.get("finalPrompt") or row["prompt"], snap.get("negative") or row["neg"]
         wf = snap.get("workflow") or build_workflow(snap, pos, neg, seed,
                                                    int(snap.get("bw") or 512), int(snap.get("bh") or 512),
-                                                   fw, fh, loras, f"studio/{safe_name(row['name'])}")
+                                                   int(snap.get("stage2w") or fw),
+                                                   int(snap.get("stage2h") or fh),
+                                                   loras, f"studio/{safe_name(row['name'])}")
 
         # P0-3：提交前先落库（submitting + attempt + 工作流），再发 HTTP
         self.current_task = tid
@@ -2124,8 +2582,8 @@ class Scheduler:
             with Image.open(dst) as im0:
                 rw, rh = im0.size
                 thumb = im0.convert("RGB")
-                thumb.thumbnail((640, 640), Image.LANCZOS)
-                thumb.save(tpath, quality=85, optimize=True)
+                thumb.thumbnail((960, 960), Image.LANCZOS)
+                thumb.save(tpath, quality=88, optimize=True)
         except Exception as e:
             print("[thumb]", e, flush=True)
 
@@ -2185,7 +2643,7 @@ class Scheduler:
         if not rows:
             return {"tasks": 0, "resaved": 0, "recovered": 0}
         try:
-            q = comfy("/queue", timeout=6)
+            q = comfy_probe("/queue", timeout=4)
             running = {it[1] for it in (q.get("queue_running") or [])}
             pending = {it[1] for it in (q.get("queue_pending") or [])}
         except Exception:
@@ -2210,7 +2668,7 @@ class Scheduler:
                 recovered += 1
                 continue
             try:
-                h = comfy(f"/history/{pid}", timeout=8)
+                h = comfy_probe(f"/history/{pid}", timeout=4)
             except Exception:
                 DB.x("UPDATE tasks SET status='recovery_required', recovery_reason=? WHERE id=?",
                      ("查历史失败", r["id"]))

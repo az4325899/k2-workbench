@@ -79,10 +79,19 @@ const cur = computed(() => props.images[idx.value])
 const other = computed(() => props.images[(idx.value + 1) % Math.max(1, props.images.length)])
 const bgColor = computed(() => ({ black: '#0B0B0C', gray: '#17181B', mid: '#3A3C40' }[bg.value]))
 
-function go(d: number) {
-  idx.value = (idx.value + d + props.images.length) % props.images.length
+function selectImage(index: number) {
+  idx.value = index
   zoom.value = 1; panX.value = 0; panY.value = 0
 }
+function go(d: number) {
+  if (props.images.length < 2) return
+  selectImage((idx.value + d + props.images.length) % props.images.length)
+}
+
+const strip = ref<HTMLElement>()
+watch([strip, idx], () => {
+  strip.value?.querySelector('[aria-current="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+}, { flush: 'post' })
 function onWheel(e: WheelEvent) {
   e.preventDefault()
   zoom.value = Math.min(6, Math.max(0.4, zoom.value * (e.deltaY < 0 ? 1.1 : 0.9)))
@@ -111,8 +120,10 @@ function startSplit(e: PointerEvent) {
 }
 function key(e: KeyboardEvent) {
   if (e.key === 'Escape') { compare.value ? (compare.value = false) : emit('close') }
-  if (e.key === 'ArrowLeft') go(-1)
-  if (e.key === 'ArrowRight') go(1)
+  if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+    e.preventDefault()
+    go(e.key === 'ArrowLeft' ? -1 : 1)
+  }
   if (e.key.toLowerCase() === 'c') compare.value = !compare.value
   if (e.key.toLowerCase() === 'd') toggleDiff()
   if (e.key.toLowerCase() === 'b') bg.value = bg.value === 'black' ? 'gray' : bg.value === 'gray' ? 'mid' : 'black'
@@ -123,11 +134,12 @@ watch(() => props.start, v => { idx.value = v })
 </script>
 
 <template>
-  <div class="vw" :style="{ background: bgColor }">
+  <div class="vw" :class="{ 'with-diff': showDiff }" :style="{ background: bgColor }">
     <header>
       <span class="mono">{{ idx + 1 }} / {{ images.length }}</span>
       <span class="mono" v-if="cur">{{ cur.w }}×{{ cur.h }} · S:{{ cur.seed }}</span>
       <div class="grow"></div>
+      <slot v-if="cur" name="review" :image="cur" />
       <button class="ghost" :class="{ on: compare }" title="A/B 对比 (C)" @click="compare = !compare">A/B</button>
       <button class="ghost" :class="{ on: showDiff }" title="参数差异 (D)" @click="toggleDiff">差异</button>
       <button class="ghost" title="移入回收站 (Delete)" @click="delCur">删除</button>
@@ -153,10 +165,14 @@ watch(() => props.start, v => { idx.value = v })
         <span class="tag b">B · #{{ other?.id }}</span>
       </div>
 
-      <div class="nav">
-        <button class="ghost" @click="go(-1)">←</button>
-        <button class="ghost" @click="go(1)">→</button>
-      </div>
+      <template v-if="images.length > 1">
+        <button class="nav nav-prev" type="button" aria-label="上一张" title="上一张（←）" @click="go(-1)">
+          <Icon n="chevron-left" :s="22" />
+        </button>
+        <button class="nav nav-next" type="button" aria-label="下一张" title="下一张（→）" @click="go(1)">
+          <Icon n="chevron-right" :s="22" />
+        </button>
+      </template>
     </div>
 
     <aside v-if="showDiff" class="diff scroll">
@@ -180,34 +196,41 @@ watch(() => props.start, v => { idx.value = v })
       </div>
     </aside>
 
-    <footer class="strip">
-      <img v-for="(im, i) in images" :key="im.id" :src="`/api/thumb?id=${im.id}`" alt=""
-           :class="{ on: i === idx }" @click="idx = i; zoom = 1; panX = 0; panY = 0" />
+    <footer v-if="images.length > 1" ref="strip" class="strip" aria-label="作品缩略图">
+      <button v-for="(im, i) in images" :key="im.id" type="button"
+              :aria-label="`第 ${i + 1} 张作品`" :aria-current="i === idx ? 'true' : undefined"
+              @click="selectImage(i)">
+        <img :src="`/api/thumb?id=${im.id}`" loading="lazy" decoding="async" alt="" />
+      </button>
     </footer>
   </div>
 </template>
 
 <style scoped>
-.vw{position:fixed;inset:0;z-index:80;display:grid;grid-template-rows:40px minmax(0,1fr) 74px;
-  grid-template-columns:minmax(0,1fr);
-  transition:background var(--dur) var(--ease)}
-header{display:flex;align-items:center;gap:10px;padding:0 12px;background:rgba(12,12,14,.86);
-  border-bottom:1px solid var(--border-subtle);backdrop-filter:blur(6px)}
+.vw{position:fixed;inset:0;z-index:80;display:grid;grid-template-rows:auto minmax(0,1fr) auto;
+  grid-template-columns:minmax(0,1fr);transition:background var(--dur) var(--ease)}
+.vw.with-diff{grid-template-columns:minmax(0,1fr) min(320px,36vw)}
+header{grid-column:1/-1;display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;min-height:40px;
+  padding:3px 12px;background:#121315;border-bottom:1px solid var(--border-subtle)}
 header .mono{color:var(--text-mono)}
 header button.on{background:var(--bg-selected);color:var(--text-primary)}
 .stage{position:relative;display:flex;align-items:center;justify-content:center;overflow:hidden}
-.single img{max-width:92vw;max-height:calc(100vh - 130px);display:block;user-select:none}
-.ab{position:relative;width:min(92vw,1500px);height:calc(100vh - 140px);overflow:hidden;cursor:ew-resize}
+.single{position:absolute;inset:6px 56px;display:flex;align-items:center;justify-content:center}
+.single img{max-width:100%;max-height:100%;display:block;user-select:none}
+.ab{position:relative;width:min(calc(100% - 112px),1500px);height:calc(100% - 12px);overflow:hidden;cursor:ew-resize}
 .ab img{position:absolute;inset:0;margin:auto;max-width:100%;max-height:100%;object-fit:contain}
 .ab .b{clip-path:inset(0 0 0 50%)}
 .divider{position:absolute;top:0;bottom:0;width:1px;background:var(--accent);box-shadow:0 0 6px #d2f57866}
 .tag{position:absolute;top:8px;font-size:10.5px;color:#fff;background:#000000a8;padding:1px 6px;border-radius:3px}
 .tag.a{left:8px}
 .tag.b{right:8px}
-.nav{position:absolute;bottom:10px;display:flex;gap:8px;opacity:.5;transition:opacity var(--dur) var(--ease)}
-.stage:hover .nav{opacity:1}
-.diff{position:absolute;right:0;top:40px;bottom:74px;width:320px;overflow:auto;z-index:5;
-  background:rgba(14,14,16,.94);border-left:1px solid var(--border-subtle);padding:10px 12px;backdrop-filter:blur(8px)}
+.nav{position:absolute;top:50%;transform:translateY(-50%);display:grid;place-items:center;
+  width:42px;height:64px;padding:0;border:1px solid rgba(255,255,255,.12);border-radius:6px;
+  background:#18191C;color:#E4E5E7}
+.nav:hover,.nav:focus-visible{background:#303237;color:#FFF}
+.nav-prev{left:8px}
+.nav-next{right:8px}
+.diff{min-width:0;overflow:auto;background:#121315;border-left:1px solid var(--border-subtle);padding:10px 12px}
 .diff h5{margin:10px 0 6px;font-size:11px;color:var(--text-group);letter-spacing:.06em;text-transform:uppercase}
 .drow{display:grid;grid-template-columns:88px 1fr 1fr;gap:6px;font-size:11px;padding:3px 0;
   border-bottom:1px solid rgba(255,255,255,.04);color:var(--text-group)}
@@ -216,10 +239,12 @@ header button.on{background:var(--bg-selected);color:var(--text-primary)}
 .pgroup{display:flex;flex-direction:column;gap:4px;font-size:11px}
 .pl{color:var(--text-secondary)}
 .pl.dim{color:var(--text-group)}
-.strip{display:flex;gap:6px;align-items:center;padding:8px 12px;overflow:auto;
-  background:rgba(12,12,14,.86);border-top:1px solid var(--border-subtle)}
-.strip img{height:56px;width:auto;object-fit:cover;opacity:.55;cursor:pointer;border-radius:2px;
-  box-shadow:inset 0 0 0 1px rgba(255,255,255,.1);transition:opacity var(--dur) var(--ease)}
-.strip img:hover{opacity:.85}
-.strip img.on{opacity:1;box-shadow:0 0 0 1px var(--accent)}
+.strip{grid-column:1/-1;display:flex;gap:6px;align-items:center;padding:5px 12px;
+  overflow-x:auto;overflow-y:hidden;scrollbar-width:thin;scrollbar-color:#46484D #121315;
+  background:#121315;border-top:1px solid var(--border-subtle)}
+.strip button{flex:none;width:68px;height:46px;padding:2px;display:block;cursor:pointer;
+  border:1px solid transparent;border-radius:3px;background:#0B0B0C;opacity:.7}
+.strip button:hover,.strip button:focus-visible,.strip button[aria-current=true]{opacity:1}
+.strip button[aria-current=true]{border-color:#B9BBC0}
+.strip img{display:block;width:100%;height:100%;object-fit:contain}
 </style>

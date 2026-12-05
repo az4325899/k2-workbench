@@ -375,7 +375,8 @@ def search_models(cfg: dict | None = None, **kw) -> dict:
 
 
 def model(model_id: int, cfg: dict | None = None) -> dict:
-    return norm_model(request_json(f"/models/{model_id}", None, cfg))
+    # 模型元数据变化很慢，缓存久一点，重复打开详情不必再等网络
+    return norm_model(request_json(f"/models/{model_id}", None, cfg, cache_ttl=3600))
 
 
 def version(version_id: int, cfg: dict | None = None) -> dict:

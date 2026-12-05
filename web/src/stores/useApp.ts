@@ -6,6 +6,12 @@ const WS_LIST = ['work', 'gallery', 'lora', 'library', 'matrix', 'queue']
 export type Ws = 'work' | 'gallery' | 'lora' | 'library' | 'matrix' | 'queue'
 export const S = reactive({
   ready: false,
+  bootError: '',
+  stateError: '',
+  stateUpdatedAt: 0,
+  resultsLoading: false,
+  resultsError: '',
+  queueFilter: 'all' as string,
   comfy: false,
   batches: [] as Batch[],
   batch: 0,
@@ -23,9 +29,8 @@ export const S = reactive({
   log: [] as string[],
   drawer: '' as '' | 'import' | 'log',
   picker: false,
+  loraOpen: false,
   ws: (WS_LIST.includes(LAST_WS || '') ? LAST_WS : 'work') as Ws,
-  wide: true,
-  panel: false,
   settingsOpen: false,
   assets: [] as any[],
   imgTotal: 0,
@@ -36,6 +41,7 @@ export const S = reactive({
   handoff: null as null | { prompt?: string; neg?: string; seed?: number | null; label: string },
   // 画廊定位：从工作台当前结果点进来时要聚焦的作品
   galleryFocus: 0,
+  galleryFocusViewer: false,
   viewScope: 'batch' as 'batch' | 'all' | 'fav',
   caps: { samplers: [] as string[], schedulers: [] as string[], samplers_advanced: [] as string[],
           schedulers_advanced: [] as string[], stale: true, fetched_at: 0 },
@@ -70,17 +76,21 @@ export function sayAction(msg: string, action: string, fn: () => void) {
 export function dismissToast() { toast.show = false }
 
 export async function boot() {
-  const d = await api.boot()
-  S.batches = d.batches; S.settings = d.settings; S.notes = d.notes; S.lib = d.lib
-  S.models = d.models; S.combos = d.combos || []; S.comfy = d.comfy
-  // 当前批次属于创作工作台状态：记住上次选择，刷新/重启后不跳走
-  const savedBatch = Number(localStorage.getItem('ks_batch') || 0)
-  const keep = d.batches.some(b => b.id === savedBatch) ? savedBatch : 0
-  S.batch = keep || d.batches[0]?.id || 0
-  S.stat = d.state
-  S.ready = true
-  await refresh()
-  say(`就绪：${S.batches.length} 个批次 / ${S.lib.length} 个 LoRA`)
+  S.bootError = ''
+  try {
+    const d = await api.boot()
+    S.batches = d.batches; S.settings = d.settings; S.notes = d.notes; S.lib = d.lib
+    S.models = d.models; S.combos = d.combos || []; S.comfy = d.comfy
+    const savedBatch = Number(localStorage.getItem('ks_batch') || 0)
+    const keep = d.batches.some(b => b.id === savedBatch) ? savedBatch : 0
+    S.batch = keep || d.batches.find(b => !b.archived)?.id || 0
+    S.stat = d.state
+    S.stateUpdatedAt = Date.now()
+    S.ready = true
+    await Promise.all([refresh(), loadScope()])
+  } catch (error) {
+    if (!S.ready) S.bootError = (error as Error).message
+  }
 }
 
 export async function onSelectionChanged() {
@@ -88,21 +98,69 @@ export async function onSelectionChanged() {
   await loadScope()
 }
 
-export async function refresh() {
-  if (!S.batch) return
-  const [t, im] = await Promise.all([api.tasks(S.batch), api.images(S.batch, { scope: S.viewScope })])
-  S.tasks = t.items; S.images = im.items
-  await pullState()
+let refreshRequest = 0
+let stateRequest: { batch: number; result: Promise<boolean> } | undefined
+let scopeRequest = 0
+
+export async function selectBatch(id: number) {
+  if (S.batch === id) return
+  S.batch = id
+  S.tasks = []
+  S.images = []
+  S.scopeData = null
+  S.selTasks.clear()
+  if (S.scope === 'task') S.scope = 'batch'
+  await Promise.all([refresh(), loadScope()])
 }
 
-export async function pullState() {
-  try { S.stat = await api.state(S.batch) } catch { /* 离线时忽略 */ }
+export async function refresh() {
+  const request = ++refreshRequest
+  const batch = S.batch
+  S.resultsError = ''
+  S.resultsLoading = !!batch
+  if (!batch) { await pullState(); return }
+  try {
+    const [tasks, images] = await Promise.all([api.tasks(batch), api.images(batch, { scope: S.viewScope })])
+    if (request === refreshRequest && batch === S.batch) {
+      S.tasks = tasks.items
+      S.images = images.items
+    }
+  } catch (error) {
+    if (request === refreshRequest && batch === S.batch) S.resultsError = (error as Error).message
+  } finally {
+    if (request === refreshRequest) S.resultsLoading = false
+  }
+  if (request === refreshRequest) await pullState()
+}
+
+export function pullState(): Promise<boolean> {
+  const batch = S.batch
+  if (stateRequest?.batch === batch) return stateRequest.result
+  const result = api.state(batch).then(state => {
+    if (stateRequest?.result !== result || batch !== S.batch) return false
+    S.stat = state
+    S.stateUpdatedAt = Date.now()
+    S.stateError = ''
+    return true
+  }).catch(error => {
+    if (stateRequest?.result === result && batch === S.batch) S.stateError = (error as Error).message
+    return false
+  }).finally(() => {
+    if (stateRequest?.result === result) stateRequest = undefined
+  })
+  stateRequest = { batch, result }
+  return result
 }
 
 export async function loadScope() {
+  const request = ++scopeRequest
+  const batch = S.batch
   try {
-    S.scopeData = await api.scope(S.batch, [...S.selTasks])
-  } catch (e) { S.scopeData = null }
+    const data = await api.scope(batch, [...S.selTasks])
+    if (request === scopeRequest && batch === S.batch) S.scopeData = data
+  } catch {
+    if (request === scopeRequest && batch === S.batch) S.scopeData = null
+  }
 }
 
 /** 按当前作用域写入参数：全局 / 批次 / 选中任务（锁定） */
@@ -112,12 +170,72 @@ export async function writeSetting(k: string, v: any) {
     const r = await api.setParam(k, v, {
       scope: S.scope, batch: S.batch, ids: [...S.selTasks],
     })
+    // 后端没真的收下这个值（旧进程未加载该设置）时不要假装已生效
+    if (r.effective !== undefined && JSON.stringify(r.effective) !== JSON.stringify(v)) {
+      say(`「${k}」没有生效：当前 Studio 进程可能未加载该设置，重启后可用`)
+      await loadScope()
+      return
+    }
     if (r.layer === 'global') (S.settings as any)[k] = v
     await loadScope()
     if (r.layer === 'batch' && S.scope === 'global') {
       say(`「${k}」已写入批次覆盖（该字段当前由批次覆盖）`)
     }
   } catch (e: any) { say('写入参数失败：' + e.message) }
+}
+
+export type LoraMount = { name: string; weight: number; clipWeight: number; on?: boolean }
+
+export async function mountLoras(batch: number, ids: number[], entries: LoraMount[]) {
+  return updateLoraStack(batch, ids, entries)
+}
+
+export function toggleLoraMount(batch: number, ids: number[], entry: LoraMount, checked: boolean) {
+  return updateLoraStack(batch, ids, checked ? [entry] : [], entry.name)
+}
+
+async function updateLoraStack(batch: number, ids: number[], entries: LoraMount[], toggledName?: string) {
+  if (!batch || !S.batches.some(b => b.id === batch)) throw new Error('请先选择创作批次')
+  const view = await api.scope(batch, ids)
+  if (ids.length && view.tasks.length !== ids.length) throw new Error('任务选择已变更，请重新选择')
+  if (view.mixed.includes('loraFixed') || view.mixed.includes('loraMode')) {
+    throw new Error('所选任务的 LoRA 配置不同，请分别挂载')
+  }
+  const current: LoraMount[] = view.effective.loraFixed || []
+  const names = new Set(current.map(item => item.name))
+  const added = entries.filter(item => !names.has(item.name))
+  const removing = toggledName !== undefined && entries.length === 0
+  const reenable = toggledName !== undefined && !removing && current.some(item => item.name === toggledName && item.on === false)
+  if (removing ? view.effective.loraMode !== 'fixed' || !names.has(toggledName)
+    : !added.length && !reenable && view.effective.loraMode === 'fixed') return 0
+
+  let next = current
+  if (removing) next = current.filter(item => item.name !== toggledName)
+  else if (reenable) next = current.map(item => item.name === toggledName ? { ...item, on: true } : item)
+  const patch = { loraMode: 'fixed', loraFixed: [...next, ...added] }
+  if (ids.length) {
+    const result = await api.taskOverrides(ids, patch)
+    if (result.count !== ids.length) throw new Error('部分任务已不存在，请重新选择')
+    for (const task of view.tasks) {
+      Object.assign(task.overrides, patch)
+      Object.assign(task.effective, patch)
+      task.locked = [...new Set([...task.locked, ...Object.keys(patch)])]
+    }
+  } else {
+    const result = await api.batchOverrides(batch, patch)
+    view.batch = result.overrides
+  }
+  view.effective = view.tasks[0]?.effective ?? { ...view.global, ...view.batch }
+  if (S.batch === batch) {
+    if (ids.length === S.selTasks.size && ids.every(id => S.selTasks.has(id))) {
+      ++scopeRequest
+      S.scopeData = view
+    } else {
+      await loadScope()
+    }
+    S.loraOpen = true
+  }
+  return added.length
 }
 
 export async function setSetting(k: string, v: any) {

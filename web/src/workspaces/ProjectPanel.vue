@@ -2,17 +2,31 @@
 // 批次列表：右键菜单 / 多选 / 重命名·复制·归档·删除·导出参数·打开目录
 import { computed, ref } from 'vue'
 import Icon from '../components/Icon.vue'
-import { S, refresh, say } from '../stores/useApp'
-import { api, type Batch } from '../api'
+import { S, refresh, say, selectBatch } from '../stores/useApp'
+import { api, type Batch, type BatchDeletePreview, type BatchDeleteResult } from '../api'
 
 const props = defineProps<{ mode?: 'batch' | 'filter'; activeId?: number }>()
 const emit = defineEmits<{ pick: [id: number] }>()
 const menu = ref<{ x: number; y: number; b: Batch } | null>(null)
 const sel = ref<Set<number>>(new Set())
-const confirmBox = ref<{ ids: number[]; mode: 'keep' | 'files'; tasks: number; imgs: number } | null>(null)
+const confirmBox = ref<{ mode: 'keep' | 'files'; preview: BatchDeletePreview; result?: BatchDeleteResult } | null>(null)
+const deleteBusy = ref(false)
 const showArchived = ref(false)
 
-const shown = computed(() => S.batches.filter(b => showArchived.value || !(b as any).archived))
+const shown = computed(() => S.batches.filter(b => showArchived.value || !b.archived))
+
+async function useForCreation(id: number) {
+  closeMenu()
+  await selectBatch(id)
+  if (props.mode === 'filter') {
+    const name = S.batches.find(b => b.id === id)?.name
+    if (name) say(`创作目标已切换为「${name}」`)
+  }
+}
+
+async function refreshBatches() {
+  S.batches = (await api.boot()).batches
+}
 
 function pick(b: Batch, e: MouseEvent) {
   if (e.ctrlKey || e.metaKey) {
@@ -24,14 +38,12 @@ function pick(b: Batch, e: MouseEvent) {
     emit('pick', b.id)
     return
   }
-  S.batch = b.id
-  S.selTasks.clear()
   sel.value = new Set([b.id])
-  refresh()
+  useForCreation(b.id).catch(e => say('切换批次失败，' + e.message))
 }
 function ctx(b: Batch, e: MouseEvent) {
   e.preventDefault()
-  if (!sel.value.has(b.id)) { sel.value = new Set([b.id]); if (props.mode !== 'filter') S.batch = b.id }
+  if (!sel.value.has(b.id)) sel.value = new Set([b.id])
   menu.value = { x: e.clientX, y: e.clientY, b }
 }
 function closeMenu() { menu.value = null }
@@ -41,21 +53,22 @@ async function rename(b: Batch) {
   const name = prompt('重命名批次', b.name)
   if (!name || name === b.name) return
   await api.renameBatch(b.id, name)
-  const boot = await api.boot(); S.batches = boot.batches
+  await refreshBatches()
   say('已重命名')
 }
 async function copy(b: Batch) {
   closeMenu()
   const r = await api.copyBatch(b.id)
-  const boot = await api.boot(); S.batches = boot.batches
-  S.batch = r.id
+  await refreshBatches()
+  if (props.mode !== 'filter') await useForCreation(r.id)
   say(`已复制批次（${r.tasks} 个任务）`)
 }
-async function archive(b: Batch) {
+async function setArchive(ids: number[], archived: boolean) {
   closeMenu()
-  await api.archiveBatch([...sel.value.size ? [...sel.value] : [b.id]])
-  const boot = await api.boot(); S.batches = boot.batches
-  say('已归档（可在「显示归档」里找到）')
+  await api.archiveBatch(ids, archived)
+  await refreshBatches()
+  sel.value.clear()
+  say(archived ? `已归档 ${ids.length} 个批次` : `已恢复 ${ids.length} 个归档批次`)
 }
 async function openDir() {
   closeMenu()
@@ -76,41 +89,52 @@ async function askDelete(b?: Batch) {
   closeMenu()
   const ids = b ? [b.id] : [...sel.value]
   if (!ids.length) return say('先选择批次')
-  let tasks = 0, imgs = 0
-  for (const id of ids) {
-    const s = await api.summary(id).catch(() => null as any)
-    tasks += s?.total || 0
+  if (deleteBusy.value) return
+  deleteBusy.value = true
+  try {
+    confirmBox.value = { mode: 'keep', preview: await api.previewDeleteBatches(ids) }
+  } catch (e: any) {
+    say('读取删除影响失败，' + e.message)
+  } finally {
+    deleteBusy.value = false
   }
-  const im = await api.images(ids[0], { scope: 'batch' }).catch(() => ({ items: [] as any[] }))
-  imgs = im.items.length
-  confirmBox.value = { ids, mode: 'keep', tasks, imgs }
 }
 async function doDelete() {
   const c = confirmBox.value
-  if (!c) return
-  const r = await api.deleteBatches(c.ids, c.mode)
-  confirmBox.value = null
-  sel.value.clear()
-  const boot = await api.boot(); S.batches = boot.batches
-  S.batch = boot.batches[0]?.id || 0
-  await refresh()
-  say(`已删除 ${r.deleted.length} 个批次` + (r.blocked.length ? `，${r.blocked.length} 个被拒绝（有活跃任务）` : '') +
-      (c.mode === 'keep' ? '，本地图片已保留' : '，本地文件已删除'))
-}
-async function bulkArchive() {
-  if (!sel.value.size) return say('先选择批次')
-  await api.archiveBatch([...sel.value])
-  const boot = await api.boot(); S.batches = boot.batches
-  say(`已归档 ${sel.value.size} 个批次`)
+  if (!c || deleteBusy.value) return
+  const ids = c.preview.items.filter(b => !b.error).map(b => b.id)
+  if (!ids.length) return
+  deleteBusy.value = true
+  try {
+    const result = await api.deleteBatches(ids, c.mode)
+    c.result = result
+    for (const id of result.deleted) sel.value.delete(id)
+    S.batches = S.batches.filter(b => !result.deleted.includes(b.id))
+    if (props.mode === 'filter') {
+      const active = props.activeId ?? 0
+      emit('pick', result.deleted.includes(active) ? 0 : active)
+    }
+    if (result.deleted.includes(S.batch)) {
+      const fallback = S.batches.find(b => !b.archived)
+      await selectBatch(fallback?.id ?? 0)
+      say(fallback ? `创作目标已切换为「${fallback.name}」` : '当前没有创作批次')
+    } else if (result.items.some(b => b.id === S.batch && b.trashed)) {
+      await refresh()
+    }
+    await refreshBatches()
+  } catch (e: any) {
+    say((c.result ? '批次已处理，刷新失败，' : '删除批次失败，') + e.message)
+  } finally {
+    deleteBusy.value = false
+  }
 }
 async function add() {
-  const name = prompt('新批次名称', `批次 ${S.batches.length + 1}`)
+  const name = prompt('新批次名称', `批次 ${S.batches.length + 1}`)?.trim()
   if (!name) return
   const r = await api.newBatch(name)
-  const b = await api.boot(); S.batches = b.batches
-  S.batch = r.id
-  await refresh()
-  say('已新建批次：' + name)
+  await refreshBatches()
+  if (props.mode !== 'filter') await useForCreation(r.id)
+  say(`已新建批次「${name}」`)
 }
 </script>
 
@@ -125,7 +149,9 @@ async function add() {
     </div>
 
     <div v-if="sel.size > 1" class="bulk">
-      <button class="ghost tiny" @click.stop="bulkArchive">归档</button>
+      <button class="ghost tiny" @click.stop="setArchive([...sel], true)">归档</button>
+      <button v-if="showArchived && shown.some(b => b.archived && sel.has(b.id))" class="ghost tiny"
+              @click.stop="setArchive(shown.filter(b => b.archived && sel.has(b.id)).map(b => b.id), false)">恢复归档</button>
       <button class="ghost tiny" @click.stop="askDelete()">删除</button>
       <button class="ghost tiny" @click.stop="sel.clear()">取消</button>
     </div>
@@ -133,17 +159,21 @@ async function add() {
     <div class="list">
       <div v-for="b in shown" :key="b.id" class="item" :class="{ on: b.id === (props.mode === 'filter' ? props.activeId : S.batch), multi: sel.has(b.id) }"
            @click="pick(b, $event)" @contextmenu="ctx(b, $event)">
-        <span class="nm">{{ b.name }}<i v-if="(b as any).archived" class="arc">归档</i></span>
+        <span class="nm">{{ b.name }}<i v-if="b.archived" class="arc">归档</i>
+          <i v-if="props.mode === 'filter' && b.id === S.batch" class="arc">创作目标</i></span>
         <span class="mono n">{{ b.n_done }}/{{ b.n_tasks }}</span>
+        <button v-if="props.mode === 'filter' && b.id === props.activeId && b.id !== S.batch"
+                class="ghost tiny" @click.stop="useForCreation(b.id)">用于创作</button>
       </div>
       <div v-if="!shown.length" class="empty">还没有批次</div>
     </div>
 
     <!-- 右键菜单 -->
     <div v-if="menu" class="menu" :style="{ left: menu.x + 'px', top: menu.y + 'px' }" @click.stop>
+      <button v-if="props.mode === 'filter' && menu.b.id !== S.batch" @click="useForCreation(menu.b.id)">用于创作</button>
       <button @click="rename(menu.b)">重命名</button>
       <button @click="copy(menu.b)">复制批次</button>
-      <button @click="archive(menu.b)">归档</button>
+      <button @click="setArchive([menu.b.id], !menu.b.archived)">{{ menu.b.archived ? '恢复归档' : '归档' }}</button>
       <button @click="exportParams(menu.b)">导出参数</button>
       <button @click="openDir()">打开输出目录</button>
       <div class="sep"></div>
@@ -151,18 +181,41 @@ async function add() {
     </div>
 
     <!-- 删除确认 -->
-    <div v-if="confirmBox" class="mask" @click.self="confirmBox = null">
-      <div class="dlg">
-        <h4>删除 {{ confirmBox.ids.length }} 个批次</h4>
-        <p class="mono">影响范围：{{ confirmBox.tasks }} 个任务记录 · 首个批次 {{ confirmBox.imgs }} 张作品</p>
-        <label class="opt"><input type="radio" value="keep" v-model="confirmBox.mode" />
-          仅删除记录，保留本地图片（默认）</label>
-        <label class="opt"><input type="radio" value="files" v-model="confirmBox.mode" />
-          同时删除关联记录与本地生成文件</label>
-        <p class="warn">提交中 / 运行中 / 保存中的任务会阻止删除。</p>
+    <div v-if="confirmBox" class="mask" @click.self="!deleteBusy && (confirmBox = null)">
+      <div class="dlg" role="dialog" aria-modal="true" aria-labelledby="batch-delete-title">
+        <h4 id="batch-delete-title">{{ confirmBox.result ? '删除结果' : `删除 ${confirmBox.preview.items.length} 个批次` }}</h4>
+        <template v-if="confirmBox.result">
+          <p>已删除 {{ confirmBox.result.deleted.length }} 个批次</p>
+          <ul class="affected">
+            <li v-for="b in confirmBox.preview.items.filter(b => b.error)" :key="b.id">{{ b.name }} · 未处理 · {{ b.error }}</li>
+            <li v-for="b in confirmBox.result.items" :key="b.id">
+              <strong>{{ b.name }}</strong> · {{ b.deleted ? '已删除' : b.error }}
+              <span v-if="b.keptFiles"> · 保留 {{ b.keptFiles }} 张作品</span>
+              <span v-if="b.trashed"> · {{ b.trashed }} 张作品已移入回收站</span>
+              <ul v-if="b.failed.length">
+                <li v-for="f in b.failed" :key="`${f.id}:${f.file}`">作品 #{{ f.id }} · {{ f.file }} · {{ f.error }}</li>
+              </ul>
+            </li>
+          </ul>
+        </template>
+        <template v-else>
+          <p class="mono">合计 {{ confirmBox.preview.totals.tasks }} 个任务 · {{ confirmBox.preview.totals.images }} 张作品</p>
+          <ul class="affected">
+            <li v-for="b in confirmBox.preview.items" :key="b.id">
+              <strong>{{ b.name }}</strong> · {{ b.tasks }} 个任务 · {{ b.images }} 张作品
+              <span v-if="b.error" class="warn"> · {{ b.error }}</span>
+            </li>
+          </ul>
+          <label class="opt"><input type="radio" value="keep" v-model="confirmBox.mode" :disabled="deleteBusy" />
+            删除批次和任务，保留作品及本地文件（默认）</label>
+          <label class="opt"><input type="radio" value="files" v-model="confirmBox.mode" :disabled="deleteBusy" />
+            删除批次和任务，将作品与本地文件移入回收站</label>
+        </template>
         <div class="acts">
-          <button class="ghost" @click="confirmBox = null">取消</button>
-          <button class="primary" @click="doDelete">确认删除</button>
+          <button class="ghost" :disabled="deleteBusy" @click="confirmBox = null">{{ confirmBox.result ? '关闭' : '取消' }}</button>
+          <button v-if="!confirmBox.result" class="primary"
+                  :disabled="deleteBusy || confirmBox.preview.totals.blocked === confirmBox.preview.items.length"
+                  @click="doDelete">{{ deleteBusy ? '删除中…' : '删除可处理批次' }}</button>
         </div>
       </div>
     </div>
@@ -199,6 +252,8 @@ async function add() {
   border-radius:var(--r-lg);padding:14px;display:flex;flex-direction:column;gap:8px}
 .dlg h4{margin:0;font-size:13px}
 .dlg p{margin:0;font-size:11.5px;color:var(--text-secondary)}
+.affected{margin:0;max-height:40vh;overflow:auto;padding-left:21px;font-size:12px;overflow-wrap:anywhere}
+.affected li+li{margin-top:4px}
 .opt{display:flex;gap:8px;align-items:center;font-size:12px}
 .opt input{width:auto}
 .warn{color:var(--warning)}

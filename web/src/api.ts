@@ -1,21 +1,42 @@
 // 统一 API 客户端：所有请求走同源（Python 托管时自带，开发时由 vite proxy 转发）
-export type Batch = { id: number; name: string; n_tasks: number; n_done: number }
+export type Batch = { id: number; name: string; n_tasks: number; n_done: number; archived?: number }
+export type BatchDeletePreview = {
+  items: { id: number; name: string; tasks: number; images: number; active: number; error: string }[]
+  totals: { tasks: number; images: number; active: number; blocked: number }
+}
+export type BatchDeleteResult = {
+  deleted: number[]
+  blocked: { id: number; error: string }[]
+  items: {
+    id: number; name: string; deleted: boolean; error: string; trashed: number; keptFiles: number
+    failed: { id: number; file: string; error: string }[]
+  }[]
+}
 export type Task = {
   id: number; idx: number; name: string; prompt: string; neg: string; ratio: string
   seed: number | null; status: string; error?: string | null; w?: number | null; h?: number | null
-  save_error?: string | null; locked?: string; overrides?: string
+  save_error?: string | null; recovery_reason?: string | null; prompt_id?: string | null
+  snapshot?: string | null; locked?: string; overrides?: string
 }
 export type ImageRow = {
   id: number; task_id: number; name: string; path: string; thumb: string
   w: number; h: number; seed: number; loras: string; prompt: string; neg: string
   rating: number; fav: number; meta_ok: number; created_at: number; snapshot?: string
 }
+export type MatrixAxis = { key: string; values: (string | number)[]; lora?: string }
+export type MatrixCell = { x: number; y: number; task: number }
+export type Matrix = { id: number; axisX: MatrixAxis; axisY: MatrixAxis; cells: MatrixCell[] }
+export type RunResult = {
+  ok: boolean; error?: string; switching?: number[]; note?: string; appended?: number
+  frozen?: number; refreeze?: number[]; count?: number
+}
 export type Settings = Record<string, any>
 export type ScopeTask = { id: number; name: string; overrides: Settings; locked: string[]; effective: Settings }
 export type ScopeView = { global: Settings; batch: Settings; tasks: ScopeTask[]; mixed: string[]; effective: Settings }
 export type Stat = {
-  mode: 'idle' | 'running' | 'paused' | 'stopping'; total: number; done: number; fail: number
+  mode: 'idle' | 'running' | 'paused' | 'stopping' | 'draining'; total: number; done: number; fail: number
   pending: number; running: number; elapsed: number; eta: number
+  counts?: Record<string, number>
   vram: { total?: number; free?: number }; comfy: boolean; current: number
   prompt_id?: string; client_id?: string
 }
@@ -25,19 +46,35 @@ export type Boot = {
   combos: any[]
 }
 
+class ApiError extends Error {
+  readonly status: number
+
+  constructor(status: number, message: string) {
+    super(message)
+    this.status = status
+  }
+}
+
 async function j<T>(p: string, body?: any): Promise<T> {
   const opt: RequestInit = body === undefined ? {} : {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   }
   const r = await fetch(p, opt)
   const d = await r.json().catch(() => ({}))
-  if (!r.ok) throw new Error((d as any).error || String(r.status))
+  if (!r.ok) {
+    const error = d?.error || d?.detail
+    const message = Array.isArray(error)
+      ? error.map(item => `${(item.loc || []).filter((part: string) => part !== 'body').join('.')}: ${item.msg}`).join('；')
+      : typeof error === 'string' ? error : error?.message
+    throw new ApiError(r.status, message || `HTTP ${r.status}`)
+  }
   return d as T
 }
 
 export const api = {
   boot: () => j<Boot>('/api/bootstrap'),
-  tasks: (batch: number) => j<{ items: Task[]; total: number }>(`/api/tasks?batch=${batch}`),
+  tasks: (batch: number, compact = false) =>
+    j<{ items: Task[]; total: number }>(`/api/tasks?batch=${batch}${compact ? '&compact=1' : ''}`),
   images: (batch: number, f: { rating?: number; fav?: number; lora?: string; ratio?: string; q?: string; scope?: string; sort?: string; limit?: number; offset?: number; unrated?: number; name?: string; unet?: string; source?: string; tag?: string; date_from?: number; date_to?: number } = {}) => {
     const qs = Object.entries(f).filter(([, v]) => v !== '' && v !== undefined && v !== null)
       .map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join('&')
@@ -45,6 +82,9 @@ export const api = {
       `/api/images?batch=${batch}` + (qs ? '&' + qs : ''))
   },
   imageDetail: (id: number) => j<any>('/api/image/detail?id=' + id),
+  imageUpscale: (id: number, target: 3 | 4, batch: number) =>
+    j<{ ok: boolean; task: number; batch: number; target: number }>(
+      '/api/image/upscale', { id, target, batch }),
   rateMany: (ids: number[], patch: { rating?: number; fav?: boolean }) =>
     j<{ count: number }>('/api/images/rate', { ids, ...patch }),
   saveCombo: (name: string, loras: any[] = [], params: any = {}, kind = 'lora') =>
@@ -91,7 +131,8 @@ export const api = {
   assetDelImage: (id: number, imageId: number) =>
     j<{ asset: any }>(`/api/assets/${id}/images/delete`, { imageId }),
   assetPull: (id: number) => j<{ added: number; asset: any }>(`/api/assets/${id}/samples/pull`, {}),
-  assetDelete: (id: number, keepFile = true) => j<any>(`/api/assets/${id}/delete`, { keepFile }),
+  assetDelete: (id: number, keepFile = true) =>
+    j<{ deleted: number; file_kept: boolean }>(`/api/assets/${id}/delete`, { keepFile }),
   bulkAuthorCover: (ids: number[], cover = true) =>
     j<{ updated: number; items: any[] }>('/api/assets/bulk/author_cover', { ids, cover }),
   workSamples: (imageId: number, assetIds: number[], cover = true) =>
@@ -122,7 +163,8 @@ export const api = {
   summary: (batch: number) =>
     j<{ counts: Record<string, number>; total: number; issues: Task[] }>(`/api/stats/summary?batch=${batch}`),
   regenBatch: (ids: number[], batch: number, variants: number, seedMode: 'same' | 'new', loraJitter: boolean) =>
-    j<{ tasks: number[]; count: number }>('/api/regen_batch', { ids, batch, variants, seedMode, loraJitter }),
+    j<{ tasks: number[]; count: number; skipped?: { id: number; name?: string; reason: string }[] }>(
+      '/api/regen_batch', { ids, batch, variants, seedMode, loraJitter }),
   sheetGen: (ids: number[], batch: number, cols = 5) =>
     j<{ ok: boolean; path: string; count: number }>('/api/sheet', { ids, batch, cols }),
   exportImgs: (ids: number[], dest = '') => j<{ exported: number; dest: string }>('/api/export', { ids, dest }),
@@ -135,17 +177,29 @@ export const api = {
   delBatch: (id: number) => j('/api/batch/delete', { id }),
   settings: (patch: Settings) => j('/api/settings', patch),
   run: (batch: number, ids?: number[], mode: 'append' | 'switch' = 'append') =>
-    j<{ ok: boolean; error?: string; switching?: number[]; note?: string; appended?: number; frozen?: number }>('/api/run', { batch, ids, mode }),
+    j<RunResult>('/api/run', { batch, ids, mode }),
+  matrixCreate: (body: { batch: number; promptId: number | null; prompt?: string; axisX: MatrixAxis; axisY: MatrixAxis }) =>
+    j<{ ok: boolean; id: number; cells: MatrixCell[]; count: number; error?: string }>('/api/matrix/run', body),
+  matrixLatest: (batch: number) => j<{ items: Matrix | null }>(`/api/matrix/latest?batch=${batch}`),
+  matrixState: (batch: number, id: number) =>
+    j<{ tasks: Pick<Task, 'id' | 'status'>[]; images: ImageRow[] }>(`/api/matrix/state?batch=${batch}&id=${id}`),
+  matrixExecute: (batch: number, id: number) => j<RunResult>('/api/matrix/execute', { batch, id }),
   pause: () => j('/api/pause', {}),
   resume: () => j('/api/resume', {}),
-  stop: (interrupt = false) => j<{ note?: string }>('/api/stop', { interrupt }),
+  stop: (interrupt = false, mode?: 'dispatch' | 'current' | 'pending') =>
+    j<{ ok?: boolean; note?: string; error?: string }>('/api/stop', { interrupt, ...(mode ? { mode } : {}) }),
   rate: (id: number, patch: { rating?: number; fav?: boolean }) =>
     j<{ image: { rating: number; fav: number } }>('/api/image/rate', { id, ...patch }),
-  retry: (id: number, batch: number) => j('/api/task/retry', { id, batch }),
-  resave: (id: number) => j<{ saved: number }>('/api/task/resave', { id }),
-  retryBatch: (ids: number[]) => j('/api/retry', { ids }),
-  deleteTasks: (ids: number[]) => j('/api/tasks/delete', { ids }),
-  refreeze: (ids: number[]) => j<{ frozen: number; ids: number[] }>('/api/tasks/refreeze', { ids }),
+  retry: (id: number, batch: number) => j<RunResult>('/api/task/retry', { id, batch }),
+  resave: (id: number, batch?: number) => j<{ ok: boolean; saved: number; error?: string }>('/api/task/resave', { id, batch }),
+  resaveBatch: (batch: number) => j<{ ok: boolean; saved: number; total: number }>('/api/resave_batch', { batch }),
+  retryBatch: (ids: number[], batch?: number, start = false) => j<RunResult>('/api/retry', { ids, batch, start }),
+  confirmRecovery: (id: number, batch: number) => j<{ ok: boolean }>('/api/task/confirm_recovery', { id, batch, confirmed: true }),
+  cancelTasks: (ids: number[], batch?: number) =>
+    j<{ ok: boolean; cancelled: number[]; failed: { id: number; error: string }[]; stoppedDispatch?: boolean; error?: string }>(
+      '/api/tasks/cancel', { ids, batch }),
+  deleteTasks: (ids: number[], batch?: number) => j<{ ok: boolean; deleted?: number }>('/api/tasks/delete', { ids, batch }),
+  refreeze: (ids: number[], batch?: number) => j<{ ok: boolean; frozen: number; ids: number[] }>('/api/tasks/refreeze', { ids, batch }),
   updateTask: (id: number, patch: Record<string, any>) => j('/api/tasks/update', { id, ...patch }),
   openPath: (path: string) => j('/api/open', { path }),
   caps: (force = 0) => j<{ samplers: string[]; schedulers: string[]; samplers_advanced: string[]; schedulers_advanced: string[]; stale: boolean; fetched_at: number }>('/api/capabilities?force=' + force),
@@ -153,7 +207,9 @@ export const api = {
   archiveBatch: (ids: number[], archived = true) => j('/api/batch/archive', { ids, archived }),
   exportBatch: (id: number) => j<any>('/api/batch/export?id=' + id),
   deleteBatch: (id: number, mode: 'keep' | 'files' = 'keep') => j('/api/batch/delete', { id, mode }),
-  deleteBatches: (ids: number[], mode: 'keep' | 'files' = 'keep') => j<{ deleted: number[]; blocked: any[] }>('/api/batch/delete_bulk', { ids, mode }),
+  previewDeleteBatches: (ids: number[]) => j<BatchDeletePreview>('/api/batch/delete_preview', { ids }),
+  deleteBatches: (ids: number[], mode: 'keep' | 'files' = 'keep') =>
+    j<BatchDeleteResult>('/api/batch/delete_bulk', { ids, mode }),
   loraOrganizePreview: () => j<{ root: string; groups: Record<string, number>; moves: any[]; unknown: string[] }>('/api/lora/organize'),
   loraOrganizeApply: () => j<{ moved: number; skipped: number; note?: string }>('/api/lora/organize/apply', {}),
   loraOrganizeUndo: () => j<{ restored: number; failed: number }>('/api/lora/organize/undo', {}),
@@ -177,12 +233,23 @@ export const api = {
   sheet: (batch: number) => j<{ ok: boolean; path: string; count: number }>('/api/sheet', { batch }),
   preset: (name: string) => j<{ settings: Settings }>('/api/preset', { name }),
   loraStats: () => j<{ items: { name: string; uses: number }[] }>('/api/lora/stats'),
+  inspirationCatalog: () => j<{ categories: any[]; tags: any[]; counts: any }>('/api/inspiration/catalog'),
   comboApply: (name: string, scope = 'global', batch?: number) =>
     j<{ layer: string; applied: Settings }>('/api/combo/apply', { name, scope, batch }),
   scope: (batch: number, ids: number[]) =>
     j<ScopeView>(`/api/scope?batch=${batch}&ids=${ids.join(',')}`),
-  batchOverrides: (id: number, patch: Settings) => j('/api/batch/overrides', { id, patch }),
-  taskOverrides: (ids: number[], patch: Settings) => j('/api/task/overrides', { ids, patch }),
+  async loraCatalog(): Promise<Pick<Boot, 'lib' | 'notes'>> {
+    try {
+      return await j<Pick<Boot, 'lib' | 'notes'>>('/api/lora/catalog')
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.status !== 404) throw error
+      // 已运行的 Studio 可能仍在使用旧路由表，但启动接口已提供目录与备注。
+      const { lib, notes } = await j<Boot>('/api/bootstrap')
+      return { lib, notes }
+    }
+  },
+  batchOverrides: (id: number, patch: Settings) => j<{ overrides: Settings }>('/api/batch/overrides', { id, patch }),
+  taskOverrides: (ids: number[], patch: Settings) => j<{ count: number }>('/api/task/overrides', { ids, patch }),
   unlock: (ids: number[], keys: string[]) => j('/api/task/unlock', { ids, keys }),
   freeVram: (unloadModels = true) => j<{ ok: boolean; error?: string }>('/api/free', { unloadModels }),
   vram: () => j<{ total: number; free: number; torch_free: number }>('/api/vram'),

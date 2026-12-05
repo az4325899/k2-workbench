@@ -18,16 +18,16 @@ const cmds = computed<Cmd[]>(() => [
   { id: 'ws-queue', t: '切换到 任务中心', hint: 'Q', run: () => (S.ws = 'queue') },
   { id: 'ws-matrix', t: '切换到 X/Y 矩阵实验室', hint: 'M', run: () => (S.ws = 'matrix') },
   { id: 'import', t: '导入提示词', hint: 'Ctrl+I', run: () => (S.drawer = 'import') },
-  { id: 'run', t: '开始生成', hint: 'Ctrl+Enter', run: async () => { const r = await api.run(S.batch); say(r.ok ? '开始生成' : '无法开始：' + r.error); await pullState() } },
+  { id: 'run', t: '运行当前批次队列', run: async () => { const r = await api.run(S.batch); say(r.ok ? '已启动队列' : '无法开始：' + r.error); await pullState() } },
   { id: 'pause', t: '暂停派发', run: async () => { await api.pause(); say('暂停派发'); await pullState() } },
   { id: 'resume', t: '继续派发', run: async () => { await api.resume(); say('继续'); await pullState() } },
   { id: 'stop', t: '停止派发', run: async () => { const r = await api.stop(false); say(r.note || '已停止'); await pullState() } },
   { id: 'free', t: '释放显存（卸载模型）', run: async () => { const r = await api.freeVram(true); say(r.ok ? '已释放显存' : '未释放：' + r.error) } },
-  { id: 'reload', t: '刷新任务与作品', run: async () => { await refresh(); say('已刷新') } },
+  { id: 'reload', t: '刷新任务与作品', run: async () => { await refresh(); say(S.resultsError || S.stateError || '已刷新') } },
   { id: 'preset-speed', t: '预设：速度优先', run: async () => { const r = await api.preset('speed'); Object.assign(S.settings, r.settings); await loadScope(); say('已应用 速度优先') } },
   { id: 'preset-bal', t: '预设：均衡', run: async () => { const r = await api.preset('balanced'); Object.assign(S.settings, r.settings); await loadScope(); say('已应用 均衡') } },
   { id: 'preset-q', t: '预设：画质优先', run: async () => { const r = await api.preset('quality'); Object.assign(S.settings, r.settings); await loadScope(); say('已应用 画质优先') } },
-  { id: 'newbatch', t: '新建批次', run: async () => { const name = prompt('新批次名称', `批次 ${S.batches.length + 1}`); if (!name) return; const r = await api.newBatch(name); const b = await api.boot(); S.batches = b.batches; S.batch = r.id; await refresh(); say('已新建批次') } },
+  { id: 'ws-gallery', t: '打开作品画廊与批次管理', run: () => (S.ws = 'gallery') },
   { id: 'openout', t: '打开输出目录', run: () => api.openPath(S.settings.outDir) },
 ])
 
@@ -48,14 +48,14 @@ function key(e: KeyboardEvent) {
   if (e.key === 'Escape') return emit('close')
   if (e.key === 'ArrowDown') { e.preventDefault(); cur.value = Math.min(list.value.length - 1, cur.value + 1) }
   if (e.key === 'ArrowUp') { e.preventDefault(); cur.value = Math.max(0, cur.value - 1) }
-  if (e.key === 'Enter') { e.preventDefault(); exec() }
+  if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey && !e.isComposing) { e.preventDefault(); exec() }
 }
 onMounted(async () => { await nextTick(); input.value?.focus() })
 onUnmounted(() => {})
 </script>
 
 <template>
-  <div class="mask" @click.self="emit('close')">
+  <div class="mask" data-command-palette @click.self="emit('close')">
     <div class="pal">
       <header>
         <Icon n="search" :s="15" />

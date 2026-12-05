@@ -1,12 +1,22 @@
 <script setup lang="ts">
 // 模型资源中心：在线探索 / 本地资产 / 下载管理 / 模型收藏（同一个一级页面）
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import Icon from '../components/Icon.vue'
-import { S, say, loadScope } from '../stores/useApp'
+import { S, say, loadScope, mountLoras } from '../stores/useApp'
 import { api } from '../api'
 
 type Tab = 'online' | 'local' | 'downloads' | 'fav'
 const tab = ref<Tab>('online')
+/* 切页记住在线列表的滚动位置：来回切不会把人甩回顶部 */
+const onlineList = ref<HTMLElement>()
+let onlineScroll = 0
+function switchTab(next: Tab) {
+  if (tab.value === 'online' && onlineList.value) onlineScroll = onlineList.value.scrollTop
+  tab.value = next
+  if (next === 'downloads') loadDls()
+  if (next === 'local') loadAssets()
+  if (next === 'online') nextTick(() => { if (onlineList.value) onlineList.value.scrollTop = onlineScroll })
+}
 
 /* 查看方式：网格 / 列表；网格密度可调（个人习惯持久化） */
 type ViewMode = 'grid' | 'list'
@@ -30,8 +40,13 @@ const types = ref('LORA')
 const nsfw = ref('')
 const online = ref<any[]>([])
 const cursor = ref('')
-const loading = ref(false)
+const loading = ref(true)
+const loadingMore = ref(false)
+const searchError = ref('')
+const moreError = ref('')
 const stale = ref(false)
+let onlineRequest = 0
+let searchTimer: number | undefined
 const baseModels = ref<string[]>([])
 const onlyInstalled = ref(false)
 const onlyFavOnline = ref(false)
@@ -40,6 +55,8 @@ const favOnline = ref<Set<number>>(new Set(JSON.parse(localStorage.getItem('ks_c
 const sel = ref<any>(null)
 const selVer = ref(0)
 const detailLoading = ref(false)
+const detailError = ref('')
+let detailRequest = 0
 
 const openUrl = (u: string) => { if (u) window.open(u, '_blank') }
 const broken = reactive(new Set<string>())
@@ -59,28 +76,63 @@ const onlinePreviews = computed(() => new Map(online.value.map(m => {
   const media = (m.versions || []).flatMap((v: any) => v.images || [])
   const urls = [m.cover, ...media.map((im: any) => im.url)].filter(u =>
     u && !isVideo({ url: u }) && !media.some((im: any) => im.url === u && isVideo(im)))
-  return [m.id, coverPreview([...new Set<string>(urls)].map(url => img(url, 400)))]
+  return [m.id, coverPreview([...new Set<string>(urls)].map(url => img(url, 320)))]
 })))
 const num = (n: number) => (n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n || 0))
 const mb = (kb: number) => (kb ? (kb / 1024).toFixed(0) + ' MB' : '—')
 
-async function search(reset = true) {
-  if (loading.value) return
+function prepareSearch() {
+  onlineRequest++
+  online.value = []
+  cursor.value = ''
+  page.value = 1
   loading.value = true
+  loadingMore.value = false
+  searchError.value = ''
+  moreError.value = ''
+  stale.value = false
+}
+
+async function search(reset = true) {
+  if (reset) {
+    clearTimeout(searchTimer)
+    prepareSearch()
+  } else {
+    if (!cursor.value || loading.value || loadingMore.value) return
+    loadingMore.value = true
+    moreError.value = ''
+  }
+  const request = onlineRequest
   try {
     const r = await api.civSearch({
-      query: q.value, tag: tagQ.value, username: userQ.value, types: types.value,
+      query: q.value.trim(), tag: tagQ.value.trim(), username: userQ.value.trim(), types: types.value,
       sort: sort.value, period: period.value, baseModels: baseModel.value, nsfw: nsfw.value,
-      limit: 24, cursor: reset ? '' : cursor.value,
+      limit: 24, cursor: cursor.value,
     })
+    if (request !== onlineRequest) return
     if (reset) {
       for (const src of broken) if (src.startsWith('/api/civitai/img?')) broken.delete(src)
     }
-    online.value = reset ? r.items : online.value.concat(r.items)
+    const seen = new Set(online.value.map(m => m.id))
+    online.value = online.value.concat(r.items.filter(m => !seen.has(m.id)))
     cursor.value = r.nextCursor || ''
-    stale.value = r.stale
-  } catch (e: any) { say('搜索失败：' + e.message) } finally { loading.value = false }
+    stale.value = stale.value || r.stale
+  } catch (e: any) {
+    if (request !== onlineRequest) return
+    if (reset) searchError.value = e.message || '未知错误'
+    else moreError.value = e.message || '未知错误'
+  } finally {
+    if (request === onlineRequest) {
+      loading.value = false
+      loadingMore.value = false
+    }
+  }
 }
+watch([q, tagQ, userQ, types, sort, period, baseModel, nsfw], () => {
+  clearTimeout(searchTimer)
+  prepareSearch()
+  searchTimer = window.setTimeout(() => search(), 260)
+}, { flush: 'sync' })
 
 const shownOnline = computed(() => online.value.filter(m => {
   if (onlyInstalled.value && !m.installed) return false
@@ -88,20 +140,91 @@ const shownOnline = computed(() => online.value.filter(m => {
   return true
 }))
 
+/* ---------------- 分页 + 下滑自动加载 ---------------- */
+const PAGE = 24
+const page = ref(1)
+const jumpTo = ref<number | string>('')
+const pageCount = computed(() => Math.max(1, Math.ceil(shownOnline.value.length / PAGE)))
+const pagedOnline = computed(() => shownOnline.value.slice((page.value - 1) * PAGE, page.value * PAGE))
+const pageList = computed(() => {
+  const last = pageCount.value, cur = page.value
+  const set = new Set<number>([1, last])
+  for (let i = Math.max(1, cur - 2); i <= Math.min(last, cur + 2); i++) set.add(i)
+  return [...set].sort((a, b) => a - b)
+})
+watch([onlyInstalled, onlyFavOnline], () => { page.value = 1 })
+/** 只在最后一页、且还有下一页游标时自动续拉；拉到新数据后自动跟到新页 */
+async function maybeLoadMore() {
+  if (page.value !== pageCount.value) return
+  if (loading.value || loadingMore.value || moreError.value || !cursor.value) return
+  const before = pageCount.value
+  await search(false)
+  if (pageCount.value > before) {
+    page.value = before + 1
+    scrollListTop()
+  }
+}
+function onListScroll() {
+  const el = onlineList.value
+  if (!el) return
+  if (el.scrollTop + el.clientHeight >= el.scrollHeight - 420) maybeLoadMore()
+}
+function scrollListTop() {
+  nextTick(() => { if (onlineList.value) onlineList.value.scrollTop = 0 })
+}
+async function goPage(n: number) {
+  const target = Math.max(1, Math.floor(Number(n) || 1))
+  // 目标页还没加载：顺次补拉，最多补 5 页，避免一次点太远等太久
+  let guard = 0
+  while (pageCount.value < target && cursor.value && !moreError.value && guard < 5) {
+    await search(false)
+    guard++
+  }
+  page.value = Math.min(target, pageCount.value)
+  scrollListTop()
+}
+
 function toggleFavOnline(id: number) {
   favOnline.value.has(id) ? favOnline.value.delete(id) : favOnline.value.add(id)
   localStorage.setItem('ks_civFav', JSON.stringify([...favOnline.value]))
 }
 
+const detailCache = new Map<number, any>()
+function rememberDetail(id: number, model: any) {
+  detailCache.set(id, model)
+  if (detailCache.size > 60) detailCache.delete(detailCache.keys().next().value as number)
+}
+let prefetchTimer: number | undefined
+/** 悬停预热详情：点开时直接有数据，不用再等一次网络 */
+function prefetchModel(m: any) {
+  clearTimeout(prefetchTimer)
+  if (!m?.id || detailCache.has(m.id)) return
+  prefetchTimer = window.setTimeout(() => {
+    api.civModel(m.id).then(r => rememberDetail(m.id, r.model)).catch(() => {})
+  }, 200)
+}
+function cancelPrefetch() { clearTimeout(prefetchTimer) }
+
 async function openModel(m: any) {
-  sel.value = m
+  const request = ++detailRequest
+  const cached = detailCache.get(m.id)
+  sel.value = cached || m
   selVer.value = 0
+  detailError.value = ''
+  if (cached) { detailLoading.value = false; return }
   detailLoading.value = true
   try {
     const r = await api.civModel(m.id)
-    sel.value = r.model
-    selVer.value = 0
-  } catch (e: any) { say('读取详情失败：' + e.message) } finally { detailLoading.value = false }
+    if (request === detailRequest) { sel.value = r.model; rememberDetail(m.id, r.model) }
+  } catch (e: any) {
+    if (request === detailRequest) detailError.value = e.message || '未知错误'
+  } finally {
+    if (request === detailRequest) detailLoading.value = false
+  }
+}
+function closeModel() {
+  detailRequest++
+  sel.value = null
 }
 
 const cv = computed(() => sel.value?.versions?.[selVer.value] || null)
@@ -117,20 +240,38 @@ async function download(v: any) {
   if (!v?.id) return
   try {
     const r = await api.downloadAdd(v.id, '')
-    say(r.existing ? '该版本已在下载队列中' : `已加入下载：${v.filename || v.name}`)
+    say(r.existing ? '该版本已在下载队列中' : `已开始后台下载：${v.filename || v.name}`)
+    // 不切页：留在当前位置继续浏览，下载进度看右上角「下载管理」的计数
     await loadDls()
-    tab.value = 'downloads'
   } catch (e: any) { say('下载失败：' + e.message) }
 }
 
 /* ---------------- 下载管理 ---------------- */
 const dls = ref<any[]>([])
-let timer: any = null
+const downloadsLoading = ref(true)
+const downloadsLoaded = ref(false)
+const downloadsError = ref('')
+let downloadsRequest = 0
+let timer: number | undefined
 
 async function loadDls() {
-  try { dls.value = (await api.downloads()).items } catch { /* 忽略 */ }
+  const request = ++downloadsRequest
+  downloadsLoading.value = true
+  try {
+    const { items } = await api.downloads()
+    if (request !== downloadsRequest) return
+    dls.value = items
+    downloadsLoaded.value = true
+    downloadsError.value = ''
+  } catch (e: any) {
+    if (request === downloadsRequest) downloadsError.value = e.message || '未知错误'
+  } finally {
+    if (request === downloadsRequest) downloadsLoading.value = false
+  }
 }
 function pct(d: any) { return d.size ? Math.min(100, Math.round((d.downloaded / d.size) * 100)) : 0 }
+/** 进行中的下载数：徽标与后台轮询都用它 */
+const activeDls = computed(() => dls.value.filter(d => ['downloading', 'queued', 'pending'].includes(String(d.status))).length)
 function eta(d: any) {
   if (!d.speed || !d.size || d.status !== 'downloading') return ''
   const left = (d.size - d.downloaded) / (d.speed * 1024)
@@ -143,6 +284,9 @@ async function act(d: any, a: 'pause' | 'resume' | 'cancel' | 'retry') {
 
 /* ---------------- 本地资产 ---------------- */
 const assets = ref<any[]>([])
+const assetsLoading = ref(true)
+const assetsError = ref('')
+let assetsRequest = 0
 const aKw = ref('')
 const aCompat = ref('all')
 const aType = ref('')
@@ -284,8 +428,12 @@ const localPreviews = computed(() => new Map(assets.value.map(a => {
 })))
 
 async function loadAssets() {
+  const request = ++assetsRequest
+  assetsLoading.value = true
+  assetsError.value = ''
   try {
     const r = await api.assets()
+    if (request !== assetsRequest) return
     for (const src of broken) if (src.startsWith('/api/asset/image?')) broken.delete(src)
     assets.value = r.items
     S.assets = r.items
@@ -293,7 +441,11 @@ async function loadAssets() {
       const again = r.items.find((x: any) => x.id === aSel.value.id)
       if (again) { aSel.value = again; syncEdit(again) }
     }
-  } catch (e: any) { say('读取资产失败：' + e.message) }
+  } catch (e: any) {
+    if (request === assetsRequest) assetsError.value = e.message || '未知错误'
+  } finally {
+    if (request === assetsRequest) assetsLoading.value = false
+  }
 }
 
 function syncEdit(a: any) {
@@ -341,6 +493,37 @@ async function setCover(imgId: number) {
     say('已设为封面')
   } catch (e: any) { say('设封面失败：' + e.message) } finally { busyAsset.value = 0 }
 }
+/* ---------------- 删除本地模型 ---------------- */
+const delAsk = ref<{ items: any[] } | null>(null)
+const delBusy = ref(false)
+function askDelete(items: any[]) {
+  const list = (items || []).filter(Boolean)
+  if (list.length) delAsk.value = { items: list }
+}
+async function doDelete(hard: boolean) {
+  const ask = delAsk.value
+  if (!ask || delBusy.value) return
+  delBusy.value = true
+  let ok = 0
+  const failed: string[] = []
+  for (const a of ask.items) {
+    try {
+      await api.assetDelete(a.id, !hard)
+      ok++
+    } catch (e: any) {
+      failed.push(`${a.file}：${e.message}`)
+    }
+  }
+  delBusy.value = false
+  delAsk.value = null
+  if (aSel.value && ask.items.some(a => a.id === aSel.value!.id)) aSel.value = null
+  picked.clear()
+  await loadAssets()
+  await loadScope().catch(() => {})
+  if (failed.length) say(`删除 ${ok} 个，${failed.length} 个失败：${failed[0]}`)
+  else say(hard ? `已删除 ${ok} 个模型文件` : `已从库中移除 ${ok} 个模型（文件保留）`)
+}
+
 async function delSample(imgId: number) {
   const a = aSel.value
   if (!a || busyAsset.value) return
@@ -379,40 +562,60 @@ async function uploadSample(ev: Event) {
   } catch (e: any) { say('上传失败：' + e.message) } finally { busyAsset.value = 0 }
 }
 
+const mounting = ref(false)
 async function mountToWork(a: any, useAuthorWeight = false) {
-  const w = (useAuthorWeight && a.weight) ? Number(a.weight) : 0.6
-  const sc = (useAuthorWeight && a.clip_weight) ? Number(a.clip_weight) : 0
-  const body = { loraMode: 'fixed', loraFixed: [{ name: a.file, weight: w, clipWeight: sc }] }
+  if (mounting.value) return
+  const batch = S.batch
+  const weight = useAuthorWeight && a.weight != null && a.weight !== '' ? Number(a.weight) : 0.6
+  const clipWeight = useAuthorWeight ? Number(a.clip_weight || 0) : 0
+  mounting.value = true
   try {
-    await api.setParam('loraMode', 'fixed', { scope: S.scope, batch: S.batch })
-    await api.setParam('loraFixed', body.loraFixed, { scope: S.scope, batch: S.batch })
-    await loadScope()
-    say(`已挂载 ${a.file}（权重 ${w}${sc ? ' / CLIP ' + sc : ''}）`)
+    const count = await mountLoras(batch, [], [{ name: a.file, weight, clipWeight }])
+    if (S.batch === batch && S.ws === 'lora') {
+      const hadTaskSelection = S.selTasks.size > 0
+      S.selTasks.clear()
+      S.scope = 'batch'
+      S.inspMode = 'config'
+      S.loraOpen = true
+      S.ws = 'work'
+      if (hadTaskSelection) await loadScope()
+    }
+    say(count ? `已挂载 ${a.zh || a.file}` : `当前批次已使用 ${a.zh || a.file} 的固定配置`)
   } catch (e: any) { say('挂载失败：' + e.message) }
+  finally { mounting.value = false }
 }
 
 /* ---------------- 生命周期 ---------------- */
-onMounted(async () => {
-  await Promise.all([search(true), loadAssets(), loadDls()])
-  try { baseModels.value = (await api.civBaseModels()).items } catch { baseModels.value = [] }
-  timer = setInterval(() => { if (tab.value === 'downloads') loadDls() }, 1200)
+onMounted(() => {
+  search()
+  loadAssets()
+  loadDls()
+  api.civBaseModels().then(({ items }) => { baseModels.value = items }).catch(() => {})
+  timer = window.setInterval(() => {
+    if (downloadsLoading.value || downloadsError.value) return
+    // 停在别的页时只为了刷新徽标：没有进行中的任务就不打扰后端
+    if (tab.value === 'downloads' || activeDls.value) loadDls()
+  }, 1200)
 })
-onUnmounted(() => clearInterval(timer))
-watch(baseModel, () => search(true))
-watch(sort, () => search(true))
-watch(period, () => search(true))
+onUnmounted(() => {
+  onlineRequest++
+  detailRequest++
+  assetsRequest++
+  downloadsRequest++
+  clearTimeout(searchTimer)
+  clearInterval(timer)
+})
 </script>
 
 <template>
   <main class="mc">
     <div class="tabs">
-      <button :class="{ on: tab === 'online' }" @click="tab = 'online'">在线探索</button>
-      <button :class="{ on: tab === 'local' }" @click="tab = 'local'; loadAssets()">本地资产</button>
-      <button :class="{ on: tab === 'downloads' }" @click="tab = 'downloads'; loadDls()">
-        下载管理 <b v-if="dls.filter(d => ['downloading', 'queued'].includes(d.status)).length">
-          {{ dls.filter(d => ['downloading', 'queued'].includes(d.status)).length }}</b>
+      <button :class="{ on: tab === 'online' }" @click="switchTab('online')">在线探索</button>
+      <button :class="{ on: tab === 'local' }" @click="switchTab('local')">本地资产</button>
+      <button :class="{ on: tab === 'downloads' }" title="后台下载进度" @click="switchTab('downloads')">
+        下载管理 <b v-if="activeDls">{{ activeDls }}</b>
       </button>
-      <button :class="{ on: tab === 'fav' }" @click="tab = 'fav'">模型收藏</button>
+      <button :class="{ on: tab === 'fav' }" @click="switchTab('fav')">模型收藏</button>
       <div class="grow"></div>
       <template v-if="['online', 'local', 'fav'].includes(tab)">
         <div class="viewseg">
@@ -424,7 +627,7 @@ watch(period, () => search(true))
           <span class="mono">{{ cardW }}px</span>
         </label>
       </template>
-      <span v-if="stale" class="badge warn" title="网络请求失败，显示的是本地缓存">离线缓存</span>
+      <span v-if="tab === 'online' && stale" class="badge warn" title="网络请求失败，显示的是本地缓存">离线缓存</span>
     </div>
 
     <!-- ================= 在线探索 ================= -->
@@ -463,13 +666,15 @@ watch(period, () => search(true))
             <option value="Soft">含轻度</option>
             <option value="Mature">含成人</option>
           </select>
-          <button class="primary" :disabled="loading" @click="search(true)">{{ loading ? '搜索中…' : '搜索' }}</button>
+          <button class="primary" @click="search()">搜索</button>
           <button class="ghost" :class="{ on: onlyInstalled }" @click="onlyInstalled = !onlyInstalled">已安装</button>
           <button class="ghost" :class="{ on: onlyFavOnline }" @click="onlyFavOnline = !onlyFavOnline">收藏</button>
         </div>
 
-        <div class="grid scroll" :class="viewMode" :style="gridStyle">
-          <figure v-for="m in shownOnline" :key="m.id" class="civcard" @click="openModel(m)">
+        <div ref="onlineList" class="grid scroll" :class="viewMode" :style="gridStyle"
+             @scroll.passive="onListScroll">
+          <figure v-for="m in pagedOnline" :key="m.id" class="civcard" @click="openModel(m)"
+                  @mouseenter="prefetchModel(m)" @mouseleave="cancelPrefetch">
             <div class="cover">
               <img v-if="onlinePreviews.get(m.id)?.src" :src="onlinePreviews.get(m.id)?.src" loading="lazy" alt="" @error="recordImageError" />
               <div v-else class="noimg" :title="onlinePreviews.get(m.id)?.message">{{ onlinePreviews.get(m.id)?.message }}</div>
@@ -484,11 +689,37 @@ watch(period, () => search(true))
               <i class="mono dim">↓{{ num(m.stats?.downloadCount) }} · ♥{{ num(m.stats?.thumbsUpCount) }} · {{ mb(m.versions[0]?.sizeKB) }}</i>
             </figcaption>
           </figure>
-          <div v-if="!shownOnline.length && !loading" class="empty">没有匹配的模型（试试切换底模或清空关键词）</div>
+          <div v-if="loading" class="empty" role="status">正在搜索模型…</div>
+          <div v-else-if="searchError" class="empty" role="alert">
+            <span>搜索失败（{{ searchError }}）</span><button class="ghost" @click="search()">重试</button>
+          </div>
+          <div v-else-if="!shownOnline.length" class="empty" role="status">
+            {{ online.length ? '当前已加载的模型中没有符合条件的结果' : '没有匹配的模型（试试切换底模或清空关键词）' }}
+          </div>
         </div>
 
-        <div v-if="cursor" class="morebar">
-          <button class="ghost" :disabled="loading" @click="search(false)">加载更多</button>
+        <div class="pager" role="group" aria-label="翻页">
+          <span class="mono dim">{{ shownOnline.length }} 个 · 第 {{ page }}/{{ pageCount }} 页</span>
+          <button class="ghost tiny" :disabled="page <= 1" @click="goPage(page - 1)">上一页</button>
+          <template v-for="(p, i) in pageList" :key="p">
+            <span v-if="i && p - pageList[i - 1] > 1" class="mono dim">…</span>
+            <button class="ghost tiny" :class="{ on: p === page }" @click="goPage(p)">{{ p }}</button>
+          </template>
+          <button class="ghost tiny" :disabled="page >= pageCount && !cursor" @click="goPage(page + 1)">
+            {{ page >= pageCount && cursor ? (loadingMore ? '加载中…' : '加载更多') : '下一页' }}
+          </button>
+          <span class="grow"></span>
+          <span v-if="loadingMore" class="mono dim">正在加载更多…</span>
+          <span v-else-if="moreError" role="alert" class="mono" style="color:var(--warning)">
+            加载失败（{{ moreError }}）
+          </span>
+          <span v-else-if="cursor" class="mono dim">下滑自动加载更多</span>
+          <label class="mono dim">跳到
+            <input v-model="jumpTo" type="number" min="1" class="jumpin"
+                   @keydown.enter="goPage(Number(jumpTo)); jumpTo = ''" />
+            页
+            <button class="ghost tiny" @click="goPage(Number(jumpTo)); jumpTo = ''">前往</button>
+          </label>
         </div>
       </div>
 
@@ -496,9 +727,12 @@ watch(period, () => search(true))
       <aside v-if="sel" class="detail scroll">
         <header>
           <b>{{ sel.name }}</b>
-          <button class="ghost tiny" @click="sel = null">关闭</button>
+          <button class="ghost tiny" @click="closeModel">关闭</button>
         </header>
-        <div v-if="detailLoading" class="hint">读取中…</div>
+        <div v-if="detailLoading" class="hint" role="status">正在读取详情…</div>
+        <div v-else-if="detailError" class="hint" role="alert">
+          读取详情失败（{{ detailError }}） <button class="ghost tiny" @click="openModel(sel)">重试</button>
+        </div>
         <div class="chips">
           <span class="chip">{{ sel.type }}</span>
           <span class="chip" :class="{ bad: sel.nsfw }">{{ sel.nsfw ? '含成人内容' : '安全' }}</span>
@@ -522,7 +756,7 @@ watch(period, () => search(true))
           <div><span>样图</span><b>{{ cv.images?.length || 0 }} 张（作者发布）</b></div>
         </div>
         <div class="acts">
-          <button class="primary" :disabled="selInstalledId === cv?.id" @click="download(cv)">
+          <button class="primary" :disabled="!cv || selInstalledId === cv.id" @click="download(cv)">
             {{ selInstalledId === cv?.id ? '已安装' : '下载并安装' }}
           </button>
           <button class="ghost" @click="openUrl(sel.url)">在浏览器打开</button>
@@ -584,6 +818,8 @@ watch(period, () => search(true))
             {{ bulkBusy ? '处理中…' : '使用作者样图并设为封面' }}
           </button>
           <button class="ghost" @click="pickAllShown">全选当前筛选</button>
+          <button class="ghost danger" :disabled="bulkBusy"
+                  @click="askDelete(assets.filter(a => picked.has(a.id)))">删除所选</button>
           <button class="ghost" @click="picked.clear()">清除选择</button>
           <span class="hint">Shift+点击可选连续区间；没有作者样图的会先向 Civitai 拉取</span>
         </div>
@@ -605,7 +841,13 @@ watch(period, () => search(true))
               <i class="mono dim">{{ a.file }}</i>
             </figcaption>
           </figure>
-          <div v-if="!shownAssets.length" class="empty">{{ assets.length ? '没有符合筛选条件的资产' : '还没有本地资产，可以扫描并反查' }}</div>
+          <div v-if="assetsError" class="empty" role="alert">
+            <span>读取本地资产失败（{{ assetsError }}）</span><button class="ghost" @click="loadAssets">重试</button>
+          </div>
+          <div v-else-if="!shownAssets.length && assetsLoading" class="empty" role="status">正在读取本地资产…</div>
+          <div v-else-if="!shownAssets.length" class="empty" role="status">
+            {{ assets.length ? '没有符合筛选条件的资产' : '还没有本地资产，可以扫描并反查' }}
+          </div>
         </div>
       </div>
 
@@ -659,15 +901,25 @@ watch(period, () => search(true))
         </div>
 
         <div class="acts">
-          <button class="primary" @click="mountToWork(aSel, true)">按推荐权重挂载</button>
-          <button class="ghost" @click="mountToWork(aSel, false)">用默认权重挂载</button>
+          <button class="primary" :disabled="mounting" @click="mountToWork(aSel, true)">{{ mounting ? '挂载中…' : '按推荐权重挂载' }}</button>
+          <button class="ghost" :disabled="mounting" @click="mountToWork(aSel, false)">用默认权重挂载</button>
+        </div>
+
+        <div class="acts delzone">
+          <button class="ghost tiny danger" @click="askDelete([aSel])">删除这个模型…</button>
+          <span class="hint">库里移除，或连同模型文件一起删</span>
         </div>
       </aside>
     </div>
 
     <!-- ================= 下载管理 ================= -->
     <div v-else-if="tab === 'downloads'" class="dlwrap scroll">
-      <div class="empty" v-if="!dls.length">下载队列是空的</div>
+      <div v-if="downloadsError" class="empty" role="alert">
+        <span>读取下载队列失败（{{ downloadsError }}）</span>
+        <button class="ghost" :disabled="downloadsLoading" @click="loadDls">{{ downloadsLoading ? '正在重试…' : '重试' }}</button>
+      </div>
+      <div v-else-if="!downloadsLoaded && downloadsLoading" class="empty" role="status">正在读取下载队列…</div>
+      <div v-else-if="!dls.length" class="empty" role="status">下载队列是空的</div>
       <div v-for="d in dls" :key="d.id" class="dlrow">
         <div class="dtop">
           <b>{{ d.name || d.filename }}</b>
@@ -711,6 +963,31 @@ watch(period, () => search(true))
         </div>
       </div>
     </div>
+    <!-- ================= 删除确认 ================= -->
+    <div v-if="delAsk" class="mask" @click.self="delAsk = null">
+      <div class="box delbox">
+        <header><b>删除 {{ delAsk.items.length }} 个模型</b><div class="grow"></div>
+          <button class="ghost" :disabled="delBusy" @click="delAsk = null">取消</button>
+        </header>
+        <div class="del-list scroll">
+          <div v-for="a in delAsk.items" :key="a.id" class="delrow">
+            <b>{{ a.zh || a.name || a.file }}</b>
+            <span class="mono dim">{{ a.file }}</span>
+          </div>
+        </div>
+        <p class="hint">
+          只从库里移除：文件留在磁盘，ComfyUI 里仍能加载。
+          连同文件删除：会从模型目录彻底删掉，无法在 Studio 内恢复。
+        </p>
+        <div class="acts">
+          <button class="primary" :disabled="delBusy" @click="doDelete(false)">仅从库中移除</button>
+          <button class="ghost danger" :disabled="delBusy" @click="doDelete(true)">
+            {{ delBusy ? '删除中…' : '连同模型文件删除' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
     <div v-if="orgOpen" class="mask" @click.self="orgOpen = false">
       <div class="dlg">
         <h4>按底模整理 LoRA</h4>
@@ -812,7 +1089,13 @@ figcaption{display:flex;flex-direction:column;gap:2px;padding:6px 8px}
 figcaption b{font-size:11.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 figcaption i{font-size:10px;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-style:normal}
 figcaption i.dim{color:var(--text-group)}
-.morebar{display:flex;justify-content:center;padding:10px}
+.morebar,.empty{display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap;padding:10px}
+.pager{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:8px 10px;border-top:1px solid var(--border-subtle);
+  font-size:11px;flex:0 0 auto}
+.pager button{padding:1px 7px;font-size:11px;min-width:24px}
+.pager button.on{background:var(--bg-selected);color:var(--text-primary);box-shadow:0 0 0 1px var(--border-selected) inset}
+.pager .jumpin{width:54px;height:20px;padding:0 4px;font-size:11px;text-align:right;margin:0 4px}
+.grid .empty{grid-column:1/-1}
 .detail{border-left:1px solid var(--border-subtle);padding:10px 12px;display:flex;flex-direction:column;gap:8px;min-height:0}
 .detail header{display:flex;align-items:center;gap:8px}
 .detail header b{font-size:12.5px;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -839,6 +1122,17 @@ figcaption i.dim{color:var(--text-group)}
 .mini{font-size:9px;padding:1px 4px;border-radius:2px;border:1px solid rgba(255,255,255,.2);background:#000000c0;color:#ddd}
 .mini.on{border-color:var(--accent);color:var(--accent)}
 .mini.danger{color:#E9A5A5}
+.danger{color:var(--danger,#E9A5A5)}
+/* 弹窗：删除确认与「按底模整理」共用 */
+.mask{position:fixed;inset:0;background:rgba(6,6,7,.66);z-index:96;display:flex;align-items:center;justify-content:center;padding:16px}
+.dlg,.delbox{width:min(560px,94vw);max-height:min(620px,88vh);overflow:auto;background:var(--bg-surface);
+  border:1px solid var(--border-default);border-radius:var(--r-lg);padding:14px;display:flex;flex-direction:column;gap:10px}
+.delbox header{display:flex;align-items:center;gap:8px}
+.delbox header .grow{flex:1}
+.del-list{max-height:240px;overflow:auto;display:flex;flex-direction:column;gap:4px}
+.delrow{display:flex;flex-direction:column;gap:2px;padding:6px 8px;background:var(--bg-input);border-radius:3px;min-width:0}
+.delrow .dim{font-size:10.5px;color:var(--text-group);word-break:break-all}
+.delzone{border-top:1px solid var(--border-subtle);padding-top:8px;margin-top:8px;align-items:center}
 .samples .kind{position:absolute;left:4px;top:4px;font-size:9px;background:#000000a0;padding:0 3px;border-radius:2px;color:#ccc}
 .note{font-size:10px;color:var(--text-group);line-height:1.5}
 .desc summary{font-size:11px;cursor:pointer;color:var(--text-secondary)}

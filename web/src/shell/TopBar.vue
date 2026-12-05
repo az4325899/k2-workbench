@@ -4,7 +4,7 @@ import Icon from '../components/Icon.vue'
 import { S, refresh, say } from '../stores/useApp'
 import { api } from '../api'
 defineEmits<{ (e: 'import'): void }>()
-const online = computed(() => !!S.stat.comfy || S.comfy)
+const online = computed(() => !S.stateError && !!(S.stat.comfy ?? S.comfy))
 const busy = computed(() => ['running', 'paused', 'stopping', 'draining'].includes(S.stat.mode))
 const pct = computed(() => S.stat.total
   ? Math.round(((S.stat.done || 0) + (S.stat.fail || 0)) / S.stat.total * 100) : 0)
@@ -47,9 +47,6 @@ async function startComfy() {
 </script>
 <template>
   <header class="top">
-    <button v-if="!S.wide" class="ghost railbtn" title="批次面板" @click="S.panel = !S.panel">
-      <Icon n="list" :s="16" />
-    </button>
     <div class="brand">KREA<span>STUDIO</span></div>
     <div class="sep"></div>
     <div class="proj">{{ S.batches.find(b => b.id === S.batch)?.name || '未选择批次' }}</div>
@@ -57,11 +54,13 @@ async function startComfy() {
     <!-- 全局生成进度 / 队列状态：任何页面都能看到 -->
     <button class="prog" :class="{ live: busy }" title="打开任务中心" @click="S.ws = 'queue'">
       <i></i>
-      <span v-if="busy">{{ S.stat.mode === 'paused' ? '已暂停' : '生成中' }} {{ S.stat.done }}/{{ S.stat.total }}</span>
+      <span v-if="S.stateError || S.bootError">状态不可用</span>
+      <span v-else-if="!S.ready">连接中…</span>
+      <span v-else-if="busy">{{ S.stat.mode === 'paused' ? '已暂停' : ['stopping', 'draining'].includes(S.stat.mode) ? '收尾中' : '生成中' }} {{ S.stat.done }}/{{ S.stat.total }}</span>
       <span v-else>空闲</span>
-      <span v-if="S.stat.total" class="bar"><b :style="{ width: pct + '%' }"></b></span>
+      <span v-if="!S.stateError && S.stat.total" class="bar"><b :style="{ width: pct + '%' }"></b></span>
     </button>
-    <button v-if="!online" class="status start" :class="{ busy: launching }" :disabled="launching"
+    <button v-if="!online" class="status start" :class="{ busy: launching }" :disabled="launching || !S.ready || !!S.stateError"
             title="在本机后台启动 ComfyUI（不会重启已有实例）" @click="startComfy">
       <i></i>{{ launching ? 'ComfyUI 启动中…' : '启动 ComfyUI' }}
     </button>
@@ -69,8 +68,9 @@ async function startComfy() {
     <div class="status mono" v-if="S.stat.vram?.total">
       显存 {{ S.stat.vram.free }} / {{ S.stat.vram.total }} MB
     </div>
-    <button class="ghost" title="刷新" @click="refresh().then(() => say('已刷新'))"><Icon n="layers" /></button>
-    <button @click="$emit('import')"><Icon n="upload" /> 导入</button>
+    <button class="ghost" title="刷新" :disabled="!S.ready || S.resultsLoading"
+            @click="refresh().then(() => say(S.resultsError || S.stateError || '已刷新'))"><Icon n="layers" /></button>
+    <button :disabled="!S.ready || !S.batch" @click="$emit('import')"><Icon n="upload" /> 导入</button>
   </header>
 </template>
 <style scoped>

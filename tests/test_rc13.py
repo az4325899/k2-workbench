@@ -23,6 +23,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "notes", lambda: {})
     out = tmp_path / "out"
     out.mkdir()
+    monkeypatch.setattr(app_mod, "TRASH_DIR", str(out / "_trash"))
     db.set_settings({"outDir": str(out), "steps": 8, "up": 1, "pxScale": 1.0,
                      "unet": "u.safetensors", "clip": "c.safetensors", "vae": "v.safetensors"})
     return db, out
@@ -104,6 +105,69 @@ def test_delete_batch_files_mode_removes(env):
     app_mod.del_batch({"id": bid, "mode": "files"})
     assert db.q("SELECT COUNT(*) n FROM images WHERE id=?", (iid,), one=True)["n"] == 0
     assert not Path(path).exists()
+    trash_id = app_mod.trash_list()["items"][0]["id"]
+    assert app_mod.image_restore({"ids": [trash_id]})["restored"] == 1
+    assert Path(path).exists()
+    image = db.q("SELECT * FROM images WHERE id=?", (iid,), one=True)
+    assert (image["batch_id"], image["src_batch_id"], image["src_batch_name"]) == (0, bid, "b")
+    assert image["seed"] == 12345
+
+
+def test_batch_delete_preview_counts_all_works_and_rechecks_active_tasks(env):
+    from fastapi.testclient import TestClient
+
+    db, out = env
+    first, first_task, _ = _seed_image(db, out)
+    second, second_task, _ = _seed_image(db, out)
+    db.many("INSERT INTO images(batch_id, task_id) VALUES(?,?)", [(first, first_task)] * 205)
+    client = TestClient(app_mod.app)
+    result = client.post("/api/batch/delete_preview", json={"ids": [first, second, first]}).json()
+    assert result["totals"] == {"tasks": 2, "images": 207, "active": 0, "blocked": 0}
+    assert [item["images"] for item in result["items"]] == [206, 1]
+    db.x("UPDATE tasks SET status='saving' WHERE id=?", (second_task,))
+    result = client.post("/api/batch/delete_preview", json={"ids": [first, second]}).json()
+    assert result["totals"]["blocked"] == 1 and result["items"][1]["active"] == 1
+    result = client.post("/api/batch/delete_bulk", json={"ids": [first, second]}).json()
+    assert result["deleted"] == [first] and result["blocked"][0]["id"] == second
+    assert result["items"][0]["keptFiles"] == 206
+
+
+def test_batch_trash_retains_failed_work_and_shared_file(env, monkeypatch):
+    db, out = env
+    target, task, image = _seed_image(db, out)
+    other, other_task, other_image = _seed_image(db, out)
+    main_path = out / f"{task}.png"
+    thumb = out / "thumb.png"
+    thumb.write_bytes(b"thumbnail")
+    db.x("UPDATE images SET thumb=? WHERE id=?", (str(thumb), image))
+    shared_path = out / f"{other_task}.png"
+    shared_image = db.x("INSERT INTO images(batch_id, task_id, path) VALUES(?,?,?)", (target, task, str(shared_path)))
+    original_move = app_mod.shutil.move
+
+    def fail_thumb(src, dst):
+        if Path(src) == thumb:
+            raise PermissionError("模拟缩略图被占用")
+        return original_move(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(app_mod.shutil, "move", fail_thumb)
+        result = app_mod.del_batches_bulk({"ids": [target], "mode": "files"})
+    assert result["deleted"] == [] and result["blocked"][0]["id"] == target
+    assert result["items"][0]["trashed"] == 1
+    assert result["items"][0]["failed"] == [{"id": image, "file": str(thumb), "error": "模拟缩略图被占用"}]
+    assert main_path.exists() and thumb.exists() and shared_path.exists()
+    assert db.q("SELECT batch_id FROM images WHERE id=?", (image,), one=True)["batch_id"] == target
+    assert db.q("SELECT id FROM tasks WHERE id=?", (task,), one=True)
+    assert db.q("SELECT id FROM images WHERE id=?", (other_image,), one=True)
+    assert not db.q("SELECT id FROM images WHERE id=?", (shared_image,), one=True)
+
+    result = app_mod.del_batches_bulk({"ids": [target], "mode": "files"})
+    assert result["deleted"] == [target]
+    trash = app_mod.trash_list()["items"]
+    assert len(trash) == 2 and shared_path.exists()
+    assert app_mod.image_restore({"ids": [item["id"] for item in trash]})["restored"] == 2
+    assert main_path.exists() and thumb.exists() and shared_path.exists()
+    assert db.q("SELECT batch_id FROM images WHERE id=?", (shared_image,), one=True)["batch_id"] == 0
 
 
 def test_set_param_writes_effective_layer(env):
@@ -180,3 +244,105 @@ def test_safe_rejects_symlink_escape(env, tmp_path, monkeypatch):
         pytest.skip("当前环境不允许创建符号链接")
     with pytest.raises(app_mod.HTTPException):
         app_mod._safe(str(link))
+
+
+def test_import_rejects_missing_batch_inside_tx(env):
+    from fastapi.testclient import TestClient
+    db, _ = env
+    client = TestClient(app_mod.app)
+    r = client.post("/api/import", json={"batch": 999999, "text": "001 · T\nPOSITIVE PROMPT\na girl\n"})
+    assert r.status_code == 404
+    assert db.q("SELECT COUNT(*) n FROM tasks WHERE batch_id=999999", one=True)["n"] == 0
+
+
+def test_matrix_execute_blocks_normal_compose_append(env, monkeypatch):
+    import threading
+    from fastapi.testclient import TestClient
+    db, _ = env
+    bid, tid, _ = _seed_image(db, env[1])
+    gate = threading.Event()
+    monkeypatch.setattr(core, "lora_lib", lambda: [])
+    monkeypatch.setattr(core.SCH, "_loop", lambda *a, **k: gate.wait(timeout=5))
+    client = TestClient(app_mod.app)
+    try:
+        mx = client.post("/api/matrix/run", json={
+            "batch": bid, "prompt": "matrix prompt",
+            "axisX": {"key": "cfg", "values": [1.0, 1.5]},
+            "axisY": {"key": "steps", "values": [8]},
+        })
+        assert mx.status_code == 200, mx.text
+        mid = mx.json()["id"]
+        ex = client.post("/api/matrix/execute", json={"id": mid, "batch": bid})
+        assert ex.status_code == 200 and ex.json()["ok"] is True
+        cp = client.post("/api/compose", json={"batch": bid, "prompt": "normal prompt", "count": 1, "start": True})
+        assert cp.status_code == 200 and cp.json()["ok"] is False
+        assert "矩阵" in cp.json()["error"]
+    finally:
+        gate.set()
+        if core.SCH.thread:
+            core.SCH.thread.join(timeout=5)
+        with core.SCH.lock:
+            core.SCH.mode = "idle"
+            core.SCH.run_kind = ""
+            core.SCH.scope_ids = None
+
+
+def test_task_repair_refreeze_and_confirm_recovery(env):
+    from fastapi.testclient import TestClient
+    db, _ = env
+    bid, _, _ = _seed_image(db, env[1])
+    draft_id = db.x(
+        "INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,status,error,created_at) VALUES(?,1,'d','a girl','','2:3','draft','bad step',0)",
+        (bid,),
+    )
+    rec_id = db.x(
+        "INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,status,prompt_id,created_at) VALUES(?,2,'r','a boy','','2:3','recovery_required','pid-1',0)",
+        (bid,),
+    )
+    client = TestClient(app_mod.app)
+    rf = client.post("/api/tasks/refreeze", json={"ids": [draft_id], "batch": bid})
+    assert rf.status_code == 200 and rf.json()["frozen"] == 1
+    drow = db.q("SELECT status, error, snapshot FROM tasks WHERE id=?", (draft_id,), one=True)
+    assert drow["status"] == "pending" and drow["error"] is None and drow["snapshot"]
+
+    cf = client.post("/api/task/confirm_recovery", json={"id": rec_id, "batch": bid, "confirmed": True})
+    assert cf.status_code == 200
+    rrow = db.q("SELECT status, recovery_reason FROM tasks WHERE id=?", (rec_id,), one=True)
+    assert rrow["status"] == "cancelled" and "可手动重试" in rrow["recovery_reason"]
+
+
+def test_cancel_tasks_scope_isolation_and_delete(env, monkeypatch):
+    from fastapi.testclient import TestClient
+    db, _ = env
+    bid, _, _ = _seed_image(db, env[1])
+    t_pending = db.x(
+        "INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,status,created_at) VALUES(?,1,'p','a','','2:3','pending',0)",
+        (bid,),
+    )
+    t_other = db.x(
+        "INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,status,created_at) VALUES(?,2,'o','b','','2:3','pending',0)",
+        (bid,),
+    )
+    t_foreign = db.x(
+        "INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,status,client_id,prompt_id,created_at) VALUES(?,3,'f','c','','2:3','submitted','other-client','pid-other',0)",
+        (bid,),
+    )
+    with core.SCH.lock:
+        core.SCH.scope_ids = [t_pending]
+    client = TestClient(app_mod.app)
+    try:
+        res = client.post("/api/tasks/cancel", json={"ids": [t_pending, t_foreign], "batch": bid}).json()
+        assert res["cancelled"] == [t_pending]
+        assert len(res["failed"]) == 1 and res["failed"][0]["id"] == t_foreign
+        assert db.q("SELECT status FROM tasks WHERE id=?", (t_pending,), one=True)["status"] == "cancelled"
+        assert db.q("SELECT status FROM tasks WHERE id=?", (t_other,), one=True)["status"] == "pending"
+        # 取消指定范围里的最后一项后必须保留空列表而非退回 None（防止 _loop 跑未选中的 t_other）
+        assert core.SCH.scope_ids == []
+
+        d = client.post("/api/tasks/delete", json={"ids": [t_pending], "batch": bid})
+        assert d.status_code == 200 and d.json()["deleted"] == 1
+        assert db.q("SELECT id FROM tasks WHERE id=?", (t_pending,), one=True) is None
+    finally:
+        with core.SCH.lock:
+            core.SCH.scope_ids = None
+

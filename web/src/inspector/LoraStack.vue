@@ -2,6 +2,7 @@
 // LoRA 挂载栈：滑块 + 精确输入（双向）、恢复推荐权重、启停、拖拽排序、权重合计
 import { computed, ref, watch } from 'vue'
 import { S, say } from '../stores/useApp'
+import Icon from '../components/Icon.vue'
 
 const props = defineProps<{ list: any[] }>()
 const emit = defineEmits<{ (e: 'add'): void; (e: 'commit', v: any[]): void }>()
@@ -12,9 +13,10 @@ const list = computed(() => props.list || [])
 const sumOn = computed(() => local.value.filter((l: any) => l.on !== false)
   .reduce((s: number, l: any) => s + Number(l.weight || 0), 0))
 
+const broken = ref(new Set<string>())
 const imgOf = (n: string) => {
-  const note = S.notes[n] || {}
-  return note.img ? `/api/lora_sample?f=${encodeURIComponent(note.img)}` : ''
+  const img = S.notes[n]?.img
+  return img && !broken.value.has(img) ? `/api/lora_sample?f=${encodeURIComponent(img)}` : ''
 }
 const recW = (n: string) => {
   const v = parseFloat(String((S.notes[n] || {}).weight ?? ''))
@@ -80,8 +82,8 @@ function key(i: number, e: KeyboardEvent) {
          @dragover.prevent @drop="onDrop(i)">
       <span class="grip" draggable="true" title="拖住这里调整执行顺序"
             @dragstart="startDrag(i, $event)" @dragend="dragIdx = -1">⋮⋮</span>
-      <img v-if="imgOf(l.name)" class="thumb" :src="imgOf(l.name)" alt="" />
-      <span v-else class="thumb empty"></span>
+      <img v-if="imgOf(l.name)" class="thumb" :src="imgOf(l.name)" alt="" @error="broken.add(S.notes[l.name]?.img)" />
+      <span v-else class="thumb empty" title="暂无可用样图"><Icon n="image" :s="15" /></span>
 
       <div class="main">
         <div class="top" draggable="false" @dragstart.stop.prevent>
@@ -131,7 +133,7 @@ function key(i: number, e: KeyboardEvent) {
 .grip:hover{color:var(--text-primary);background:var(--bg-hover)}
 .grip:active{cursor:grabbing}
 .thumb{width:24px;height:24px;object-fit:cover;border-radius:2px;background:#000;display:block;margin-top:2px}
-.thumb.empty{background:var(--bg-input);box-shadow:inset 0 0 0 1px var(--border-default)}
+.thumb.empty{display:grid;place-items:center;color:var(--text-secondary);background:var(--bg-input);box-shadow:inset 0 0 0 1px var(--border-default)}
 .main{min-width:0;display:flex;flex-direction:column;gap:4px}
 .top{display:flex;align-items:center;gap:4px}
 .nm{flex:1;min-width:0;font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

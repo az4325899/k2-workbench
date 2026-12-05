@@ -1,17 +1,21 @@
 <script setup lang="ts">
-// 任务中心：批次总览 + 异常任务（失败/中断/待补存）+ 一键重试/补存
-import { computed, onMounted, ref, watch } from 'vue'
-import { S, say, refresh, pullState } from '../stores/useApp'
-import { api, type Task } from '../api'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { S, say, refresh, pullState, onSelectionChanged } from '../stores/useApp'
+import { api, type RunResult, type Task } from '../api'
 
-const issues = ref<Task[]>([])
-const counts = ref<Record<string, number>>({})
-const total = ref(0)
-const filter = ref<'recent' | 'all' | 'failed' | 'interrupted' | 'save_failed'>('all')
+const filter = ref<string>(S.queueFilter)
 const allTasks = ref<Task[]>([])
+const loaded = ref(false)
+const loading = ref(false)
+const loadError = ref('')
+const result = ref<{ text: string; error: boolean } | null>(null)
 const busy = ref(false)
 const showLog = ref(false)
 const logs = ref<any[]>([])
+const logError = ref('')
+const logLoading = ref(false)
+let request = 0
+let timer: number | undefined
 const STATUS_TEXT: Record<string, string> = {
   draft: '草稿', pending: '等待', submitting: '提交中', submitted: '已提交',
   running: '生成中', saving: '保存中', completed: '完成', failed: '失败',
@@ -20,80 +24,242 @@ const STATUS_TEXT: Record<string, string> = {
 }
 const stText = (v: string) => STATUS_TEXT[v] || v
 
+const ACTIVE = new Set(['submitting', 'submitted', 'running', 'saving'])
+const repairable = (t: Task) => ['draft', 'pending', 'failed', 'interrupted', 'cancelled'].includes(t.status)
+const retryable = (t: Task) => ['failed', 'interrupted'].includes(t.status)
+const cancellable = (t: Task) => ['pending', 'draft', 'running', 'submitted'].includes(t.status)
+const deletable = (t: Task) => !ACTIVE.has(t.status)
+const selectable = (t: Task) => !['submitting', 'saving'].includes(t.status)
+const needsFix = (t: Task) => retryable(t) || t.status === 'draft' || (t.status === 'pending' && !!t.error)
+const running = computed(() => ['running', 'paused', 'stopping', 'draining'].includes(S.stat.mode))
+const filters = [
+  { key: 'all', label: '全部任务', matches: (_: Task) => true },
+  { key: 'needs_fix', label: '待修正', matches: needsFix },
+  { key: 'issues', label: '异常', matches: (t: Task) => needsFix(t) || ['save_failed', 'recovery_required'].includes(t.status) },
+  { key: 'active', label: '执行中', matches: (t: Task) => ACTIVE.has(t.status) },
+  ...['draft', 'pending', 'failed', 'interrupted', 'save_failed', 'recovery_required', 'completed', 'cancelled']
+    .map(key => ({ key, label: stText(key), matches: (t: Task) => t.status === key })),
+]
+const chosen = computed(() => filters.find(f => f.key === filter.value) || filters[0]!)
+const shown = computed(() => allTasks.value.filter(chosen.value.matches))
+const counts = computed(() => Object.fromEntries(filters.map(f => [f.key, allTasks.value.filter(f.matches).length])))
+const selected = computed(() => allTasks.value.filter(t => S.selTasks.has(t.id) && selectable(t)))
+const selectedRepair = computed(() => selected.value.filter(repairable))
+const selectedCancel = computed(() => selected.value.filter(cancellable))
+const selectedDelete = computed(() => selected.value.filter(deletable))
+const retryIds = computed(() => allTasks.value.filter(retryable).map(t => t.id))
+const saveCount = computed(() => counts.value.save_failed || 0)
+const pendingIds = computed(() => selected.value.filter(t => t.status === 'pending').map(t => t.id))
+const shownSelectable = computed(() => shown.value.filter(selectable))
+const allShownSelected = computed(() => shownSelectable.value.length > 0 && shownSelectable.value.every(t => S.selTasks.has(t.id)))
+
 async function loadLog() {
-  try {
-    const r = await api.genLog(300)
-    logs.value = r.items
-  } catch (e: any) { logs.value = [] }
+  logLoading.value = true
+  logError.value = ''
+  try { logs.value = (await api.genLog(300)).items }
+  catch (e) { logError.value = (e as Error).message }
+  finally { logLoading.value = false }
 }
 
-async function load() {
-  const r = await api.summary(S.batch)
-  issues.value = r.issues
-  counts.value = r.counts
-  total.value = r.total
+async function load(force = false) {
+  const batch = S.batch
+  if (!batch || (loading.value && !force)) return
+  const rid = ++request
+  loading.value = true
   try {
-    const t = await api.tasks(S.batch)
-    allTasks.value = (t.items || []).slice().reverse()
-  } catch { allTasks.value = [] }
-  // 没有异常时默认展示「全部任务」，避免空屏
-  const bad = (r.counts.failed || 0) + (r.counts.save_failed || 0) + (r.counts.interrupted || 0)
-  if (!bad && filter.value === 'all') filter.value = 'recent'
+    const t = await api.tasks(batch, true)
+    if (rid !== request || batch !== S.batch) return
+    allTasks.value = t.items.slice().reverse()
+    loaded.value = true
+    loadError.value = ''
+    const ids = new Set(t.items.filter(selectable).map(row => row.id))
+    let changed = false
+    for (const id of S.selTasks) {
+      if (!ids.has(id)) { S.selTasks.delete(id); changed = true }
+    }
+    if (changed) void onSelectionChanged()
+  } catch (e) {
+    if (rid === request && batch === S.batch) loadError.value = (e as Error).message
+  } finally {
+    if (rid === request) loading.value = false
+  }
 }
-onMounted(load)
-watch(() => S.batch, load)
 
-const shown = computed(() => {
-  if (filter.value === 'recent') return allTasks.value
-  if (filter.value === 'all') return issues.value
-  return issues.value.filter(t => t.status === filter.value)
-})
+watch(() => S.batch, () => {
+  request++
+  allTasks.value = []
+  loaded.value = false
+  loading.value = false
+  loadError.value = ''
+  result.value = null
+  void load()
+}, { immediate: true })
+watch(() => S.queueFilter, value => { if (value && value !== filter.value) filter.value = value }, { flush: 'sync' })
+onMounted(() => { timer = window.setInterval(() => { if (!busy.value) void load() }, 4000) })
+onUnmounted(() => { request++; window.clearInterval(timer) })
 
-const chips = computed(() => {
-  const c = counts.value
-  return [
-    { k: 'completed', t: '完成', n: c.completed || 0, cls: 'ok' },
-    { k: 'running', t: '运行', n: (c.running || 0) + (c.submitted || 0) + (c.saving || 0), cls: 'run' },
-    { k: 'pending', t: '等待', n: (c.pending || 0) + (c.draft || 0), cls: '' },
-    { k: 'failed', t: '失败', n: c.failed || 0, cls: 'bad' },
-    { k: 'save_failed', t: '待补存', n: c.save_failed || 0, cls: 'warn' },
-    { k: 'interrupted', t: '中断', n: c.interrupted || 0, cls: 'bad' },
-  ]
-})
+function selectFilter(value: string) {
+  filter.value = value
+  S.queueFilter = value
+}
 
-async function retryAll() {
-  const ids = issues.value.filter(t => t.status === 'failed' || t.status === 'interrupted').map(t => t.id)
-  if (!ids.length) return say('没有可重试的任务')
+function toggle(id: number) {
+  S.selTasks.has(id) ? S.selTasks.delete(id) : S.selTasks.add(id)
+  void onSelectionChanged()
+}
+function toggleAllShown() {
+  if (allShownSelected.value) {
+    for (const t of shownSelectable.value) S.selTasks.delete(t.id)
+  } else {
+    for (const t of shownSelectable.value) S.selTasks.add(t.id)
+  }
+  void onSelectionChanged()
+}
+
+function correct(task?: Task) {
+  if (task) {
+    S.selTasks.clear()
+    S.selTasks.add(task.id)
+  } else {
+    const keep = new Set(selectedRepair.value.map(t => t.id))
+    for (const id of [...S.selTasks]) if (!keep.has(id)) S.selTasks.delete(id)
+  }
+  if (!S.selTasks.size) return
+  S.scope = 'task'
+  S.inspMode = 'config'
+  void onSelectionChanged()
+}
+
+async function action(label: string, work: () => Promise<string>) {
+  const batch = S.batch
   busy.value = true
+  result.value = null
   try {
-    await api.retryBatch(ids)
-    say(`已批量重试 ${ids.length} 个任务`)
-    await load()
+    const text = await work()
+    if (batch === S.batch) result.value = { text, error: false }
+    say(text)
+  } catch (e) {
+    const text = `${label}失败：${(e as Error).message}`
+    if (batch === S.batch) result.value = { text, error: true }
+    say(text)
+  } finally {
+    if (batch === S.batch) await Promise.allSettled([load(true), refresh()])
+    busy.value = false
+  }
+}
+
+function requireRun(r: RunResult) {
+  if (!r.ok) throw new Error(r.error || '服务未接受任务')
+}
+
+function retryAll() {
+  void action('批量重试', async () => {
+    const r = await api.retryBatch(retryIds.value, S.batch, true)
+    requireRun(r)
+    return `已提交 ${r.count ?? 0} 个失败或中断任务重试`
+  })
+}
+
+function resaveAll() {
+  void action('批量补存', async () => {
+    const r = await api.resaveBatch(S.batch)
+    if (!r.ok) throw new Error(`已保存 ${r.saved}/${r.total} 个任务，其余任务仍待补存`)
+    return `补存完成 ${r.saved}/${r.total}`
+  })
+}
+
+function retryOne(id: number) {
+  void action('重试', async () => {
+    requireRun(await api.retry(id, S.batch))
+    return `已提交任务 #${id} 重试`
+  })
+}
+
+function resaveOne(id: number) {
+  void action('补存', async () => {
+    const r = await api.resave(id, S.batch)
+    if (!r.ok) throw new Error(r.error || '任务仍待补存')
+    return `任务 #${id} 补存成功`
+  })
+}
+
+function confirmRecovery(t: Task) {
+  const detail = t.prompt_id ? `\nComfyUI Prompt ID：${t.prompt_id}` : ''
+  if (!window.confirm(`任务 #${t.id}${detail}\n请先检查 ComfyUI 的队列、历史和输出。确认任务未运行且没有可恢复成图后，才能将它标记为可手动重试。`)) return
+  void action('人工确认', async () => {
+    const r = await api.confirmRecovery(t.id, S.batch)
+    if (!r.ok) throw new Error('服务未接受确认')
+    selectFilter('cancelled')
+    return `已确认任务 #${t.id}，可手动重试`
+  })
+}
+
+function refreeze(ids: number[]) {
+  void action('重新冻结', async () => {
+    const r = await api.refreeze(ids, S.batch)
+    if (!r.ok || !r.frozen) throw new Error('没有重建任何任务快照')
+    return `已重新冻结 ${r.frozen} 个任务，可在等待列表生成`
+  })
+}
+
+function editPrompt(task: Task) {
+  const prompt = window.prompt('修改提示词并重新冻结任务', task.prompt)?.trim()
+  if (!prompt || prompt === task.prompt) return
+  void action('更新提示词', async () => {
+    await api.updateTask(task.id, { prompt, refreeze: true })
+    return `已修改任务 #${task.id} 的提示词并重新冻结`
+  })
+}
+
+function runSelected() {
+  const ids = pendingIds.value
+  if (!ids.length) return
+  void action('生成选中任务', async () => {
+    requireRun(await api.run(S.batch, ids))
+    return `已提交 ${ids.length} 个选中的等待任务`
+  })
+}
+
+function stopQueue(interrupt: boolean) {
+  if (interrupt && !window.confirm('将中断当前正在执行的 ComfyUI 任务并停止后续自动派发，继续？')) return
+  void action(interrupt ? '中断当前任务' : '停止派发', async () => {
+    const r = await api.stop(interrupt, interrupt ? 'current' : 'dispatch')
     await pullState()
-  } finally { busy.value = false }
+    if (r.ok === false) throw new Error(r.error || r.note || '停止失败')
+    return r.note || (interrupt ? '已取消当前任务' : '已停止派发')
+  })
 }
 
-async function resaveAll() {
-  busy.value = true
-  try {
-    const r = await fetch('/api/resave_batch', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ batch: S.batch }),
-    }).then(x => x.json())
-    say(`补存完成：${r.saved}/${r.total}`)
-    await load(); await refresh()
-  } finally { busy.value = false }
+function cancelTasks(tasks: Task[]) {
+  if (!tasks.length) return
+  const hasRunning = tasks.some(t => t.status === 'running' || t.status === 'submitted')
+  if (hasRunning && !window.confirm(`选中任务包含运行中/已提交任务（共 ${tasks.length} 项），将向 ComfyUI 请求中断或移除排队，继续？`)) return
+  const ids = tasks.map(t => t.id)
+  void action('取消任务', async () => {
+    const r = await api.cancelTasks(ids, S.batch)
+    for (const id of r.cancelled) S.selTasks.delete(id)
+    void onSelectionChanged()
+    await pullState()
+    if (r.failed.length) {
+      const head = r.failed[0]
+      if (!r.cancelled.length) throw new Error(head.error)
+      throw new Error(`已取消 ${r.cancelled.length} 个，${r.failed.length} 个失败（#${head.id}：${head.error}）`)
+    }
+    return `已取消 ${r.cancelled.length} 个任务` + (r.stoppedDispatch ? '，并停止后续自动派发' : '')
+  })
 }
 
-async function retryOne(id: number) {
-  await api.retry(id, S.batch)
-  say(`已重试任务 #${id}`)
-  await load(); await pullState()
-}
-async function resaveOne(id: number) {
-  const r = await api.resave(id)
-  say(r.saved ? `任务 #${id} 补存成功` : `任务 #${id} 补存失败`)
-  await load(); await refresh()
+function deleteTasks(tasks: Task[]) {
+  if (!tasks.length) return
+  if (!window.confirm(`确定删除这 ${tasks.length} 条任务记录？（已生成的作品文件不会删除）`)) return
+  const ids = tasks.map(t => t.id)
+  void action('删除任务', async () => {
+    await api.deleteTasks(ids, S.batch)
+    for (const id of ids) S.selTasks.delete(id)
+    void onSelectionChanged()
+    await pullState()
+    return `已删除 ${ids.length} 条任务记录`
+  })
 }
 </script>
 
@@ -101,56 +267,92 @@ async function resaveOne(id: number) {
   <main class="queue">
     <div class="bar">
       <b>任务中心</b>
-      <span class="mono">{{ S.batches.find(b => b.id === S.batch)?.name || '—' }} · {{ total }} 个任务</span>
+      <span class="mono">{{ S.batches.find(b => b.id === S.batch)?.name || '未选择批次' }}</span>
       <div class="grow"></div>
-      <button :disabled="busy" @click="retryAll">仅重试失败项</button>
-      <button :disabled="busy" @click="resaveAll">批量补存</button>
+      <template v-if="running">
+        <button class="ghost" :disabled="busy" @click="stopQueue(false)">停止派发</button>
+        <button class="ghost danger" :disabled="busy" @click="stopQueue(true)">中断当前任务</button>
+      </template>
+      <button :disabled="busy || !retryIds.length" @click="retryAll">批量重试失败及中断</button>
+      <button :disabled="busy || !saveCount" @click="resaveAll">批量补存</button>
+      <button class="ghost" :disabled="busy || loading || !S.batch" @click="load(true)">刷新</button>
       <button class="ghost" @click="showLog = !showLog; if (showLog) loadLog()">生成日志</button>
     </div>
 
-    <div class="chips">
-      <span v-for="c in chips" :key="c.k" class="chip" :class="c.cls">
-        {{ c.t }} <b>{{ c.n }}</b>
-      </span>
+    <div class="filters">
+      <button v-for="f in filters" :key="f.key" class="ghost" :class="{ on: filter === f.key }"
+              :aria-pressed="filter === f.key" @click="selectFilter(f.key)">
+        {{ f.label }} <b v-if="loaded">{{ counts[f.key] }}</b>
+      </button>
     </div>
 
-    <div class="filters">
-      <button v-for="f in [{ k: 'recent', t: '全部任务' }, { k: 'all', t: '异常' }, { k: 'failed', t: '失败' }, { k: 'interrupted', t: '中断' }, { k: 'save_failed', t: '待补存' }]"
-              :key="f.k" class="ghost" :class="{ on: filter === f.k }" @click="filter = f.k as any">{{ f.t }}</button>
-      <div class="grow"></div>
-      <span class="mono">{{ shown.length }} 条</span>
+    <div v-if="selected.length" class="selection">
+      <span class="mono">已选 {{ selected.length }} 个任务</span>
+      <button :disabled="busy || !selectedRepair.length" @click="correct()">修正选中参数</button>
+      <button :disabled="busy || !selectedRepair.length" @click="refreeze(selectedRepair.map(t => t.id))">重新冻结选中</button>
+      <button :disabled="busy || !pendingIds.length" @click="runSelected">生成选中等待项</button>
+      <button class="ghost" :disabled="busy || !selectedCancel.length" @click="cancelTasks(selectedCancel)">取消选中 ({{ selectedCancel.length }})</button>
+      <button class="ghost danger" :disabled="busy || !selectedDelete.length" @click="deleteTasks(selectedDelete)">删除选中 ({{ selectedDelete.length }})</button>
+      <button class="ghost" :disabled="busy" @click="S.selTasks.clear(); onSelectionChanged()">清除勾选</button>
+      <span v-if="S.scope === 'task'" class="mono">修改右侧参数后，点击「重新冻结选中」应用到生成快照</span>
     </div>
+    <p v-if="loadError" class="notice bad" role="alert">读取任务失败：{{ loadError }}{{ loaded ? '。列表显示上次刷新结果。' : '' }}</p>
+    <p v-if="result" class="notice" :class="{ bad: result.error }" role="status">{{ result.text }}</p>
 
     <div v-if="showLog" class="logpanel scroll">
       <div class="mono dim" style="padding:6px 12px">
         生成日志（输出目录 _studio_log.jsonl）· {{ logs.length }} 条
       </div>
-      <div v-for="(l, i) in logs" :key="i" class="logline mono">
-        <span class="dim">{{ l.ts || l.time || '' }}</span>
-        <span>{{ l.msg || l.event || JSON.stringify(l) }}</span>
-      </div>
-      <div v-if="!logs.length" class="hint" style="padding:8px 12px">暂无日志</div>
+      <p v-if="logLoading" class="notice" role="status">正在读取生成日志…</p>
+      <p v-else-if="logError" class="notice bad" role="alert">读取日志失败：{{ logError }}</p>
+      <template v-else>
+        <div v-for="(l, i) in logs" :key="i" class="logline mono">
+          <span class="dim">{{ l.ts || l.time || '' }}</span>
+          <span>{{ l.msg || l.event || JSON.stringify(l) }}</span>
+        </div>
+        <p v-if="!logs.length" class="notice">暂无日志</p>
+      </template>
     </div>
 
-    <div class="body scroll">
+    <div class="body scroll" :aria-busy="loading">
       <table v-if="shown.length">
-        <thead><tr><th>#</th><th>名字</th><th>状态</th><th>原因</th><th></th></tr></thead>
+        <thead><tr>
+          <th><input v-if="shownSelectable.length" type="checkbox" aria-label="全选当前列表任务"
+                     :checked="allShownSelected" :disabled="busy" @change="toggleAllShown" /></th>
+          <th>#</th><th>名字</th><th>状态</th><th>原因</th><th>操作</th>
+        </tr></thead>
         <tbody>
           <tr v-for="t in shown" :key="t.id">
+            <td><input v-if="selectable(t)" type="checkbox" :aria-label="`勾选任务 ${t.id}`"
+                       :checked="S.selTasks.has(t.id)" :disabled="busy" @change="toggle(t.id)" /></td>
             <td class="mono">{{ t.id }}</td>
-            <td class="nm">{{ t.name }}</td>
+            <td class="nm" :title="t.name">{{ t.name }}</td>
             <td><span class="st" :class="t.status">{{ stText(t.status) }}</span></td>
-            <td class="mono why">{{ t.save_error || t.error || '—' }}</td>
-            <td>
-              <button v-if="t.status === 'save_failed'" class="ghost mini" @click="resaveOne(t.id)">补存</button>
-              <button v-else class="ghost mini" @click="retryOne(t.id)">重试</button>
+            <td class="why">
+              <span>{{ t.save_error || t.recovery_reason || t.error || '—' }}</span>
+              <small v-if="t.status === 'recovery_required' && t.prompt_id" class="mono">Prompt ID {{ t.prompt_id }}</small>
+            </td>
+            <td class="tools">
+              <button v-if="t.status === 'save_failed'" :disabled="busy" class="ghost mini" @click="resaveOne(t.id)">补存</button>
+              <button v-if="t.status === 'recovery_required'" :disabled="busy" class="ghost mini" @click="confirmRecovery(t)">人工确认</button>
+              <button v-if="retryable(t) || t.status === 'cancelled'" :disabled="busy" class="ghost mini" @click="retryOne(t.id)">重试</button>
+              <button v-if="cancellable(t)" :disabled="busy" class="ghost mini" @click="cancelTasks([t])">
+                {{ ['running', 'submitted'].includes(t.status) ? '中断取消' : '取消' }}
+              </button>
+              <template v-if="repairable(t)">
+                <button :disabled="busy" class="ghost mini" @click="correct(t)">参数修正</button>
+                <button :disabled="busy" class="ghost mini" @click="refreeze([t.id])">重新冻结</button>
+                <button :disabled="busy" class="ghost mini" @click="editPrompt(t)">改提示词</button>
+              </template>
+              <button v-if="deletable(t)" :disabled="busy" class="ghost mini danger" @click="deleteTasks([t])">删除</button>
             </td>
           </tr>
         </tbody>
       </table>
-      <div v-else class="empty">
-        <b>{{ filter === 'recent' ? '这个批次还没有任务' : '没有异常任务' }}</b>
-        <span>{{ filter === 'recent' ? '写下提示词并生成后，任务会出现在这里' : '失败、中断或待补存的任务会出现在这里' }}</span>
+      <div v-else-if="!S.batch" class="empty">请选择批次</div>
+      <div v-else-if="!loaded && loading" class="empty" role="status">正在读取任务…</div>
+      <div v-else-if="loaded" class="empty">
+        <b>{{ filter === 'all' ? '这个批次还没有任务' : `没有「${chosen.label}」任务` }}</b>
       </div>
     </div>
   </main>
@@ -160,18 +362,13 @@ async function resaveOne(id: number) {
 .logpanel{max-height:220px;border-bottom:1px solid var(--border-subtle);background:var(--bg-input)}
 .logline{display:flex;gap:8px;padding:2px 12px;font-size:10.5px;color:var(--text-secondary)}
 .logline .dim{color:var(--text-group);min-width:64px}
-.queue{grid-row:2;grid-column:2/-1;background:var(--bg-canvas);display:flex;flex-direction:column;min-height:0}
-.bar{display:flex;align-items:center;gap:10px;padding:8px 12px;background:var(--bg-surface);
+.queue{grid-row:2;grid-column:2;background:var(--bg-canvas);display:flex;flex-direction:column;min-height:0;min-width:0}
+.bar{display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:8px 12px;background:var(--bg-surface);
   border-bottom:1px solid var(--border-subtle)}
-.chips{display:flex;gap:8px;padding:10px 12px;flex-wrap:wrap}
-.chip{font-size:11.5px;color:var(--text-group);border:1px solid var(--border-default);border-radius:999px;
-  padding:2px 10px}
-.chip b{color:var(--text-primary);margin-left:4px}
-.chip.ok b{color:var(--success)}
-.chip.bad b{color:var(--danger)}
-.chip.warn b{color:var(--warning)}
-.chip.run b{color:var(--accent)}
-.filters{display:flex;align-items:center;gap:6px;padding:0 12px 8px}
+.selection,.filters{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:8px 12px}
+.selection{border-bottom:1px solid var(--border-subtle)}
+.notice{margin:0;padding:6px 12px;color:var(--text-secondary)}
+.notice.bad{color:var(--danger)}
 .filters .ghost{font-size:11.5px;padding:2px 9px}
 .filters .ghost.on{background:var(--bg-selected);color:var(--text-primary)}
 .body{flex:1;overflow:auto;padding:0 12px 16px}
@@ -181,10 +378,14 @@ th{text-align:left;color:var(--text-group);font-size:11px;font-weight:600;paddin
 td{padding:6px 8px;border-bottom:1px solid var(--border-subtle)}
 tr:hover td{background:var(--bg-hover)}
 .nm{max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.why{max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-group)}
+.why{max-width:420px;overflow-wrap:anywhere;color:var(--text-group)}
+.why small{display:block}
+.tools{min-width:140px}
+.tools button{margin:2px}
 .st{font-size:10.5px;padding:1px 6px;border:1px solid var(--border-default);border-radius:3px;color:var(--text-group)}
 .st.failed,.st.interrupted,.st.recovery_required{color:var(--danger);border-color:rgba(215,124,124,.4)}
 .st.save_failed{color:var(--warning);border-color:rgba(214,180,119,.4)}
+.danger{color:var(--danger)}
 .mini{padding:0 8px;font-size:11px}
 .empty{display:flex;flex-direction:column;align-items:center;gap:6px;padding:60px 0;color:var(--text-group)}
 .empty b{color:var(--text-secondary);font-size:14px}

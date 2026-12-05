@@ -5,7 +5,7 @@ import struct
 import sys
 import time
 
-sys.path.insert(0, r"F:/workbuddy/2026-11-22-01-14-23/studio")
+sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[1]))
 import core  # noqa: E402
 
 try:

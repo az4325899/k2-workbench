@@ -1,4 +1,32 @@
-__pycache__/
-*.pyc
+# 运行时数据与个人内容（绝不入库）
 data/
+output/
+uploads/
+lora_samples/
+lora_notes.json
+*.db
+*.db-wal
+*.db-shm
 *.log
+test-results/
+
+# 构建产物与依赖
+dist/
+web/node_modules/
+node_modules/
+web/dist/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# 本地环境与备份
+.env
+.env.*
+*.bundle
+legacy/
+static/studio.html
+studio_server.py
