@@ -769,7 +769,7 @@ const ratioOpts = computed(() => {
         <button class="allbtn" :class="{ on: !f.batch }" @click="pickBatch(0)">全部批次</button>
         <ProjectPanel mode="filter" :active-id="f.batch" @pick="pickBatch" />
       </aside>
-      <div class="gbody">
+      <div class="gbody review-surface">
       <div ref="stageEl" class="gstage scroll" @scroll="onScroll">
         <div v-if="locateLoading || locateError || showLocated" class="locatebar" role="status">
           <span v-if="locateLoading">正在定位作品 #{{ locateId }}…</span>
@@ -1027,7 +1027,7 @@ const ratioOpts = computed(() => {
   border:1px solid var(--border-default);box-shadow:none;color:var(--text-secondary)}
 .gproj .allbtn.on{background:var(--bg-selected);color:var(--text-primary)}
 .gproj :deep(.proj){border-right:0;flex:1;min-height:0}
-.gbody{flex:1;display:flex;min-height:0;min-width:0}
+.gbody{flex:1;display:flex;min-height:0;min-width:0;background:var(--bg-canvas)}
 .gstage{flex:1;min-width:0;padding:14px 16px 28px}
 .grid{display:grid;align-items:start}
 .mason{column-gap:10px}

@@ -4,6 +4,7 @@ import { computed, onMounted, ref } from 'vue'
 import { S, say, writeSetting, loadScope, refresh } from '../stores/useApp'
 import { api } from '../api'
 import Seg from './Seg.vue'
+import { setTheme, theme, themes } from '../stores/useTheme'
 
 const s = computed(() => S.settings)
 onMounted(() => { loadCiv(); loadComfy() })
@@ -124,6 +125,13 @@ async function caps(force: number) {
       </header>
 
       <div class="body scroll">
+        <section>
+          <div class="grp">界面外观</div>
+          <label class="lbl" for="studio-theme">界面配色</label>
+          <select id="studio-theme" :value="theme" @change="setTheme(($event.target as HTMLSelectElement).value)">
+            <option v-for="option in themes" :key="option.id" :value="option.id">{{ option.label }}</option>
+          </select>
+        </section>
         <section>
           <div class="grp">输出</div>
           <label class="lbl">输出目录</label>

@@ -275,7 +275,7 @@ function applyHandoff() {
       <button class="primary tiny" @click="applyHandoff">填入编辑器</button>
     </div>
 
-    <section class="results" :class="{ shut: !previewOpen }">
+    <section class="results review-surface" :class="{ shut: !previewOpen }">
       <div class="rh" @click="previewOpen = !previewOpen">
         <button class="ghost tiny" :title="previewOpen ? '折叠当前结果' : '展开当前结果'">{{ previewOpen ? '▾' : '▸' }}</button>
         <b>当前批次结果</b>

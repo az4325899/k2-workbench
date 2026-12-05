@@ -134,7 +134,7 @@ watch(() => props.start, v => { idx.value = v })
 </script>
 
 <template>
-  <div class="vw" :class="{ 'with-diff': showDiff }" :style="{ background: bgColor }">
+  <div class="vw review-surface" :class="{ 'with-diff': showDiff }" :style="{ background: bgColor }">
     <header>
       <span class="mono">{{ idx + 1 }} / {{ images.length }}</span>
       <span class="mono" v-if="cur">{{ cur.w }}×{{ cur.h }} · S:{{ cur.seed }}</span>

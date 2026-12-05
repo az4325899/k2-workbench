@@ -38,6 +38,53 @@
   --mono:"JetBrains Mono","Cascadia Mono",Consolas,monospace;
   --sans:"Inter","Segoe UI","Microsoft YaHei",system-ui,sans-serif;
 }
+:root[data-theme]:not([data-theme='classic']){
+  --highlight-top:none;
+  color-scheme:dark;
+}
+:root[data-theme='graphite']{
+  --bg-app:#141415; --bg-surface:#1C1C1E; --bg-elevated:#28282B;
+  --bg-input:#171719; --bg-hover:#303033; --bg-selected:#353538;
+  --text-primary:#F5F5F7; --text-secondary:#C5C5CA; --text-group:#AAAAB1; --text-mono:#C2C2CC;
+  --accent:#84B5FF; --accent-hover:#A2C8FF; --accent-fg:#102139;
+  --border-subtle:#343438; --border-default:#48484D; --border-selected:#77777F;
+}
+:root[data-theme='titanium']{
+  --bg-app:#171614; --bg-surface:#201F1D; --bg-elevated:#2A2926;
+  --bg-input:#181715; --bg-hover:#34322F; --bg-selected:#3A3733;
+  --text-primary:#F4F1EA; --text-secondary:#D2CDC3; --text-group:#B4ADA0; --text-mono:#CCC5B9;
+  --accent:#E1CCAE; --accent-hover:#EFDDC2; --accent-fg:#2B231A;
+  --border-subtle:#3B3834; --border-default:#504C45; --border-selected:#81766A;
+}
+:root[data-theme='silver']{
+  color-scheme:light;
+  --bg-canvas:#ECECF0;
+  --bg-app:#ECECF0; --bg-surface:#F5F5F7; --bg-elevated:#FFFFFF;
+  --bg-input:#FFFFFF; --bg-hover:#E7E7EC; --bg-selected:#DEDEE5;
+  --text-primary:#1D1D1F; --text-secondary:#45454A; --text-group:#55555D; --text-mono:#484850;
+  --accent:#0066CC; --accent-hover:#0057B0; --accent-fg:#FFFFFF;
+  --border-subtle:#DADAE0; --border-default:#B9BAC3; --border-selected:#737782;
+  --success:#276641; --warning:#795000; --danger:#AD282D;
+  --scroll-thumb:#777984;
+}
+:root[data-theme='ink']{
+  --bg-app:#101C22; --bg-surface:#18282E; --bg-elevated:#23383F;
+  --bg-input:#122026; --bg-hover:#2B4148; --bg-selected:#304851;
+  --text-primary:#EFF6F7; --text-secondary:#C0D3D6; --text-group:#9EB9BC; --text-mono:#B8CFD2;
+  --accent:#9DDFD8; --accent-hover:#B5EAE5; --accent-fg:#122D2B;
+  --border-subtle:#30474D; --border-default:#426067; --border-selected:#759196;
+}
+/* Light chrome surrounds the neutral dark review areas. */
+[data-theme='silver'] .review-surface{
+  color-scheme:dark;
+  color:var(--text-primary);
+  --bg-canvas:#0B0B0C; --bg-app:#121315; --bg-surface:#18191C; --bg-elevated:#202226;
+  --bg-input:#16171A; --bg-hover:#25272C; --bg-selected:#26282D;
+  --text-primary:#F0F1F3; --text-secondary:#B4B8C0; --text-group:#A4A7AE; --text-mono:#B4B8C0;
+  --border-subtle:#34363B; --border-default:#48484D; --border-selected:#64676E;
+  --accent:#84B5FF; --accent-hover:#A2C8FF; --accent-fg:#102139;
+  --success:#77B99A; --warning:#D6B477; --danger:#D77C7C; --scroll-thumb:#52545B;
+}
 *{box-sizing:border-box}
 html,body,#app{height:100%;margin:0}
 body{
@@ -93,6 +140,6 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:var(--border-s
 .lbl{font-size:var(--fs-12);color:var(--text-secondary);margin-bottom:4px;display:block;text-align:left}
 .row{display:flex;align-items:center;gap:var(--sp2)}
 .grow{flex:1}
-.scroll{overflow:auto;scrollbar-width:thin;scrollbar-color:#3a3d44 transparent}
+.scroll{overflow:auto;scrollbar-width:thin;scrollbar-color:var(--scroll-thumb,#3A3D44) transparent}
 .scroll::-webkit-scrollbar{width:8px;height:8px}
-.scroll::-webkit-scrollbar-thumb{background:#3a3d44;border-radius:4px}
+.scroll::-webkit-scrollbar-thumb{background:var(--scroll-thumb,#3A3D44);border-radius:4px}
