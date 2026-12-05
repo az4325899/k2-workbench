@@ -28,7 +28,9 @@ import core
 import meta_reader
 from core import DB, SCH, notes, lora_lib, parse_prompts, now, jload, LORA_NOTES, SAMPLES
 
-app = FastAPI(title="Krea Studio", version="2.1.2")
+app = FastAPI(title="Krea Studio", version="2.1.3")
+APP_VERSION = "2.1.3"
+UPDATE_REPO = "az4325899/k2-workbench"
 # 标签库、作品列表等 JSON 体积变大后压缩返回，局域网/本机都能少传一半以上
 from fastapi.middleware.gzip import GZipMiddleware  # noqa: E402
 app.add_middleware(GZipMiddleware, minimum_size=1024)
@@ -1684,6 +1686,57 @@ def config_reset(p: dict | None = None):
     DB.set_settings(fresh)
     DB.x("UPDATE batches SET overrides=NULL")
     return ok(restored=len(fresh))
+
+
+@app.get("/api/update/check")
+def update_check():
+    """检查 GitHub 上的最新 Release；失败时如实返回，不伪造「已是最新」。"""
+    import urllib.request
+
+    url = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
+    req = urllib.request.Request(url, headers={
+        "Accept": "application/vnd.github+json",
+        "User-Agent": f"krea-studio/{APP_VERSION}",
+    })
+
+    def as_tuple(v: str) -> tuple[int, int, int]:
+        out = []
+        for part in str(v).lstrip("vV").split(".")[:3]:
+            digits = "".join(ch for ch in part if ch.isdigit())
+            out.append(int(digits) if digits else 0)
+        return tuple((out + [0, 0, 0])[:3])  # type: ignore[return-value]
+
+    data = None
+    error = ""
+    for opener, label in ((core.OP, "直连"), (None, "系统代理")):
+        try:
+            if opener is not None:
+                with opener.open(req, timeout=10) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+            else:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+            error = ""
+            break
+        except Exception as exc:
+            error = f"{label}：{exc}"
+    if data is None:
+        return {"ok": False, "current": APP_VERSION, "error": error or "无法连接 GitHub"}
+
+    latest = str(data.get("tag_name") or "")
+    assets = [{"name": a.get("name", ""), "url": a.get("browser_download_url", ""),
+               "size": int(a.get("size") or 0)}
+              for a in (data.get("assets") or [])]
+    return {
+        "ok": True,
+        "current": APP_VERSION,
+        "latest": latest,
+        "newer": as_tuple(latest) > as_tuple(APP_VERSION),
+        "url": data.get("html_url") or "",
+        "notes": data.get("body") or "",
+        "assets": assets,
+        "checked_at": now(),
+    }
 
 
 @app.get("/api/config/export")

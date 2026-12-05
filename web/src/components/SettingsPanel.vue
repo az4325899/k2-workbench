@@ -11,8 +11,21 @@ const panelEl = ref<HTMLElement>()
 useDialogFocus(computed(() => S.settingsOpen), panelEl, () => { S.settingsOpen = false })
 
 const s = computed(() => S.settings)
-onMounted(() => { loadCiv(); loadComfy() })
+onMounted(() => { loadCiv(); loadComfy(); void checkUpdate() })
 const w = (k: string, v: any) => writeSetting(k, v)
+
+/* ---------------- 版本与更新 ---------------- */
+const update = ref<any>(null)
+const updateBusy = ref(false)
+async function checkUpdate() {
+  if (updateBusy.value) return
+  updateBusy.value = true
+  try { update.value = await api.updateCheck() }
+  catch (e: any) { update.value = { ok: false, current: '', error: e.message } }
+  finally { updateBusy.value = false }
+}
+const portable = computed(() =>
+  (update.value?.assets || []).find((a: any) => /portable/i.test(a.name)) || null)
 
 /* ---------------- ComfyUI 启动器 ---------------- */
 const comfy = ref<any>(null)
@@ -140,6 +153,24 @@ async function caps(force: number) {
       </header>
 
       <div class="body scroll">
+        <section>
+          <div class="grp">版本与更新</div>
+          <div class="row">
+            <span class="mono">当前 {{ update?.current || '—' }}</span>
+            <button class="ghost" :disabled="updateBusy" @click="checkUpdate">{{ updateBusy ? '检查中…' : '检查更新' }}</button>
+            <a v-if="update?.newer && update.url" class="link" :href="update.url" target="_blank" rel="noopener">查看 {{ update.latest }} →</a>
+          </div>
+          <p v-if="update && !update.ok" class="hint warn">检查失败：{{ update.error }}（不影响本地使用）</p>
+          <template v-else-if="update?.newer">
+            <p class="hint">发现新版本 {{ update.latest }}。便携版请下载文件名含 portable 的压缩包，解压后替换整个目录，data 与 output 可原样保留。</p>
+            <a v-if="portable" class="link" :href="portable.url" target="_blank" rel="noopener">下载便携版 {{ update.latest }}</a>
+          </template>
+          <p v-else-if="update?.ok" class="hint">已是最新版本。</p>
+          <details v-if="update?.newer && update.notes" class="noteswrap">
+            <summary>更新说明</summary>
+            <pre class="logbox">{{ update.notes }}</pre>
+          </details>
+        </section>
         <section>
           <div class="grp">界面外观</div>
           <label class="lbl" for="studio-theme">界面配色</label>
@@ -307,4 +338,8 @@ section{padding:12px 0;border-bottom:1px solid var(--border-subtle)}
 .grp{padding:0 0 8px}
 .lbl{display:block;font-size:var(--fs-12);color:var(--text-secondary);margin-bottom:4px}
 .row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.link{color:var(--text-primary);font-size:var(--fs-12);text-decoration:none;border-bottom:1px solid var(--border-selected)}
+.link:hover{color:var(--accent)}
+.noteswrap{margin-top:8px;font-size:var(--fs-11)}
+.noteswrap summary{cursor:pointer;color:var(--text-secondary)}
 </style>

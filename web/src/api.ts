@@ -154,6 +154,11 @@ export const api = {
   setParam: (key: string, value: any, opts: { scope?: string; batch?: number; ids?: number[] } = {}) =>
     j<{ layer: string; effective: any }>('/api/param', { key, value, ...opts }),
   configExport: () => j<any>('/api/config/export'),
+  updateCheck: () => j<{
+    ok: boolean; current: string; latest?: string; newer?: boolean
+    url?: string; notes?: string; error?: string
+    assets?: { name: string; url: string; size: number }[]
+  }>('/api/update/check'),
   configImport: (settings: Settings) => j<{ ok: boolean; applied: number; ignored: string[] }>('/api/config/import', { settings }),
   comfyLaunchStatus: () => j<{
     alive: boolean; launching: boolean; dir: string; python: string; args: string
