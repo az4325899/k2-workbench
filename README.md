@@ -1,4 +1,6 @@
 # Studio
+
+**krea2工作台** · 本地 AI 图像批量生产工作台
 作者：41best
 
 ![tests](https://github.com/az4325899/k2-workbench/actions/workflows/tests.yml/badge.svg)
