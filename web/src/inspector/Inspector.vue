@@ -493,6 +493,9 @@ async function applyPreset(n: string) {
                       @update:model-value="(v: number) => put('denoise', v)"
                       :overridden="isOverridden('denoise')" @unlock="unlock('denoise')" />
         </div>
+        <div v-if="Number(eff('cfg') ?? 1) <= 1.01" class="hint cfg-off" role="status">
+          当前 CFG = {{ Number(eff('cfg') ?? 1) }}：负面提示词不参与采样，写多写少都不影响这张图。要让它生效，把 CFG 调到 1.05 以上。
+        </div>
         <div style="margin-top:8px">
           <SearchSelect :model-value="eff('sampler')" :options="samplers" :stale="S.caps.stale"
                         ckey="sampler" label="采样器" @update:model-value="(v: string) => put('sampler', v)" />
@@ -642,5 +645,6 @@ section{border-bottom:1px solid var(--border-subtle)}
   box-shadow:0 -8px 16px rgba(0,0,0,.25)}
 .est{display:flex;align-items:baseline;gap:5px;color:var(--text-group)}
 .est b{color:var(--text-primary);font-size:15px;font-weight:600}
+.cfg-off{margin-top:6px;color:var(--warning);line-height:1.5}
 .est .draftn{margin-left:6px;color:var(--warning);font-size:10.5px}
 </style>

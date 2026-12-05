@@ -1,6 +1,9 @@
 # Studio
 作者：41best
 
+![tests](https://github.com/az4325899/k2-/actions/workflows/tests.yml/badge.svg)
+![license](https://img.shields.io/badge/license-MIT-blue)
+
 本地 AI 图像批量生产工作台：围绕 ComfyUI 做「提示词入库 → 参数冻结 → 顺序排队 → 自动保存 → 作品管理」。
 任务、参数、作品都存在本地 SQLite 里，关浏览器、刷新、重启服务都不会丢；每张图入队时冻结完整参数，事后可复现。
 

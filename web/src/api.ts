@@ -234,6 +234,16 @@ export const api = {
   preset: (name: string) => j<{ settings: Settings }>('/api/preset', { name }),
   loraStats: () => j<{ items: { name: string; uses: number }[] }>('/api/lora/stats'),
   inspirationCatalog: () => j<{ categories: any[]; tags: any[]; counts: any }>('/api/inspiration/catalog'),
+  inspirationCategories: () => j<{ categories: any[] }>('/api/inspiration/categories'),
+  inspirationTags: (p: { q?: string; category?: number; fav?: number; limit?: number; offset?: number }) => {
+    const qs = new URLSearchParams()
+    if (p.q) qs.set('q', p.q)
+    if (p.category) qs.set('category', String(p.category))
+    if (p.fav !== undefined) qs.set('fav', String(p.fav))
+    qs.set('limit', String(p.limit ?? 60))
+    qs.set('offset', String(p.offset ?? 0))
+    return j<{ total: number; items: any[] }>('/api/inspiration/tags?' + qs.toString())
+  },
   comboApply: (name: string, scope = 'global', batch?: number) =>
     j<{ layer: string; applied: Settings }>('/api/combo/apply', { name, scope, batch }),
   scope: (batch: number, ids: number[]) =>

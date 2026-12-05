@@ -279,7 +279,7 @@ function applyHandoff() {
           <Viewfinder :ratio="runningTask.ratio || '2:3'" :step="P.step" :total="P.total"
                       :preview="P.preview" :label="runningTask.name" />
         </div>
-        <div class="thumbs" :class="{ big: thumbW >= 260 }" :style="thumbsStyle">
+        <div class="thumbs" :class="{ big: thumbW >= 260, sparse: !!results.length && results.length < 12 }" :style="thumbsStyle">
           <figure v-for="im in results" :key="im.id" class="th"
                   :class="{ on: reusedImage === im.id }"
                   :style="{ '--ar': arOf(im) }"
@@ -352,6 +352,7 @@ function applyHandoff() {
 .qchip.bad b{color:var(--danger)}
 .rbody{display:flex;gap:12px;padding:0 12px 12px;min-height:0;overflow:hidden;flex:1}
 .live{flex:0 0 clamp(150px,16vw,220px);min-height:0;max-height:100%;overflow:hidden}
+.thumbs.sparse{align-content:center}
 .thumbs{flex:1;min-width:0;min-height:0;overflow-y:auto;display:grid;align-content:start;
   grid-auto-rows:max-content;grid-template-columns:repeat(auto-fill,minmax(148px,1fr));
   gap:8px;padding:0 2px 4px}

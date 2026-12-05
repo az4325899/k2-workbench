@@ -46,58 +46,55 @@ const tagsOpen = ref(false)
 const tagLoading = ref(false)
 const tagError = ref('')
 const tagCats = ref<any[]>([])
-const tagList = ref<any[]>([])
+const tagItems = ref<any[]>([])
+const tagTotal = ref(0)
 const tagQuery = ref('')
 const tagCat = ref(0)
 const tagFav = ref(false)
 const negativeField = ref<HTMLTextAreaElement>()
+let tagSeq = 0
+let tagTimer: number | undefined
 
-async function loadTags(force = false) {
-  if (tagList.value.length && !force) return
+async function loadCats() {
+  if (tagCats.value.length) return
+  try {
+    const d = await api.inspirationCategories()
+    tagCats.value = d.categories || []
+  } catch { /* 分类读取失败不挡搜索 */ }
+}
+/** 服务端筛选 + 相关性排序 + 分页：不再一次拉下 8000 条 */
+async function searchTags(reset = true) {
+  const seq = ++tagSeq
+  if (reset) { tagItems.value = []; tagTotal.value = 0 }
   tagLoading.value = true
   tagError.value = ''
   try {
-    const d = await api.inspirationCatalog()
-    tagCats.value = d.categories || []
-    tagList.value = d.tags || []
+    const d = await api.inspirationTags({
+      q: tagQuery.value.trim(), category: tagCat.value,
+      fav: tagFav.value ? 1 : -1, limit: 60, offset: reset ? 0 : tagItems.value.length,
+    })
+    if (seq !== tagSeq) return
+    tagTotal.value = d.total || 0
+    tagItems.value = reset ? (d.items || []) : tagItems.value.concat(d.items || [])
   } catch (e: any) {
-    tagError.value = e.message || '读取标签失败'
-  } finally { tagLoading.value = false }
+    if (seq === tagSeq) tagError.value = e.message || '读取标签失败'
+  } finally {
+    if (seq === tagSeq) tagLoading.value = false
+  }
+}
+function queueSearch() {
+  clearTimeout(tagTimer)
+  tagTimer = window.setTimeout(() => { void searchTags(true) }, 220)
 }
 function toggleTags() {
   tagsOpen.value = !tagsOpen.value
-  if (tagsOpen.value) { open.value = true; void loadTags() }
-}
-const tagCount = computed(() => {
-  const m: Record<number, number> = {}
-  tagList.value.forEach(t => { m[t.category_id] = (m[t.category_id] || 0) + 1 })
-  return m
-})
-const filteredTags = computed(() => {
-  const q = tagQuery.value.trim().toLowerCase()
-  const base = tagList.value.filter(t =>
-    (tagCat.value === 0 || t.category_id === tagCat.value) && (!tagFav.value || !!t.fav))
-  if (!q) return base.slice().sort((a, b) => (a.sort_no || 0) - (b.sort_no || 0))
-  // 相关性优先：完全匹配 > 前缀 > 包含，同分按热度（sort_no 越小越热门）
-  const scored = []
-  for (const t of base) {
-    const cn = String(t.name_cn || '').toLowerCase()
-    const en = String(t.name_en || '').toLowerCase()
-    const fr = String(t.fragment || '').toLowerCase()
-    let score = 0
-    if (cn === q || en === q) score = 60
-    else if (cn.startsWith(q) || en.startsWith(q)) score = 50
-    else if (fr.startsWith(q)) score = 40
-    else if (cn.includes(q) || en.includes(q)) score = 30
-    else if (fr.includes(q)) score = 20
-    if (score) scored.push({ t, score })
+  if (tagsOpen.value) {
+    open.value = true
+    void loadCats()
+    void searchTags(true)
   }
-  scored.sort((a, b) => b.score - a.score || (a.t.sort_no || 0) - (b.t.sort_no || 0))
-  return scored.map(x => x.t)
-})
-/** 标签库现在有 8000+ 条，列表只渲染前 300 条，避免一次插满 DOM */
-const TAG_PAGE = 300
-const shownTags = computed(() => filteredTags.value.slice(0, TAG_PAGE))
+}
+watch([tagQuery, tagCat, tagFav], queueSearch)
 function categoryName(id: number) {
   return tagCats.value.find(c => c.id === id)?.name || ''
 }
@@ -344,30 +341,29 @@ defineExpose({ fill, focusPrompt, fillFromResult })
         <input v-model="tagQuery" class="tpsrch" type="search" placeholder="搜索标签 / 英文片段" aria-label="搜索标签" />
         <button class="ghost tiny" :class="{ on: tagFav }" title="只看收藏标签" @click="tagFav = !tagFav">收藏</button>
         <div class="grow"></div>
-        <span class="mono dim">{{ filteredTags.length }} / {{ tagList.length }}</span>
+        <span class="mono dim">{{ tagItems.length }} / {{ tagTotal }}</span>
         <button class="ghost tiny" @click="tagsOpen = false">关闭</button>
       </div>
       <div class="tpcats">
-        <button class="ghost tiny" :class="{ on: tagCat === 0 }" @click="tagCat = 0">全部 {{ tagList.length }}</button>
+        <button class="ghost tiny" :class="{ on: tagCat === 0 }" @click="tagCat = 0">全部 {{ tagTotal }}</button>
         <button v-for="c in tagCats" :key="c.id" class="ghost tiny" :class="{ on: tagCat === c.id }"
-                @click="tagCat = c.id">{{ c.name }} {{ tagCount[c.id] || 0 }}</button>
+                @click="tagCat = c.id">{{ c.name }} {{ c.count || 0 }}</button>
       </div>
       <div v-if="tagLoading" class="tpmsg">正在读取标签…</div>
       <div v-else-if="tagError" class="tpmsg err" role="alert">
         读取标签失败：{{ tagError }}
-        <button class="ghost tiny" @click="loadTags(true)">重试</button>
+        <button class="ghost tiny" @click="searchTags(true)">重试</button>
       </div>
-      <div v-else-if="!filteredTags.length" class="tpmsg">没有匹配的标签</div>
+      <div v-else-if="!tagItems.length" class="tpmsg">没有匹配的标签</div>
       <div v-else class="tplist">
-        <button v-for="t in shownTags" :key="t.id" type="button" class="tagbtn"
+        <button v-for="t in tagItems" :key="t.id" type="button" class="tagbtn"
                 :class="{ on: isPicked(t.id) }" :title="t.meaning || t.fragment" @click="toggleTag(t)">
           <b>{{ t.name_cn }}</b>
           <span>{{ t.fragment }}</span>
           <i class="tick">{{ isPicked(t.id) ? '已选' : '' }}</i>
         </button>
-        <p v-if="filteredTags.length > shownTags.length" class="tpmore">
-          还有 {{ filteredTags.length - shownTags.length }} 条，继续输入或选分类缩小范围
-        </p>
+        <button v-if="tagItems.length < tagTotal" class="ghost tiny tpmore" :disabled="tagLoading"
+                @click="searchTags(false)">{{ tagLoading ? '加载中…' : `加载更多（还有 ${tagTotal - tagItems.length} 条）` }}</button>
       </div>
       <div class="tpbar">
         <div class="tpchips">

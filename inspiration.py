@@ -443,6 +443,65 @@ def catalog():
     }
 
 
+@router.get("/categories")
+def categories():
+    """分类与各自标签数：前端只取这个，不再为分类下拉拉全量标签。"""
+    ensure()
+    cats = core.DB.q(
+        "SELECT c.*, (SELECT COUNT(*) FROM insp_tags t WHERE t.category_id=c.id) AS n"
+        " FROM insp_categories c ORDER BY c.order_no, c.id")
+    out = []
+    for c in cats:
+        d = _cat_out(c)
+        d["count"] = _int(c.get("n"))
+        out.append(d)
+    return {"ok": True, "categories": out}
+
+
+@router.get("/tags")
+def tags(q: str = "", category: int = 0, fav: int = -1, limit: int = 60, offset: int = 0):
+    """标签搜索：服务端筛选 + 相关性排序 + 分页，避免一次下发 8000 条。"""
+    ensure()
+    limit = max(1, min(_int(limit, 60), 200))
+    offset = max(0, _int(offset))
+    where, args = [], []
+    if category:
+        where.append("category_id=?")
+        args.append(category)
+    if fav >= 0:
+        where.append("COALESCE(fav,0)=?")
+        args.append(1 if fav else 0)
+    sql = "SELECT * FROM insp_tags" + (" WHERE " + " AND ".join(where) if where else "")
+    rows = [_tag_out(r) for r in core.DB.q(sql, tuple(args))]
+    kw = (q or "").strip().lower()
+    if kw:
+        scored = []
+        for t in rows:
+            cn = str(t.get("name_cn") or "").lower()
+            en = str(t.get("name_en") or "").lower()
+            fr = str(t.get("fragment") or "").lower()
+            if cn == kw or en == kw:
+                score = 60
+            elif cn.startswith(kw) or en.startswith(kw):
+                score = 50
+            elif fr.startswith(kw):
+                score = 40
+            elif kw in cn or kw in en:
+                score = 30
+            elif kw in fr:
+                score = 20
+            else:
+                score = 0
+            if score:
+                scored.append((score, t))
+        scored.sort(key=lambda x: (-x[0], _int(x[1].get("sort_no")), _int(x[1].get("id"))))
+        items = [t for _, t in scored]
+    else:
+        items = sorted(rows, key=lambda t: (_int(t.get("sort_no")), _int(t.get("id"))))
+    total = len(items)
+    return {"ok": True, "total": total, "items": items[offset:offset + limit]}
+
+
 # ================================================================= 分类
 @router.post("/categories")
 def create_category(payload: dict = Body(...)):
