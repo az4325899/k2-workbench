@@ -30,3 +30,6 @@ venv/
 legacy/
 static/studio.html
 studio_server.py
+
+# e2e 截图输出
+docs/shots/

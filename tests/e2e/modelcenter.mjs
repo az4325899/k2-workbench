@@ -80,7 +80,7 @@ const dlBtn = await page.evaluate(() => {
 })
 rec('下载入口按安装状态显示', /下载|已安装/.test(dlBtn), dlBtn)
 
-await page.screenshot({ path: 'F:/workbuddy/2026-11-22-01-14-23/docs/shots/r16_online_detail.png' })
+await page.screenshot({ path: 'docs/shots/r16_online_detail.png' })
 
 // 7) 本地资产 + 兼容徽标
 await page.evaluate(() => Array.from(document.querySelectorAll('.tabs button')).find(b => b.textContent.includes('本地资产')).click())
@@ -103,7 +103,7 @@ const filt = await page.evaluate(async () => {
            bad: Array.from(document.querySelectorAll('.asset .tag')).filter(t => /不兼容|部分/.test(t.textContent)).length }
 })
 rec('兼容筛选只留可用', filt.cards > 0 && filt.bad === 0, JSON.stringify(filt))
-await page.screenshot({ path: 'F:/workbuddy/2026-11-22-01-14-23/docs/shots/r16_local_assets.png' })
+await page.screenshot({ path: 'docs/shots/r16_local_assets.png' })
 
 // 9) 下载管理
 await page.evaluate(() => Array.from(document.querySelectorAll('.tabs button')).find(b => b.textContent.includes('下载管理')).click())
@@ -114,7 +114,7 @@ const dl = await page.evaluate(() => ({
   hasBar: !!document.querySelector('.bar2'),
 }))
 rec('下载管理列表可用', dl.rows > 0 || dl.empty, JSON.stringify(dl))
-await page.screenshot({ path: 'F:/workbuddy/2026-11-22-01-14-23/docs/shots/r16_downloads.png' })
+await page.screenshot({ path: 'docs/shots/r16_downloads.png' })
 
 // 10) 设置：Key 已配置且不回显明文
 await page.evaluate(() => {
@@ -138,7 +138,7 @@ const tested = await page.evaluate(async () => {
   return document.body.innerText.match(/连接正常[^\n]*|失败：[^\n]*/) ? document.body.innerText.match(/连接正常[^\n]*|失败：[^\n]*/)[0] : ''
 })
 rec('连接测试返回真实结果', /连接正常|失败/.test(tested), tested)
-await page.screenshot({ path: 'F:/workbuddy/2026-11-22-01-14-23/docs/shots/r16_settings.png' })
+await page.screenshot({ path: 'docs/shots/r16_settings.png' })
 
 rec('无 JS 错误 / 5xx', errs.length === 0, errs.slice(0, 3).join(' | '))
 await browser.close()

@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import core           # noqa: E402
 import creative_ai    # noqa: E402
 
-API_KEY = "sk-test-secret-9f3a2b"
+API_KEY = "test-key-not-real"
 
 
 # ================================================================ 模拟服务
@@ -319,7 +319,7 @@ def test_test_endpoint_auth_failure_scrubbed(env, mock, monkeypatch):
     assert d["ok"] is False and d["status"] == 401
     assert d["error"], "必须给出明确失败原因"
     assert API_KEY not in r.text, "错误信息不得包含明文 key"
-    assert "sk-test-secret" not in d["error"]
+    assert API_KEY not in d["error"]
 
 
 def test_test_endpoint_without_key(env, mock):

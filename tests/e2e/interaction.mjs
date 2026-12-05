@@ -48,7 +48,7 @@ const onlyCompat = await page.evaluate(async () => {
            nonCompat: Array.from(document.querySelectorAll('.asset .tag')).filter(t => /不兼容|部分/.test(t.textContent)).length }
 })
 if (onlyCompat) rec('只看可用兼容过滤生效', onlyCompat.nonCompat === 0 && onlyCompat.cards > 0, JSON.stringify(onlyCompat))
-await page.screenshot({ path: 'F:/workbuddy/2026-11-22-01-14-23/docs/shots/r16_local_assets.png' })
+await page.screenshot({ path: 'docs/shots/r16_local_assets.png' })
 
 // 3) 回到工作台：二段步数 < 4 出现警告
 await page.evaluate(() => {
@@ -85,7 +85,7 @@ const warn = await page.evaluate(() => {
            sample: hits[0] ? hits[0].textContent.trim().slice(0, 36) : '' }
 })
 rec('二段步数过低给出画质警告', warn.has, JSON.stringify(written).slice(0, 80))
-await page.screenshot({ path: 'F:/workbuddy/2026-11-22-01-14-23/docs/shots/r15_upsteps_warn.png' })
+await page.screenshot({ path: 'docs/shots/r15_upsteps_warn.png' })
 
 // 4) 二阶步数 1 → 冻结阶段被拒（compose 走同一条 freeze 路径）
 const runRejected = await page.evaluate(async () => {

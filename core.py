@@ -37,8 +37,19 @@ DATA = os.path.join(HERE, "data")
 STATIC = os.path.join(HERE, "static")
 DB = os.environ.get("STUDIO_DB") or os.path.join(DATA, "studio.db")
 COMFY = os.environ.get("COMFY_URL", "http://127.0.0.1:8188")
-# ComfyUI 根目录：克隆到别的机器时用 COMFY_DIR 指定，默认沿用常见安装位置
-COMFY_ROOT = os.environ.get("COMFY_DIR") or r"E:/ai/ComfyUI"
+def _detect_comfy() -> str:
+    """ComfyUI 根目录：环境变量优先，其次常见安装位置，最后给出通用默认值。"""
+    env = os.environ.get("COMFY_DIR")
+    if env:
+        return env
+    for p in (r"E:/ai/ComfyUI", os.path.join(WS, "ComfyUI"),
+              os.path.expanduser("~/ComfyUI"), r"C:/ComfyUI"):
+        if os.path.isfile(os.path.join(p, "main.py")):
+            return p
+    return r"E:/ai/ComfyUI"
+
+
+COMFY_ROOT = _detect_comfy()
 OUT_ROOT = os.environ.get("STUDIO_OUT_DIR") or os.path.join(WS, "output")
 # 备注/样图允许两处：工程根目录，或打包后的 legacy/data（交付包结构）
 def _pick(paths):
@@ -720,7 +731,7 @@ def _comfy_paths(cfg: dict | None = None) -> dict:
     if not d:
         # 从 LoRA 目录向上两级推断（.../ComfyUI/models/loras）
         guess = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(LORA_DIR))))
-        d = guess if os.path.isfile(os.path.join(guess, "main.py")) else r"E:/ai/ComfyUI"
+        d = guess if os.path.isfile(os.path.join(guess, "main.py")) else COMFY_ROOT
     d = os.path.normpath(d)
     py = (cfg.get("comfyPython") or os.environ.get("COMFY_PYTHON") or sys.executable).strip()
     args = (cfg.get("comfyArgs") if cfg.get("comfyArgs") is not None

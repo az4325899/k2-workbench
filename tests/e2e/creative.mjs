@@ -3,7 +3,7 @@
 import { chromium } from 'playwright'
 
 const BASE = process.env.BASE || 'http://127.0.0.1:8788'
-const SHOT = 'F:/workbuddy/2026-11-22-01-14-23/docs/shots'
+const SHOT = 'docs/shots'
 const out = []
 const rec = (n, ok, d = '') => { out.push({ n, ok }); console.log(`${ok ? 'PASS' : 'FAIL'}  ${n}${d ? '  —  ' + d : ''}`) }
 
