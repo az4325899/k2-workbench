@@ -95,9 +95,13 @@ async function job(kind: 'run' | 'pause' | 'resume' | 'stop') {
 const results = computed(() => S.images.slice(0, 24))
 const pending = computed(() => S.tasks.filter(t => t.status === 'pending').length)
 const draftN = computed(() => S.tasks.filter(t => t.status === 'draft').length)
-/** 本批任务概览：读后端实时状态分布（3s 轮询），含需人工确认与待补存，不把异常藏进"失败 0" */
-const cn = computed(() => (S.stat.counts || {}) as Record<string, number>)
-const nOf = (...keys: string[]) => keys.reduce((a, k) => a + (cn.value[k] || 0), 0)
+/** 批次作品和任务共用同一次刷新，避免启动时把全局统计显示为本批统计。 */
+const cn = computed(() => {
+  const counts: Record<string, number> = {}
+  for (const { status } of S.tasks) counts[status] = (counts[status] || 0) + 1
+  return counts
+})
+const nOf = (...keys: string[]) => keys.reduce((total, key) => total + (cn.value[key] || 0), 0)
 const stats = computed(() => [
   { k: 'wait', label: '等待', n: pending.value, filter: 'pending' },
   { k: 'run', label: '执行', n: nOf('submitting', 'submitted', 'running', 'saving'), filter: 'active' },
@@ -276,29 +280,33 @@ function applyHandoff() {
     </div>
 
     <section class="results review-surface" :class="{ shut: !previewOpen }">
-      <div class="rh" @click="previewOpen = !previewOpen">
-        <button class="ghost tiny" :title="previewOpen ? '折叠当前结果' : '展开当前结果'">{{ previewOpen ? '▾' : '▸' }}</button>
-        <b>当前批次结果</b>
-        <span class="mono dim">{{ S.images.length }} 张</span>
+      <div class="rh">
+        <button class="ghost result-toggle" :aria-expanded="previewOpen" aria-controls="workbench-results"
+                @click="previewOpen = !previewOpen">
+          <span class="result-chevron" aria-hidden="true"></span>
+          <span>当前批次结果</span>
+          <span class="mono dim">{{ S.images.length }} 张</span>
+        </button>
         <div class="qsum" role="group" aria-label="本批任务概览">
           <button v-for="s in stats" :key="s.k" class="qchip" :class="s.k" :disabled="!s.n"
                   :title="s.n ? `查看「${s.label}」的任务` : `暂无${s.label}的任务`"
-                  @click.stop="gotoQueue(s.filter)">{{ s.label }} <b>{{ s.n }}</b></button>
+                  @click="gotoQueue(s.filter)">{{ s.label }} <b>{{ s.n }}</b></button>
         </div>
-        <div class="grow"></div>
-        <label v-if="previewOpen && results.length" class="rng" title="结果预览大小，只影响这里的显示" @click.stop>
-          <span class="dim">预览大小</span>
-          <input v-model.number="thumbW" type="range" min="140" max="420" step="1" aria-label="结果预览大小" />
-          <span class="mono dim">{{ thumbW }}</span>
-        </label>
-        <button class="ghost tiny" @click.stop="S.ws = 'gallery'">在作品画廊查看全部 →</button>
+        <div class="result-tools">
+          <label v-if="previewOpen && results.length" class="rng" title="结果预览大小，只影响这里的显示">
+            <span>预览大小</span>
+            <input v-model.number="thumbW" type="range" min="140" max="420" step="1" aria-label="结果预览大小" />
+            <span class="mono">{{ thumbW }}</span>
+          </label>
+          <button class="ghost tiny" title="在作品画廊查看全部" @click="S.ws = 'gallery'">作品画廊 →</button>
+        </div>
       </div>
-      <div v-show="previewOpen" class="rbody">
+      <div v-show="previewOpen" id="workbench-results" class="rbody">
         <div v-if="runningTask" class="live">
           <Viewfinder :ratio="runningTask.ratio || '2:3'" :step="P.step" :total="P.total"
                       :preview="P.preview" :label="runningTask.name" />
         </div>
-        <div ref="thumbs" class="thumbs scroll" :class="{ big: thumbW >= 260, 'single-row': singleRow, 'balanced-rows': balanceTwoRows }" :style="thumbsStyle">
+        <div ref="thumbs" class="thumbs scroll" :class="{ big: thumbW >= 260, 'single-row': singleRow, 'balanced-rows': balanceTwoRows, 'no-results': !results.length }" :style="thumbsStyle">
           <figure v-for="im in results" :key="im.id" class="th"
                   :class="{ on: reusedImage === im.id }"
                   :style="{ '--ar': arOf(im) }"
@@ -309,12 +317,14 @@ function applyHandoff() {
             <figcaption class="mono">#{{ String(im.task_id).padStart(3, '0') }}</figcaption>
           </figure>
           <div v-if="S.resultsError" class="empty" role="alert">
-            读取批次失败：{{ S.resultsError }} <button class="ghost" @click="refresh">重试</button>
+            <span>读取批次失败：{{ S.resultsError }}</span>
+            <button @click="refresh">重试</button>
           </div>
           <div v-else-if="S.resultsLoading && !results.length" class="empty" role="status">正在读取批次结果…</div>
           <div v-else-if="!results.length" class="empty">
-            <template v-if="S.batch">此批次还没有作品。 <button class="ghost" @click="focusPrompt">写提示词</button></template>
-            <button v-else class="ghost" @click="S.ws = 'gallery'">前往画廊创建批次</button>
+            <span>{{ S.batch ? '此批次还没有作品' : '尚未选择批次' }}</span>
+            <button v-if="S.batch" @click="focusPrompt">写提示词</button>
+            <button v-else @click="S.ws = 'gallery'">前往画廊创建批次</button>
           </div>
         </div>
       </div>
@@ -329,50 +339,43 @@ function applyHandoff() {
 </template>
 
 <style scoped>
-.wb{grid-row:2;display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--bg-canvas)}
-.wbh{display:flex;align-items:center;gap:2px;height:36px;padding:0 10px;background:var(--bg-surface);
-  border-bottom:1px solid var(--border-subtle);flex:0 0 auto;white-space:nowrap}
-.create-tools,.queue-tools{display:flex;align-items:center;gap:4px}
-.create-tools{flex:1;min-width:0;height:100%;overflow-x:auto;scrollbar-width:thin}
-.create-tools > *,.queue-tools{flex:none}
-.queue-tools{padding-left:6px;border-left:1px solid var(--border-subtle)}
-.queue-status{margin:0 4px;color:var(--text-secondary);font-size:var(--fs-10-5)}
-.queue-tools .queue-run{background:var(--bg-input);border-color:var(--border-default);color:var(--text-primary);box-shadow:none}
-.queue-tools .queue-run:hover:not(:disabled){background:var(--bg-hover);border-color:var(--border-selected)}
-.ttl{font-size:var(--fs-12-5);letter-spacing:.02em}
-.wchip{font-size:var(--fs-10-5);color:var(--text-secondary);background:var(--bg-input);border:1px solid var(--border-subtle);
-  border-radius:2px;padding:1px 6px;max-width:220px;overflow:hidden;text-overflow:ellipsis}
-.state{display:flex;align-items:center;gap:5px;font-size:var(--fs-11);color:var(--text-primary)}
+.wb{grid-row:2;display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--bg-canvas);container:workbench / inline-size}
+.wbh,.rh{display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp1) var(--sp3);flex:0 0 auto;
+  min-height:var(--studio-toolbar);padding:var(--sp1) var(--studio-gutter);white-space:nowrap}
+.wbh{background:var(--bg-surface);border-bottom:1px solid var(--border-subtle)}
+.create-tools,.queue-tools,.result-tools{display:flex;align-items:center;gap:var(--sp1)}
+.create-tools,.queue-tools{flex-wrap:wrap}
+.create-tools > *,.queue-tools > *{flex:none}
+.queue-tools,.result-tools{margin-inline-start:auto}
+.queue-status,.state{color:var(--text-secondary);font-size:var(--fs-11-5);padding-inline-end:var(--sp1)}
+.queue-tools .queue-run{background:var(--bg-input);color:var(--text-primary);box-shadow:none}
+.queue-tools .queue-run:hover:not(:disabled){background:var(--bg-hover)}
+.state{display:flex;align-items:center;gap:var(--sp1)}
 .state i{width:6px;height:6px;border-radius:50%;background:var(--accent)}
-.wbh button{font-size:var(--fs-11-5);padding:3px 8px}
+.wbh button,.rh button{height:var(--studio-control);padding:0 var(--sp2);font-size:var(--fs-12)}
+.wbh .ic{display:grid;place-items:center;width:var(--studio-control);padding:0}
 .wbh .draftbtn{color:var(--warning)}
-.wbh .batchsel{width:172px;height:24px;font-size:var(--fs-11-5);padding:0 22px 0 8px;flex:none}
-.wbh .vsep{width:1px;height:16px;background:var(--border-subtle);margin:0 6px}
-.handoff{display:flex;align-items:center;gap:8px;padding:5px 12px;background:rgba(210,245,120,.05);
-  border-bottom:1px solid rgba(210,245,120,.22);font-size:var(--fs-11-5);flex:0 0 auto}
-.handoff b{color:var(--accent);font-weight:600}
-.handoff > *{flex-shrink:0}
-.entries{display:flex;align-items:center;gap:6px;padding:5px 12px;border-bottom:1px solid var(--border-subtle);
-  background:var(--bg-surface);flex:0 0 auto;overflow-x:auto;white-space:nowrap}
-.entries > *{flex-shrink:0}
-.entries button{font-size:var(--fs-11-5);padding:3px 9px}
-.editor{flex:0 0 auto;display:flex;flex-direction:column;padding:4px 12px 8px;min-width:0}
-.editor :deep(.comp){flex:0 0 auto;min-height:0}
-.editor :deep(.comp .ta){font-size:var(--fs-13);line-height:1.6}
-.results{flex:1 1 auto;border-bottom:1px solid var(--border-subtle);background:var(--bg-canvas);
-  display:flex;flex-direction:column;min-height:0}
+.wbh .batchsel{width:clamp(160px,21cqi,240px);height:var(--studio-control);font-size:var(--fs-12);padding:0 24px 0 8px;
+  text-overflow:ellipsis;background-position:calc(100% - 12px) center,calc(100% - 7px) center}
+.handoff{display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp2);padding:var(--sp1) var(--studio-gutter);
+  background:var(--bg-surface);border-bottom:1px solid var(--border-subtle);font-size:var(--fs-12);flex:0 0 auto}
+.handoff b{font-weight:600}
+.editor{flex:0 0 auto;min-width:0}
+.results{flex:1 1 auto;background:var(--bg-canvas);display:flex;flex-direction:column;min-height:0}
 .results.shut{flex:0 0 auto}
-.rh{display:flex;align-items:center;gap:8px;padding:5px 12px;font-size:var(--fs-11-5);cursor:pointer;flex:0 0 auto}
-.rh b{font-weight:600;color:var(--text-primary)}
-.qsum{display:flex;align-items:center;gap:4px;margin-left:2px}
-.qchip{padding:1px 6px;font-size:var(--fs-10-5);line-height:16px;background:transparent;border:1px solid var(--border-subtle);
-  border-radius:3px;color:var(--text-group);box-shadow:none;flex:none}
-.qchip b{font-weight:600;color:var(--text-secondary);margin-left:2px}
-.qchip:hover:not(:disabled){border-color:var(--border-selected);color:var(--text-primary)}
-.qchip:disabled{opacity:.45;cursor:default}
-.qchip.run b{color:var(--accent)}
-.qchip.bad b{color:var(--danger)}
-.rbody{display:flex;gap:12px;padding:0 12px 12px;min-height:0;overflow:hidden;flex:1}
+.rh{border-bottom:1px solid var(--border-subtle)}
+.rh .result-toggle{display:flex;align-items:center;gap:var(--sp2);padding-inline:var(--sp1) var(--sp2);
+  font-size:var(--fs-13);font-weight:600;color:var(--text-primary)}
+.result-chevron{width:6px;height:6px;border-right:1px solid currentColor;border-bottom:1px solid currentColor;transform:rotate(-45deg)}
+.result-toggle[aria-expanded=true] .result-chevron{transform:rotate(45deg) translateY(-2px)}
+.qsum{display:flex;align-items:center;gap:var(--sp1);min-width:0}
+.qchip{background:transparent;border-color:transparent;color:var(--text-group);box-shadow:none;white-space:nowrap}
+.qchip b{font-weight:600;color:var(--text-secondary);margin-left:2px;font-variant-numeric:tabular-nums}
+.qchip:hover:not(:disabled){background:var(--bg-hover);border-color:transparent;color:var(--text-primary)}
+.qchip:disabled{opacity:1;cursor:default}
+.qchip:disabled:hover{background:transparent;border-color:transparent}
+.qchip.bad:not(:disabled) b{color:var(--danger)}
+.rbody{display:flex;gap:var(--sp3);padding:var(--sp2) var(--studio-gutter) var(--sp3);min-height:0;overflow:hidden;flex:1}
 .live{flex:0 0 clamp(150px,16vw,220px);min-height:0;max-height:100%;overflow:hidden}
 .thumbs{flex:1;min-width:0;min-height:0;overflow:auto;scrollbar-gutter:stable both-edges;
   display:grid;align-content:start;grid-auto-rows:max-content;gap:var(--thumb-gap);padding:4px 2px}
@@ -390,9 +393,19 @@ function applyHandoff() {
 .th figcaption{position:absolute;left:0;right:0;bottom:0;font-size:var(--fs-10);color:#e8e8ea;
   padding:2px 5px;background:rgba(0,0,0,.55);text-align:left}
 .th:hover{box-shadow:inset 0 0 0 1px var(--border-selected)}
-.empty{grid-column:1/-1;font-size:var(--fs-11-5);color:var(--text-group);padding:18px 4px}
-.rng{display:flex;align-items:center;gap:6px;font-size:var(--fs-10-5);color:var(--text-group);flex:none}
-.rng input[type=range]{width:104px;height:16px}
+.empty{grid-column:1/-1;display:flex;align-items:center;gap:var(--sp2);flex-wrap:wrap;
+  font-size:var(--fs-12);color:var(--text-secondary);padding:var(--sp3);overflow-wrap:anywhere}
+.empty button{height:var(--studio-control);padding:0 var(--sp2);color:var(--text-primary);box-shadow:none}
+.no-results{align-content:safe center}
+.no-results .empty{flex-direction:column;text-align:center}
+.rng{display:flex;align-items:center;gap:var(--sp2);font-size:var(--fs-12);color:var(--text-secondary)}
+.rng input[type=range]{width:clamp(72px,9cqi,120px);height:var(--studio-control)}
+.rng .mono{min-width:3ch;text-align:right}
+@container workbench (max-width:720px){
+  .wbh,.rh{column-gap:var(--sp2)}
+  .result-tools{flex-wrap:wrap}
+  .rh .qchip{padding-inline:var(--sp1)}
+}
 .grow{flex:1}
 .dim{color:var(--text-group)}
 .ell{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:340px}

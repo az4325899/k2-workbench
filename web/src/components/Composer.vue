@@ -368,23 +368,26 @@ defineExpose({ fill, focusPrompt, fillFromResult })
 </script>
 
 <template>
-  <div class="comp" :style="{ '--composer-height': (open ? height : 38) + 'px' }">
+  <div class="comp" :style="{ '--composer-height': open ? height + 'px' : 'var(--studio-toolbar)' }">
     <div v-if="open" class="grip" role="separator" tabindex="0" aria-orientation="horizontal"
          aria-label="调整提示词编辑器高度" aria-controls="workbench-prompt-body"
          :aria-valuemin="minHeight" :aria-valuemax="maxHeight" :aria-valuenow="height"
          title="拖动调整高度，双击恢复默认"
          @pointerdown="startResize" @pointermove="resizeEditor" @lostpointercapture="endResize"
          @keydown="resizeWithKeys" @dblclick="setHeight(defaultHeight)"></div>
-    <div class="hd">
-      <button class="ghost tiny" :aria-expanded="open" @click="open = !open">{{ open ? '收起编辑器' : '展开编辑器' }}</button>
-      <span class="mono dim">提示词草稿</span>
-      <div class="grow"></div>
-      <button class="ghost tiny" :class="{ on: tagsOpen }" title="从标签超市插入标签片段" @click="toggleTags">标签</button>
-      <button class="ghost tiny" title="把提示词里的中文标签换成英文片段" @click="convertChinese">中→标签</button>
-      <button class="ghost tiny" title="从选中作品填入原始提示词" @click="useHistory">用历史</button>
-      <button class="ghost tiny" @click="copyPrompt">复制</button>
-      <button class="ghost tiny" @click="clearAll">清空</button>
-      <button class="ghost tiny" @click="openLongEditor">长文本</button>
+    <div class="hd scroll">
+      <button class="ghost prompt-toggle" :aria-expanded="open" aria-controls="workbench-prompt-body"
+              :title="open ? '收起编辑器' : '展开编辑器'" @click="open = !open">
+        <span class="prompt-chevron" aria-hidden="true"></span>提示词草稿
+      </button>
+      <div class="prompt-tools" role="group" aria-label="提示词工具">
+        <button class="ghost tiny" :aria-expanded="tagsOpen && open" title="从标签超市插入标签片段" @click="toggleTags">标签</button>
+        <button class="ghost tiny" title="把提示词里的中文标签换成英文片段" @click="convertChinese">中→标签</button>
+        <button class="ghost tiny" title="从选中作品填入原始提示词" @click="useHistory">用历史</button>
+        <button class="ghost tiny" @click="copyPrompt">复制</button>
+        <button class="ghost tiny" @click="clearAll">清空</button>
+        <button class="ghost tiny" @click="openLongEditor">长文本</button>
+      </div>
     </div>
 
     <!-- 标签超市：分类浏览 + 搜索，点一下插入到光标处 -->
@@ -433,8 +436,8 @@ defineExpose({ fill, focusPrompt, fillFromResult })
       </div>
     </div>
 
-    <div v-if="open" id="workbench-prompt-body" class="body">
-      <div class="fields">
+    <div v-show="open" id="workbench-prompt-body" class="body">
+      <div class="fields scroll">
         <div v-if="reuse" class="reuseBar">
           <span>作品 #{{ reuse.id }}：已回填提示词与参数，种子随机</span>
           <button class="ghost tiny" :disabled="undoBusy" @click="restoreParams">{{ undoBusy ? '还原中…' : '还原原参数' }}</button>
@@ -459,29 +462,29 @@ defineExpose({ fill, focusPrompt, fillFromResult })
       </div>
       <div v-if="submitError" class="submit-error" role="alert">{{ submitError }}</div>
       <div class="row">
-        <button class="ghost tiny" @click="negOpen = !negOpen">{{ negOpen ? '收起反向' : '反向提示词' }}</button>
-        <span class="numsep"></span>
-        <span class="mono dim" title="下面这些参数写入当前批次，检查器里改的是同一份">批次参数</span>
-        <label class="num" title="采样步数。写入当前批次，下一个任务直接生效">步数
-          <input class="mono pin" type="number" min="1" max="60" :value="numOn('steps', 8)"
-                 :disabled="savingParam === 'steps'"
-                 @change="saveParam('steps', +($event.target as HTMLInputElement).value)" />
-        </label>
-        <label class="num" title="CFG。写入当前批次，下一个任务直接生效">CFG
-          <input class="mono pin" type="number" min="1" max="30" step="0.5" :value="numOn('cfg', 1)"
-                 :disabled="savingParam === 'cfg'"
-                 @change="saveParam('cfg', +($event.target as HTMLInputElement).value)" />
-        </label>
-        <label class="num" title="画幅比例。写入当前批次，下一个任务直接生效">比例
-          <select class="mono psel" :value="String(eff.ratio || '2:3')" :disabled="savingParam === 'ratio'"
-                  @change="saveParam('ratio', ($event.target as HTMLSelectElement).value)">
-            <option v-for="r in LAYER_RATIOS" :key="r" :value="r">{{ r }}</option>
-          </select>
-        </label>
-        <label class="num">张数
-          <input v-model.number="count" type="number" min="1" max="32" class="mono pin" style="width:52px" />
-        </label>
+        <button class="ghost tiny" :aria-expanded="negOpen" @click="negOpen = !negOpen">{{ negOpen ? '收起反向' : '反向提示词' }}</button>
+        <div class="batch-controls" role="group" aria-label="批次参数">
+          <label class="num" title="采样步数。写入当前批次，下一个任务直接生效">步数
+            <input class="mono pin" type="number" min="1" max="60" :value="numOn('steps', 8)"
+                   :disabled="savingParam === 'steps'"
+                   @change="saveParam('steps', +($event.target as HTMLInputElement).value)" />
+          </label>
+          <label class="num" title="CFG。写入当前批次，下一个任务直接生效">CFG
+            <input class="mono pin" type="number" min="1" max="30" step="0.5" :value="numOn('cfg', 1)"
+                   :disabled="savingParam === 'cfg'"
+                   @change="saveParam('cfg', +($event.target as HTMLInputElement).value)" />
+          </label>
+          <label class="num" title="画幅比例。写入当前批次，下一个任务直接生效">比例
+            <select class="mono psel" :value="String(eff.ratio || '2:3')" :disabled="savingParam === 'ratio'"
+                    @change="saveParam('ratio', ($event.target as HTMLSelectElement).value)">
+              <option v-for="r in LAYER_RATIOS" :key="r" :value="r">{{ r }}</option>
+            </select>
+          </label>
+        </div>
         <div class="grow"></div>
+        <label class="num">张数
+          <input v-model.number="count" type="number" min="1" max="32" class="mono pin" />
+        </label>
         <button class="primary" :disabled="busy"
                 :title="`按当前提示词新建 ${count} 个任务；队列空闲时自动开始，正在运行则追加`"
                 @click="generate">
@@ -502,27 +505,35 @@ defineExpose({ fill, focusPrompt, fillFromResult })
 </template>
 
 <style scoped>
-.comp{position:relative;border:1px solid var(--border-subtle);border-radius:var(--r-md);background:var(--bg-surface);
-  height:var(--composer-height);display:flex;flex-direction:column;min-height:38px;flex:0 0 auto}
+.comp{position:relative;border-top:1px solid var(--border-subtle);background:var(--bg-surface);
+  height:var(--composer-height);display:flex;flex-direction:column;flex:0 0 auto}
 .grip{position:absolute;top:-5px;left:0;right:0;height:10px;cursor:ns-resize;z-index:2;touch-action:none;
   display:grid;place-items:center}
 .grip::after{content:'';width:40px;height:3px;border-radius:2px;background:var(--text-group)}
 .grip:hover::after,.grip:focus-visible::after{background:var(--text-primary)}
-.hd{display:flex;align-items:center;gap:6px;padding:4px 10px;height:38px;flex:0 0 auto;overflow-x:auto;white-space:nowrap}
-.hd button{flex:none}
+.hd{display:flex;align-items:center;gap:var(--sp2);padding:0 var(--studio-gutter);height:calc(var(--studio-toolbar) - 1px);
+  flex:0 0 auto;overflow-x:auto;overflow-y:hidden;white-space:nowrap}
+.hd button{height:var(--studio-control);flex:none}
+.prompt-toggle{display:flex;align-items:center;gap:var(--sp2);padding:0 var(--sp2) 0 var(--sp1);color:var(--text-primary);
+  font-size:var(--fs-13);font-weight:600}
+.prompt-chevron{width:6px;height:6px;border-right:1px solid currentColor;border-bottom:1px solid currentColor;transform:rotate(-45deg)}
+.prompt-toggle[aria-expanded=true] .prompt-chevron{transform:rotate(45deg) translateY(-2px)}
+.prompt-tools{margin-inline-start:auto;display:flex;gap:var(--sp1)}
+.prompt-tools button,.body .row > .ghost{padding:0 var(--sp2);font-size:var(--fs-12);border-color:transparent}
+.prompt-tools [aria-expanded=true],.body .row > [aria-expanded=true]{background:var(--bg-selected);color:var(--text-primary)}
 .submit-error{color:var(--danger);font-size:var(--fs-11);line-height:1.4;max-height:3em;overflow:auto;flex:0 0 auto}
 .dim{color:var(--text-group);font-size:var(--fs-10-5)}
 .grow{flex:1}
 .tiny{padding:0 6px;font-size:var(--fs-10-5);line-height:18px;background:transparent;border-color:var(--border-subtle);box-shadow:none}
-.body{flex:1;min-height:0;display:flex;flex-direction:column;gap:6px;padding:0 10px 8px}
-.fields{flex:1;min-height:0;display:flex;flex-direction:column;gap:6px;overflow:auto}
+.body{flex:1;min-height:0;display:flex;flex-direction:column;gap:var(--sp2);padding:0 var(--studio-gutter) var(--sp2)}
+.fields{flex:1;min-height:0;display:flex;flex-direction:column;gap:var(--sp2)}
 .fields > .ta{min-height:56px}
 .fields > :not(.ta){flex-shrink:0}
 .reuseBar{display:flex;align-items:center;gap:6px;padding:2px 8px;font-size:var(--fs-11);color:var(--text-secondary);
   background:var(--bg-input);border:1px solid var(--border-subtle);border-radius:3px;flex-wrap:wrap}
 .reuseBar button{flex:none}
-.undoTip{display:flex;align-items:center;gap:8px;padding:2px 8px;font-size:var(--fs-11);color:var(--text-secondary);
-  background:rgba(210,245,120,.06);border:1px solid rgba(210,245,120,.2);border-radius:3px}
+.undoTip{display:flex;align-items:center;gap:var(--sp2);padding:2px var(--sp2);font-size:var(--fs-12);color:var(--text-secondary);
+  background:var(--bg-elevated);border:1px solid var(--border-subtle);border-radius:var(--r-sm)}
 .undoTip button{flex:none}
 .tagpanel{position:absolute;bottom:calc(100% + 6px);left:0;z-index:30;width:min(620px,96%);
   max-height:min(62vh,560px,max(120px,100dvh - var(--composer-height) - 100px));overflow:auto;
@@ -553,11 +564,15 @@ defineExpose({ fill, focusPrompt, fillFromResult })
 .ta{flex:1;min-height:48px;resize:none;font-size:var(--fs-12-5);line-height:1.55}
 .negrow{flex:0 0 auto}
 .neg{opacity:.9}
-.row{display:flex;align-items:center;gap:8px;flex:0 0 auto;flex-wrap:wrap;row-gap:4px}
-.num{display:flex;align-items:center;gap:4px;font-size:var(--fs-10-5);color:var(--text-group)}
-.num .pin{width:46px;height:20px;padding:0 4px;font-size:var(--fs-10-5);text-align:right}
-.num .psel{width:66px;height:20px;padding:0 2px 0 4px;font-size:var(--fs-10-5)}
-.numsep{width:1px;height:14px;background:var(--border-subtle);flex:0 0 auto}
+.body .row,.batch-controls{display:flex;align-items:center;gap:var(--sp1) var(--sp2);flex-wrap:wrap}
+.body .row{flex:0 0 auto}
+.body .row > .ghost{height:var(--studio-control)}
+.body .row > .primary{height:var(--studio-action);padding:0 var(--sp3);white-space:nowrap}
+.batch-controls{padding-inline-start:var(--sp2);border-inline-start:1px solid var(--border-subtle)}
+.num{display:flex;align-items:center;gap:var(--sp1);font-size:var(--fs-12);color:var(--text-secondary);white-space:nowrap}
+.num .pin,.num .psel{height:var(--studio-control);font-size:var(--fs-12)}
+.num .pin{width:52px;padding:0 var(--sp1);text-align:right}
+.num .psel{width:64px;padding:0 24px 0 var(--sp1);background-position:calc(100% - 12px) center,calc(100% - 7px) center}
 .mask{position:fixed;inset:0;background:rgba(6,6,7,.66);z-index:96;display:flex;align-items:center;justify-content:center}
 .box{width:min(900px,94vw);height:min(700px,88vh);background:var(--bg-surface);border:1px solid var(--border-default);
   border-radius:var(--r-lg);display:flex;flex-direction:column;gap:8px;padding:12px}

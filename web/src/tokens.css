@@ -85,6 +85,17 @@
   --accent:#84B5FF; --accent-hover:#A2C8FF; --accent-fg:#102139;
   --success:#77B99A; --warning:#D6B477; --danger:#D77C7C; --scroll-thumb:#52545B;
 }
+/* Desktop workspace rhythm: gutters, compact controls, and primary actions. */
+.wb,.insp{
+  --studio-gutter:16px;
+  --studio-toolbar:40px;
+  --studio-control:28px;
+  --studio-action:32px;
+}
+:where(.wb,.insp) :is(button,select,input,[role='separator']):focus-visible{
+  outline:2px solid var(--text-secondary);
+  outline-offset:-2px;
+}
 *{box-sizing:border-box}
 html,body,#app{height:100%;margin:0}
 body{

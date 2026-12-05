@@ -366,7 +366,7 @@ async function applyPreset(n: string) {
       </div>
       <div class="pad">
         <div class="ratios">
-          <button v-for="o in RATIOS" :key="o.v" :class="{ on: outW > 0 && outH > 0 && outW === o.w && outH === o.h }"
+          <button v-for="o in RATIOS" :key="o.v" :aria-pressed="outW === o.w && outH === o.h"
                   @click="pickRatio(o)">{{ o.v }}</button>
         </div>
         <div class="whrow">
@@ -378,18 +378,20 @@ async function applyPreset(n: string) {
           <button class="ghost tiny" v-if="outW > 0 || outH > 0" title="改回按比例自动计算" @click="clearOut">自动</button>
         </div>
         <div class="segline">
-          <Seg :model-value="upModeNow"
+          <span class="parameter-label">出图方式</span>
+          <Seg aria-label="出图方式" :model-value="upModeNow"
                :options="[{ v: 'direct', t: '单阶段直出' }, { v: 'latent', t: '二阶段重绘' }]"
                @update:model-value="(v: string) => put('upMode', v)" />
         </div>
         <div class="segline" v-if="upModeNow !== 'direct'">
-          <Seg :model-value="String(upNum)"
+          <span class="parameter-label">放大倍率</span>
+          <Seg aria-label="放大倍率" :model-value="String(upNum)"
                :options="[{ v: '1.5', t: '×1.5' }, { v: '2', t: '×2' }, { v: '3', t: '×3' }]"
                @update:model-value="(v: string) => put('up', +v)" />
         </div>
         <div class="segline" title="在第 2 次结果的基础上继续放大重采样，轮次越多越大也越慢">
-          <span class="mono dim" style="font-size:var(--fs-10-5)">采样轮次</span>
-          <Seg :model-value="String(upPassesNow)"
+          <span class="parameter-label">采样轮次</span>
+          <Seg aria-label="采样轮次" :model-value="String(upPassesNow)"
                :options="[{ v: '2', t: '2 次' }, { v: '3', t: '3 次' }, { v: '4', t: '4 次' }]"
                @update:model-value="(v: string) => put('upPasses', +v)" />
         </div>
@@ -516,7 +518,11 @@ async function applyPreset(n: string) {
     </section>
 
     <section ref="loraSection">
-      <div class="grp">LoRA 挂载<span class="gsum mono">{{ loraSummary }}</span><button class="ghost tiny" style="float:right" @click="S.loraOpen = !S.loraOpen">{{ S.loraOpen ? '收起' : '展开' }}</button></div>
+      <div class="grp split-heading">
+        <span>LoRA 挂载</span>
+        <span class="gsum mono">{{ loraSummary }}</span>
+        <button class="ghost tiny" :aria-expanded="S.loraOpen" @click="S.loraOpen = !S.loraOpen">{{ S.loraOpen ? '收起' : '展开' }}</button>
+      </div>
       <div class="pad" v-show="S.loraOpen">
         <Seg :model-value="loraModeView"
              :options="[{ v: 'none', t: '无' }, { v: 'fixed', t: '固定' }, { v: 'random', t: '随机' }]"
@@ -581,7 +587,10 @@ async function applyPreset(n: string) {
     </section>
 
     <section>
-      <div class="grp">后处理<button class="ghost tiny" style="float:right" @click="postOpen = !postOpen">{{ postOpen ? '收起' : '展开' }}</button></div>
+      <div class="grp split-heading">
+        <span>后处理</span>
+        <button class="ghost tiny" :aria-expanded="postOpen" @click="postOpen = !postOpen">{{ postOpen ? '收起' : '展开' }}</button>
+      </div>
       <div class="pad" v-show="postOpen">
         <ParamField :model-value="Number(eff('sharpen') ?? 30)"
                     :cfg="sharpenCfg"
@@ -612,40 +621,46 @@ async function applyPreset(n: string) {
 
 <style scoped>
 .insp{grid-row:2;width:100%;min-width:0;background:var(--bg-surface);border-left:1px solid var(--border-subtle);
-  display:flex;flex-direction:column;overflow:auto}
-.scopebar{display:flex;align-items:center;gap:8px;padding:8px 12px 6px}
-.repair-ttl{font-size:var(--fs-12);font-weight:600;color:var(--text-primary)}
+  display:flex;flex-direction:column;overflow:auto;scrollbar-gutter:stable}
+.scopebar{display:flex;align-items:center;gap:var(--sp2);padding:var(--sp2) var(--studio-gutter) var(--sp1);flex:none}
+.repair-ttl{font-size:var(--fs-13);font-weight:600;color:var(--text-primary)}
 .grow{flex:1}
-.presets{display:flex;gap:2px;flex:none}
+.presets{display:flex;gap:var(--sp1);flex:none}
 .scopeseg{flex:1;min-width:0}
-.scopehint{padding:0 12px 8px;color:var(--text-group);font-size:var(--fs-10-5);border-bottom:1px solid var(--border-subtle)}
+.scopeseg :deep(button){padding-inline:var(--sp1);white-space:nowrap}
+.scopehint{padding:0 var(--studio-gutter) var(--sp2);color:var(--text-group);font-size:var(--fs-11-5);border-bottom:1px solid var(--border-subtle);flex:none}
 .scopehint .mixed{color:var(--warning)}
-section{border-bottom:1px solid var(--border-subtle)}
-.pad{padding:8px 12px 14px}
-.field{display:flex;flex-direction:column;gap:4px}
-.two{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+section{border-bottom:1px solid var(--border-subtle);flex:none}
+section .grp{padding:var(--sp2) var(--studio-gutter) 0;border-top:0;min-height:var(--studio-action);
+  display:flex;align-items:center;font-size:var(--fs-13);font-weight:600;letter-spacing:normal;color:var(--text-primary)}
+.pad{padding:var(--sp2) var(--studio-gutter) var(--sp3)}
+.field{display:flex;flex-direction:column;gap:var(--sp1)}
+.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp2)}
 .lbl{font-size:var(--fs-12);color:var(--text-secondary)}
 .lock{float:right;font-style:normal;font-size:var(--fs-10);color:var(--accent);cursor:pointer;
   border:1px solid rgba(210,245,120,.35);border-radius:3px;padding:0 4px}
-.size-heading{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
-.size-value{font-size:var(--fs-13);font-weight:600;color:var(--text-primary);white-space:nowrap}
+.size-heading,.split-heading{justify-content:space-between;gap:var(--sp2)}
+.size-value{font-size:var(--fs-14);font-weight:600;color:var(--text-primary);white-space:nowrap}
 .size-value.blocked{color:var(--warning)}
-.size-meta,.resample-fields,.second-stage{margin-top:8px}
-.ratios{display:grid;grid-template-columns:repeat(6,1fr);gap:3px}
-.ratios button{padding:4px 0;font-size:var(--fs-11);background:var(--bg-input);border:1px solid var(--border-default);
-  box-shadow:none;color:var(--text-secondary);border-radius:3px}
-.ratios button.on{background:var(--bg-selected);color:var(--text-primary);border-color:var(--border-selected)}
-.whrow{display:flex;align-items:center;gap:6px;margin-top:8px}
-.whrow label{flex:1;display:flex;align-items:center;gap:5px;font-size:var(--fs-11);color:var(--text-group)}
-.whrow input{flex:1;min-width:0;height:24px;font-size:var(--fs-12);font-variant-numeric:tabular-nums}
-.whrow .x{color:var(--text-group);font-size:var(--fs-11)}
-.segline{margin-top:8px}
-.gsum{float:right;margin-right:6px;font-weight:400;color:var(--text-secondary);letter-spacing:0}
-.adv{margin-top:10px;padding-top:8px;border-top:1px dashed var(--border-subtle)}
-.tiny{padding:0 6px;font-size:var(--fs-10);line-height:18px;background:transparent;border-color:var(--border-subtle);box-shadow:none}
-.genbar{position:sticky;bottom:0;display:flex;align-items:center;gap:8px;padding:10px 12px;
-  background:var(--bg-surface);border-top:1px solid var(--border-subtle);margin-top:auto;
-  box-shadow:0 -8px 16px rgba(0,0,0,.25)}
+.size-meta,.resample-fields,.second-stage{margin-top:var(--sp2)}
+.ratios{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:var(--sp1)}
+.ratios button{height:var(--studio-control);padding:0;font-size:var(--fs-12);background:var(--bg-input);
+  color:var(--text-secondary);box-shadow:none}
+.ratios button:hover{background:var(--bg-hover)}
+.ratios button[aria-pressed=true]{background:var(--bg-selected);color:var(--text-primary);border-color:var(--border-selected)}
+.whrow{display:flex;align-items:center;gap:var(--sp2);margin-top:var(--sp2)}
+.whrow label{flex:1;min-width:0;display:flex;align-items:center;gap:var(--sp1);font-size:var(--fs-12);white-space:nowrap}
+.whrow input{flex:1;min-width:0;height:var(--studio-control);font-size:var(--fs-12);text-align:right}
+.whrow .x{color:var(--text-group);font-size:var(--fs-12)}
+.segline{display:grid;grid-template-columns:4em minmax(0,1fr);align-items:center;gap:var(--sp2);
+  margin-top:var(--sp2);font-size:var(--fs-12)}
+.parameter-label{color:var(--text-secondary);white-space:nowrap}
+.insp :deep(.seg button){min-height:calc(var(--studio-control) - 6px);padding-block:0;white-space:nowrap}
+.gsum{margin-inline-start:auto;font-weight:400;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.adv{margin-top:var(--sp2)}
+.tiny{min-height:var(--studio-control);padding:0 var(--sp1);font-size:var(--fs-11-5);box-shadow:none;white-space:nowrap}
+.genbar{position:sticky;bottom:0;display:flex;align-items:center;gap:var(--sp2);padding:var(--sp2) var(--studio-gutter);
+  background:var(--bg-surface);border-top:1px solid var(--border-subtle);margin-top:auto;flex:none}
 .est{display:flex;align-items:baseline;gap:5px;color:var(--text-group)}
 .est b{color:var(--text-primary);font-size:var(--fs-15);font-weight:600}
 .cfg-off{margin-top:6px;color:var(--warning);line-height:1.5}
