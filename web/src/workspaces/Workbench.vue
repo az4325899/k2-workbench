@@ -298,7 +298,7 @@ function applyHandoff() {
           <Viewfinder :ratio="runningTask.ratio || '2:3'" :step="P.step" :total="P.total"
                       :preview="P.preview" :label="runningTask.name" />
         </div>
-        <div ref="thumbs" class="thumbs" :class="{ big: thumbW >= 260, 'single-row': singleRow, 'balanced-rows': balanceTwoRows }" :style="thumbsStyle">
+        <div ref="thumbs" class="thumbs scroll" :class="{ big: thumbW >= 260, 'single-row': singleRow, 'balanced-rows': balanceTwoRows }" :style="thumbsStyle">
           <figure v-for="im in results" :key="im.id" class="th"
                   :class="{ on: reusedImage === im.id }"
                   :style="{ '--ar': arOf(im) }"
