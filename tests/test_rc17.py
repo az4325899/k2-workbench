@@ -20,6 +20,25 @@ import library as lib  # noqa: E402
 import app as app_mod  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _drain_download_threads(monkeypatch):
+    """下载线程是后台 daemon：用例结束后若还在跑，会把封面/文件写进下一个用例的临时目录。"""
+    created = []
+    base = lib.Downloads
+
+    class Tracked(base):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created.append(self)
+
+    monkeypatch.setattr(lib, "Downloads", Tracked)
+    yield
+    for job in created:
+        for thread in list(getattr(job, "threads", {}).values()):
+            if thread.is_alive():
+                thread.join(10)
+
+
 @pytest.fixture()
 def env(tmp_path, monkeypatch):
     db = core.DBH(str(tmp_path / "t.db"))

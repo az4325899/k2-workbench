@@ -28,7 +28,7 @@ import core
 import meta_reader
 from core import DB, SCH, notes, lora_lib, parse_prompts, now, jload, LORA_NOTES, SAMPLES
 
-app = FastAPI(title="Krea Studio", version="2.1.0")
+app = FastAPI(title="Krea Studio", version="2.1.1")
 # 标签库、作品列表等 JSON 体积变大后压缩返回，局域网/本机都能少传一半以上
 from fastapi.middleware.gzip import GZipMiddleware  # noqa: E402
 app.add_middleware(GZipMiddleware, minimum_size=1024)
