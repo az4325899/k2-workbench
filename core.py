@@ -112,6 +112,7 @@ DEFAULTS = {
     "vramPolicy": "auto",   # auto | performance | lowvram
     # ---- ComfyUI 启动器（留空=自动探测；不覆盖用户已有实例）
     "comfyDir": "",
+    "loraDir": "",           # 留空=用 ComfyUI 下的 models/loras；启动时由 launcher 应用
     "comfyArgs": "--lowvram --preview-method auto",
     "loraCombos": [],
     # ---- 模型资源中心（Civitai）

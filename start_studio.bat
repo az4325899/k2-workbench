@@ -17,6 +17,7 @@ if not defined PY set "PY=python"
 
 set "PORT=%STUDIO_PORT%"
 if not defined PORT set "PORT=8788"
+if not defined STUDIO_PORT set "STUDIO_PORT=%PORT%"
 
 rem ComfyUI location and output dir are read from env in core.py:
 rem   COMFY_DIR, COMFY_URL, STUDIO_LORA_DIR, STUDIO_OUT_DIR, STUDIO_DB
@@ -30,13 +31,13 @@ if not errorlevel 1 (
   exit /b 0
 )
 
-"%PY%" -m uvicorn app:app --host 127.0.0.1 --port %PORT%
+"%PY%" -B launcher.py
 if not errorlevel 1 exit /b 0
 
 :loop
 echo.
 echo [studio crashed] restarting in 3s ... (close this window to quit)
 timeout /t 3 /nobreak >nul
-"%PY%" -m uvicorn app:app --host 127.0.0.1 --port %PORT%
+"%PY%" -B launcher.py
 if not errorlevel 1 exit /b 0
 goto loop

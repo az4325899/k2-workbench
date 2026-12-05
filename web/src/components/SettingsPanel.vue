@@ -166,10 +166,14 @@ async function caps(force: number) {
         </section>
 
         <section>
-          <div class="grp">ComfyUI 启动</div>
-          <label class="lbl">安装目录（留空自动探测）</label>
+          <div class="grp">ComfyUI 与模型目录</div>
+          <label class="lbl">ComfyUI 安装目录（留空自动探测）</label>
           <input :value="s.comfyDir" placeholder="E:/ai/ComfyUI"
                  @change="w('comfyDir', ($event.target as HTMLInputElement).value.trim())" />
+          <label class="lbl" style="margin-top:8px">模型（LoRA）目录（留空用 ComfyUI/models/loras）</label>
+          <input :value="s.loraDir" placeholder="D:/models/loras"
+                 @change="w('loraDir', ($event.target as HTMLInputElement).value.trim())" />
+          <div class="hint">这两个目录在启动时读取：改完请关闭窗口重新双击启动，才会生效。</div>
           <label class="lbl">启动参数</label>
           <input :value="s.comfyArgs" placeholder="--lowvram --preview-method auto"
                  @change="w('comfyArgs', ($event.target as HTMLInputElement).value)" />
