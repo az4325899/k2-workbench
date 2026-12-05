@@ -8,6 +8,7 @@ import os
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 import urllib.request
 
 from PIL import Image
@@ -22,6 +23,7 @@ class Scheduler:
         self.running_batch = 0
         self.mode = "idle"          # idle | running | paused | draining
         self.cancel_pid = ""        # 用户要求取消的当前 prompt
+        self._saver = None              # 单个保存线程：落盘与下一张 GPU 任务重叠
         self.scope_ids = None
         self.switch_to = None       # 仅执行这些任务（None=整批）
         self.run_kind = ""          # batch | matrix
@@ -421,6 +423,7 @@ class Scheduler:
         except Exception as e:
             self.last_error = f"{type(e).__name__}: {e}"
         finally:
+            self._drain_saves()
             # 收尾：把耗尽重试的失败任务标清楚原因
             try:
                 core.DB.x("UPDATE tasks SET status='failed', error=COALESCE(error,'重试次数用尽') "
@@ -602,12 +605,29 @@ class Scheduler:
                      (core.now(), attempt_id))
                 return
 
+        # 先生成「保存中」状态，再把落盘丢给保存线程；主循环立刻去提交下一张
         core.DB.x("UPDATE tasks SET status='saving', out_meta=? WHERE id=?",
              (json.dumps({"filename": img.get("filename"), "subfolder": img.get("subfolder", ""),
                           "type": img.get("type", "output")}, ensure_ascii=False), tid))
         self.broadcast({"type": "task", "id": tid, "status": "saving"})
         secs = round(time.time() - t0, 1)
-        okd = self._save(row, snap, tid, img, loras, seed, fw, fh, pos, neg, snap, secs, attempt_id)
+        self.current_prompt = ""
+        self._queue_save(row, snap, tid, img, loras, seed, fw, fh, pos, neg, secs, attempt_id)
+
+    def _queue_save(self, row, snap, tid, img, loras, seed, fw, fh, pos, neg, secs, attempt_id):
+        """保存线程串行落盘；GPU 侧不等它，下一张可以立刻开始。"""
+        with self.lock:
+            if self._saver is None:
+                self._saver = ThreadPoolExecutor(max_workers=1, thread_name_prefix="studio-save")
+            saver = self._saver
+        saver.submit(self._complete_save, row, snap, tid, img, loras, seed, fw, fh, pos, neg, secs, attempt_id)
+
+    def _complete_save(self, row, snap, tid, img, loras, seed, fw, fh, pos, neg, secs, attempt_id):
+        try:
+            okd = self._save(row, snap, tid, img, loras, seed, fw, fh, pos, neg, snap, secs, attempt_id)
+        except Exception as e:
+            print("[save]", e, flush=True)
+            okd = False
         if not okd:
             core.DB.x("UPDATE tasks SET status='save_failed', save_error='落盘失败（成图已生成，可补存）' WHERE id=?", (tid,))
             core.DB.x("UPDATE attempts SET status='save_failed', finished_at=?, seconds=? WHERE attempt_id=?",
@@ -617,10 +637,15 @@ class Scheduler:
         core.DB.x("UPDATE tasks SET status='completed', finished_at=?, error=NULL WHERE id=?", (core.now(), tid))
         core.DB.x("UPDATE attempts SET status='completed', finished_at=?, seconds=? WHERE attempt_id=?",
              (core.now(), secs, attempt_id))
-        self.current_prompt = ""
         self.broadcast({"type": "task", "id": tid, "status": "completed"})
         if (snap.get("vramPolicy") or "auto") == "lowvram":
             core.free_vram(unload_models=False)             # 统一走安全入口
+
+    def _drain_saves(self):
+        with self.lock:
+            saver, self._saver = self._saver, None
+        if saver is not None:
+            saver.shutdown(wait=True)
 
     def _poll_state(self, pid: str) -> str:
         """返回 running / pending / done / unknown。"""
