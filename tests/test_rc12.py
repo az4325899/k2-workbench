@@ -9,6 +9,7 @@ import io as _io
 import json
 import sys
 import time
+import threading
 from pathlib import Path
 
 import pytest
@@ -29,6 +30,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "lora_lib", lambda: ["A.safetensors", "B.safetensors", "C.safetensors"])
     monkeypatch.setattr(core, "notes", lambda: {})
     monkeypatch.setattr(core, "comfy_alive", lambda: True)
+    monkeypatch.setattr(core, "model_status", lambda *_: {"status": "available"})
     db.set_settings({"outDir": str(tmp_path / "out"), "steps": 8, "up": 1, "pxScale": 1.0,
                      "unet": "u.safetensors", "clip": "c.safetensors", "vae": "v.safetensors",
                      "loraMode": "none", "maxRetry": 1})
@@ -319,6 +321,51 @@ def test_free_vram_ok_when_idle(env, monkeypatch):
 
 
 # ---------------------------------------------------------------- P0-06 任务范围
+def test_append_preserves_full_batch_and_freezes_foreign_task(env):
+    first_batch, original = _batch(env, 2)
+    second_batch, added = _batch(env, 2)
+    env.x("UPDATE batches SET overrides=? WHERE id=?", ('{"steps": 13}', second_batch))
+    sch = core.Scheduler()
+    sch.thread = threading.current_thread()
+    sch.running_batch = first_batch
+    sch.mode = "running"
+    assert sch.run_batch(second_batch, added[:1])["ok"]
+    assert sch.scope_ids is None
+    for expected in (original[0], added[0], original[1]):
+        row = sch._next_task(first_batch, 2)
+        assert row["id"] == expected
+        if expected == added[0]:
+            assert json.loads(row["snapshot"])["steps"] == 13
+        env.x("UPDATE tasks SET status='completed' WHERE id=?", (expected,))
+    assert sch._next_task(first_batch, 2) is None
+
+
+def test_save_drain_blocks_next_run_until_finished(env, monkeypatch):
+    bid, ids = _batch(env)
+    sch = core.Scheduler()
+    sch.mode = "draining"
+    entered = threading.Event()
+    finish = threading.Event()
+
+    def drain():
+        entered.set()
+        assert finish.wait(4)
+
+    monkeypatch.setattr(sch, "_drain_saves", drain)
+    worker = threading.Thread(target=sch._loop, args=(bid,))
+    sch.thread = worker
+    worker.start()
+    try:
+        assert entered.wait(2)
+        assert sch.mode == "stopping"
+        assert not sch.run_batch(bid, ids)["ok"]
+        assert sch.thread is worker
+    finally:
+        finish.set()
+        worker.join(4)
+    assert not worker.is_alive() and sch.mode == "idle"
+
+
 def test_run_batch_scope_only_selected(env, monkeypatch):
     db = env
     bid, ids = _batch(db, 3)

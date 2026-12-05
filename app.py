@@ -1683,8 +1683,16 @@ def config_import(p: dict):
     st = p.get("settings") or {}
     if not isinstance(st, dict) or not st:
         raise HTTPException(400, "配置为空")
-    DB.set_settings(st)
-    return ok(applied=len(st))
+    # 只接受当前进程认识的设置项；未知字段忽略并回报，不让旧配置把未知键写进库
+    ignored = sorted(k for k in st if k not in core.DEFAULTS)
+    accepted = {k: v for k, v in st.items() if k in core.DEFAULTS}
+    if not accepted:
+        raise HTTPException(400, "配置里没有可识别的设置项")
+    bad = [k for k, v in accepted.items() if not isinstance(v, (str, int, float, bool, list, dict, type(None)))]
+    if bad:
+        raise HTTPException(400, "配置字段类型无效：" + "、".join(sorted(bad)[:8]))
+    DB.set_settings(accepted)
+    return ok(applied=len(accepted), ignored=ignored)
 
 
 WF_DIRS = [
@@ -2137,8 +2145,8 @@ def _batch_delete_preview(c, ids):
     items = []
     active_params = ",".join("?" for _ in ACTIVE)
     scheduler_active = SCH.mode in ("running", "paused", "draining") and SCH.thread and SCH.thread.is_alive()
-    scope = sorted(set(SCH.scope_ids or []) | set(SCH.switch_to or [])) if scheduler_active else []
-    running_batch = SCH.running_batch if scheduler_active and not scope else 0
+    scope = sorted(set(SCH.scope_ids or []) | SCH.appended_ids | set(SCH.switch_to or [])) if scheduler_active else []
+    running_batch = SCH.running_batch if scheduler_active and SCH.scope_ids is None else 0
     retry_setting = c.execute("SELECT value FROM settings WHERE key='maxRetry'").fetchone()
     retry_limit = max(1, int(json.loads(retry_setting[0]) if retry_setting else core.DEFAULTS["maxRetry"]))
     scope_json = json.dumps(scope)
@@ -2359,13 +2367,13 @@ REPAIRABLE_TASKS = {"draft", "pending", "failed", "interrupted", "cancelled"}
 
 
 def _check_task_repair(rows: list[dict]):
-    scope_ids = set(SCH.scope_ids or [])
+    scope_ids = set(SCH.scope_ids or []) | SCH.appended_ids
     live = SCH.thread and SCH.thread.is_alive()
     for row in rows:
         if row["status"] not in REPAIRABLE_TASKS:
             raise HTTPException(409, f"任务 #{row['id']} 当前状态不允许修改或重新冻结")
         if live and row["status"] in {"pending", "failed", "interrupted"} and (
-            row["id"] in scope_ids or (not scope_ids and row["batch_id"] == SCH.running_batch)
+            row["id"] in scope_ids or (SCH.scope_ids is None and row["batch_id"] == SCH.running_batch)
         ):
             raise HTTPException(409, f"任务 #{row['id']} 正在派发范围内，请在队列停止后重试")
 
@@ -2479,13 +2487,23 @@ def scope(batch: int = 0, ids: str = ""):
             vals = {json.dumps(e.get(k), sort_keys=True, ensure_ascii=False) for e in effs}
             if len(vals) > 1:
                 mixed.append(k)
+    base = effs[0] if effs else {**g, **bo}
+    # 尺寸预览统一由后端计算，避免检查和冻结用两套公式给出不同结果
+    plan = {}
+    try:
+        bw, bh, fw, fh = core.plan_output_size(base, str(base.get("ratio") or "2:3"))
+        fw, fh = core.pass_final_size(base, fw, fh)
+        plan = {"bw": bw, "bh": bh, "fw": fw, "fh": fh}
+    except ValueError as exc:
+        plan = {"error": str(exc)}
     return {"global": g, "batch": bo,
             "tasks": [{"id": t["id"], "name": t["name"],
                        "overrides": json.loads(t["overrides"]) if t.get("overrides") else {},
                        "locked": json.loads(t["locked"]) if t.get("locked") else [],
                        "effective": effs[i]} for i, t in enumerate(tasks)],
             "mixed": mixed,
-            "effective": effs[0] if effs else {**g, **bo}}
+            "plan": plan,
+            "effective": base}
 
 
 @app.post("/api/batch/overrides")

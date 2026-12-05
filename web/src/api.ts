@@ -32,7 +32,8 @@ export type RunResult = {
 }
 export type Settings = Record<string, any>
 export type ScopeTask = { id: number; name: string; overrides: Settings; locked: string[]; effective: Settings }
-export type ScopeView = { global: Settings; batch: Settings; tasks: ScopeTask[]; mixed: string[]; effective: Settings }
+export type OutputPlan = { bw?: number; bh?: number; fw?: number; fh?: number; error?: string }
+export type ScopeView = { global: Settings; batch: Settings; tasks: ScopeTask[]; mixed: string[]; effective: Settings; plan?: OutputPlan }
 export type Stat = {
   mode: 'idle' | 'running' | 'paused' | 'stopping' | 'draining'; total: number; done: number; fail: number
   pending: number; running: number; elapsed: number; eta: number
@@ -151,7 +152,7 @@ export const api = {
   setParam: (key: string, value: any, opts: { scope?: string; batch?: number; ids?: number[] } = {}) =>
     j<{ layer: string; effective: any }>('/api/param', { key, value, ...opts }),
   configExport: () => j<any>('/api/config/export'),
-  configImport: (settings: Settings) => j('/api/config/import', { settings }),
+  configImport: (settings: Settings) => j<{ ok: boolean; applied: number; ignored: string[] }>('/api/config/import', { settings }),
   comfyLaunchStatus: () => j<{
     alive: boolean; launching: boolean; dir: string; python: string; args: string
     has_main: boolean; has_python: boolean; launched_pid: number; log: string; log_tail: string[]

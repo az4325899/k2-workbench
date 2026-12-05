@@ -193,7 +193,39 @@ class DBH:
         c.execute("PRAGMA journal_mode=WAL")
         return c
 
+    def _backup(self, version: int):
+        """迁移前留一份可回滚的整库副本（WAL 已合并），同一版本只备份一次。"""
+        target = f"{self.path}.v{version}.bak"
+        if os.path.exists(target):
+            return target
+        tmp = target + ".tmp"
+        try:
+            src = sqlite3.connect(self.path, timeout=20)
+            dst = sqlite3.connect(tmp)
+            try:
+                src.execute("PRAGMA wal_checkpoint(FULL)")
+                src.backup(dst)
+            finally:
+                dst.close()
+                src.close()
+            os.replace(tmp, target)
+            print(f"[db] 已备份迁移前数据库：{target}", flush=True)
+            return target
+        except Exception as e:
+            print(f"[db] 迁移备份失败：{e}", flush=True)
+            return ""
+
     def init(self):
+        existed = os.path.isfile(self.path)
+        previous = 0
+        if existed:
+            try:
+                with sqlite3.connect(self.path, timeout=20) as probe:
+                    previous = int(probe.execute("PRAGMA user_version").fetchone()[0] or 0)
+            except Exception:
+                previous = 0
+        if existed and previous < SCHEMA_VERSION:
+            self._backup(previous)
         with self.conn() as c:
             c.executescript("""
             CREATE TABLE IF NOT EXISTS projects(
@@ -233,37 +265,38 @@ class DBH:
             """)
             if not c.execute("SELECT 1 FROM projects LIMIT 1").fetchone():
                 c.execute("INSERT INTO projects(name, created_at) VALUES(?,?)", ("默认项目", now()))
-            # 轻量迁移：老库补列
-            for sql in (
-                "ALTER TABLE images ADD COLUMN rating INTEGER DEFAULT 0",
-                "ALTER TABLE images ADD COLUMN fav INTEGER DEFAULT 0",
-                "ALTER TABLE images ADD COLUMN variant TEXT DEFAULT 'original'",
-                "ALTER TABLE images ADD COLUMN meta_ok INTEGER DEFAULT 0",
-                "ALTER TABLE tasks ADD COLUMN client_id TEXT",
-                "ALTER TABLE tasks ADD COLUMN attempt_id TEXT",
-                "ALTER TABLE tasks ADD COLUMN recovery_reason TEXT",
-                "ALTER TABLE tasks ADD COLUMN cfg_hash TEXT",
-                "ALTER TABLE batches ADD COLUMN overrides TEXT",
-                "ALTER TABLE batches ADD COLUMN archived INTEGER DEFAULT 0",
-                "ALTER TABLE tasks ADD COLUMN overrides TEXT",
-                "ALTER TABLE tasks ADD COLUMN locked TEXT",
-                "ALTER TABLE tasks ADD COLUMN creation_source TEXT",
-                "ALTER TABLE tasks ADD COLUMN out_meta TEXT",
-                "ALTER TABLE tasks ADD COLUMN save_error TEXT",
-                "ALTER TABLE attempts ADD COLUMN workflow TEXT",
-                "ALTER TABLE images ADD COLUMN src_batch_id INTEGER",
-                "ALTER TABLE images ADD COLUMN src_batch_name TEXT",
-                "ALTER TABLE images ADD COLUMN ratio TEXT",
-                "ALTER TABLE images ADD COLUMN aspect REAL",
-                "ALTER TABLE images ADD COLUMN attempt_id TEXT",
-                "ALTER TABLE images ADD COLUMN out_index INTEGER DEFAULT 0",
-                "ALTER TABLE images ADD COLUMN cfg_hash TEXT",
-                "ALTER TABLE attempts ADD COLUMN client_id TEXT",
+            # 轻量迁移：按实际列补，避免依赖异常吞错（缺列会让后续查询在运行期才炸）
+            existing = {table: {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}
+                        for table in ("images", "tasks", "batches", "attempts")}
+            for table, column, ddl in (
+                ("images", "rating", "INTEGER DEFAULT 0"),
+                ("images", "fav", "INTEGER DEFAULT 0"),
+                ("images", "variant", "TEXT DEFAULT 'original'"),
+                ("images", "meta_ok", "INTEGER DEFAULT 0"),
+                ("images", "src_batch_id", "INTEGER"),
+                ("images", "src_batch_name", "TEXT"),
+                ("images", "ratio", "TEXT"),
+                ("images", "aspect", "REAL"),
+                ("images", "attempt_id", "TEXT"),
+                ("images", "out_index", "INTEGER DEFAULT 0"),
+                ("images", "cfg_hash", "TEXT"),
+                ("tasks", "client_id", "TEXT"),
+                ("tasks", "attempt_id", "TEXT"),
+                ("tasks", "recovery_reason", "TEXT"),
+                ("tasks", "cfg_hash", "TEXT"),
+                ("tasks", "overrides", "TEXT"),
+                ("tasks", "locked", "TEXT"),
+                ("tasks", "creation_source", "TEXT"),
+                ("tasks", "out_meta", "TEXT"),
+                ("tasks", "save_error", "TEXT"),
+                ("batches", "overrides", "TEXT"),
+                ("batches", "archived", "INTEGER DEFAULT 0"),
+                ("attempts", "workflow", "TEXT"),
+                ("attempts", "client_id", "TEXT"),
             ):
-                try:
-                    c.execute(sql)
-                except Exception:
-                    pass
+                if column not in existing.get(table, set()):
+                    c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+                    existing[table].add(column)
             if not c.execute("SELECT 1 FROM batches LIMIT 1").fetchone():
                 c.execute("INSERT INTO batches(project_id,name,created_at,updated_at) VALUES(1,'批次 1',?,?)",
                           (now(), now()))
@@ -272,8 +305,8 @@ class DBH:
                         "CREATE INDEX IF NOT EXISTS idx_images_scope ON images(batch_id, id DESC)"):
                 try:
                     c.execute(sql)
-                except Exception:
-                    pass
+                except Exception as e:
+                    print(f"[db] 索引未建立：{e}", flush=True)
             # 记录结构版本：老库第一次打开会补到当前版本；后续迁移以它为准
             try:
                 if c.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
@@ -1254,7 +1287,7 @@ def freeze_batch(batch_id: int, task_ids=None, force: bool = False) -> dict:
         if r.get("snapshot") and not force:
             skipped += 1
             continue
-        eff = effective_settings(batch_id, r)
+        eff = effective_settings(r['batch_id'], r)
         snap, cfg_hash = freeze_plan(r, eff, lib, nt)
         updates.append((json.dumps(snap, ensure_ascii=False), cfg_hash, snap['seed'], snap['fw'], snap['fh'],
                         snap['ratio'], r['id']))

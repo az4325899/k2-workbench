@@ -24,8 +24,9 @@ class Scheduler:
         self.mode = "idle"          # idle | running | paused | draining
         self.cancel_pid = ""        # 用户要求取消的当前 prompt
         self._saver = None              # 单个保存线程：落盘与下一张 GPU 任务重叠
-        self.scope_ids = None
-        self.switch_to = None       # 仅执行这些任务（None=整批）
+        self.scope_ids = None       # None 表示按批次派发，空列表表示不派发
+        self.appended_ids = set()   # 整批派发期间额外纳入的任务
+        self.switch_to = None
         self.run_kind = ""          # batch | matrix
         self.current_task = 0
         self.current_prompt = ""
@@ -89,7 +90,7 @@ class Scheduler:
             pass
         return {"mode": self.mode, "batch": self.running_batch, "counts": cnt, "total": total,
                 "switch_pending": bool(self.switch_to), "switch_ids": list(self.switch_to or []),
-                "scope_ids": list(self.scope_ids or []),
+                "scope_ids": sorted(set(self.scope_ids or []) | self.appended_ids),
                 "prompt_id": cur_pid,
                 "client_id": core.CLIENT_ID,
                 "done": done, "fail": fail, "pending": cnt.get("pending", 0) + cnt.get("draft", 0),
@@ -107,6 +108,7 @@ class Scheduler:
                 return {"ok": False, "error": "未选择任务"}
             self.switch_to = ids
             self.scope_ids = ids
+            self.appended_ids.clear()
             if self.mode == "paused":
                 self.paused_total += (time.time() - self.paused_at) if self.paused_at else 0
                 self.paused_at = 0
@@ -116,6 +118,8 @@ class Scheduler:
 
     def run_batch(self, batch_id: int, task_ids=None, mode: str = "append", kind: str = "batch"):
         with self.lock:
+            if self.mode == "stopping":
+                return {"ok": False, "error": "队列正在完成保存，请在收尾结束后重试"}
             alive = bool(self.thread and self.thread.is_alive()
                          and self.mode in ("running", "paused", "draining"))
             if alive:
@@ -126,8 +130,17 @@ class Scheduler:
                     return self.switch_scope(task_ids)
                 # 追加：把新任务并入当前 scope，继续派发（不打断正在跑的那张）
                 if task_ids:
-                    cur = set(self.scope_ids or [])
-                    self.scope_ids = sorted(cur | {int(x) for x in task_ids})
+                    ids = {int(x) for x in task_ids}
+                    try:
+                        core.freeze_batch(batch_id, sorted(ids))
+                    except ValueError as e:
+                        return {"ok": False, "error": str(e)}
+                    if self.scope_ids is None:
+                        self.appended_ids.update(ids)
+                    else:
+                        self.scope_ids = sorted(set(self.scope_ids) | ids)
+                        if self.switch_to is not None:
+                            self.switch_to = self.scope_ids
                     if self.mode in ("paused", "draining"):
                         self.paused_total += (time.time() - self.paused_at) if self.mode == "paused" else 0
                         self.paused_at = 0
@@ -151,14 +164,8 @@ class Scheduler:
                     rows = core.DB.q(f"SELECT id, snapshot FROM tasks WHERE id IN ({qs}) "
                                 f"AND status IN ('pending','failed','interrupted','draft')", tuple(task_ids))
                 else:
-                    if self.scope_ids:
-                        qs = ",".join("?" * len(self.scope_ids))
-                        rows = core.DB.q(f"SELECT id, snapshot FROM tasks WHERE id IN ({qs}) "
-                                    f"AND status IN ('pending','failed','interrupted','draft')",
-                                    tuple(self.scope_ids))
-                    else:
-                        rows = core.DB.q("SELECT id, snapshot FROM tasks WHERE batch_id=? "
-                                    "AND status IN ('pending','failed','interrupted','draft')", (batch_id,))
+                    rows = core.DB.q("SELECT id, snapshot FROM tasks WHERE batch_id=? "
+                                     "AND status IN ('pending','failed','interrupted','draft')", (batch_id,))
                 bad = []
                 for r0 in rows:
                     if not r0.get("snapshot"):
@@ -177,7 +184,9 @@ class Scheduler:
             except Exception:
                 pass
             self.running_batch = batch_id
-            self.scope_ids = sorted({int(x) for x in task_ids}) if task_ids else None
+            self.scope_ids = sorted(set(scope_ids)) if scope_ids else None
+            self.appended_ids.clear()
+            self.switch_to = None
             self.run_kind = kind or "batch"
             self.mode = "running"
             self.cancel_pid = ""
@@ -286,6 +295,7 @@ class Scheduler:
         if not drop:
             return
         with self.lock:
+            self.appended_ids.difference_update(drop)
             if self.scope_ids is not None:
                 self.scope_ids = [x for x in self.scope_ids if x not in drop]
             if self.switch_to is not None:
@@ -356,53 +366,47 @@ class Scheduler:
                 "error": failed[0]["error"] if failed and not cancelled else ""}
 
     # ---- 主循环
+    def _next_task(self, batch_id: int, max_retry: int):
+        if self.switch_to is not None:
+            self.scope_ids = self.switch_to
+            self.switch_to = None
+        ids = self.scope_ids if self.scope_ids is not None else sorted(self.appended_ids)
+        clauses = []
+        args = []
+        if self.scope_ids is None:
+            clauses.append("batch_id=?")
+            args.append(batch_id)
+        if ids:
+            clauses.append(f"id IN ({','.join('?' for _ in ids)})")
+            args.extend(ids)
+        if not clauses:
+            return None
+        where = " OR ".join(clauses)
+        return core.DB.q(
+            f"SELECT * FROM tasks WHERE ({where}) AND status IN ('pending','failed','interrupted') "
+            "AND COALESCE(attempts, 0) < ? ORDER BY idx,id LIMIT 1",
+            (*args, max_retry), one=True)
+
     def _loop(self, batch_id: int, scope_ids=None):
-        """scope_ids 非空时只执行这些任务（选中生成），运行中可被 run_batch 追加扩展。"""
-        lib = core.lora_lib()
-        nt = core.notes()
         empty_rounds = 0
         try:
+            lib = core.lora_lib()
+            nt = core.notes()
             while True:
+                max_retry = max(1, int(core.DB.get_settings().get("maxRetry", 2)))
                 with self.lock:
-                    if self.mode in ("idle", "draining"):
+                    if self.mode in ("idle", "draining", "stopping"):
+                        self.mode = "stopping"
                         break
                     paused = self.mode == "paused"
-                if paused:
-                    time.sleep(0.5)
-                    continue
-                max_retry = int(core.DB.get_settings().get("maxRetry", 2))
-                # 已耗尽重试的任务不参与自动派发（P0-1：避免死循环）
-                with self.lock:
-                    if self.switch_to is not None:
-                        self.scope_ids = sorted(self.switch_to)
-                        self.switch_to = None
-                    scope = set(self.scope_ids) if self.scope_ids is not None else None
-                if scope is not None:
-                    if not scope:
-                        row = None
-                    else:
-                        qs = ",".join("?" * len(scope))
-                        row = core.DB.q(
-                            f"SELECT * FROM tasks WHERE id IN ({qs}) AND status IN ('pending','failed','interrupted') "
-                            f"AND COALESCE(attempts, 0) < ? ORDER BY idx LIMIT 1",
-                            (*scope, max(1, max_retry)), one=True)
-                else:
-                    row = core.DB.q(
-                        "SELECT * FROM tasks WHERE batch_id=? AND status IN ('pending','failed','interrupted') "
-                        "AND COALESCE(attempts, 0) < ? ORDER BY idx LIMIT 1",
-                        (batch_id, max(1, max_retry)), one=True)
+                    row = None if paused else self._next_task(batch_id, max_retry)
+                    if not paused and not row:
+                        empty_rounds += 1
+                        if empty_rounds >= 10:
+                            self.mode = "stopping"
+                            break
                 if not row:
-                    # 竞态：run_batch 追加任务时线程可能正准备退出。
-                    # 空转 10 次（约 2s）仍无任务才结束；退出前先置 idle，
-                    # 让同时进来的 run_batch 看到「线程不可用」并另起一个。
-                    empty_rounds += 1
-                    if empty_rounds >= 10:
-                        with self.lock:
-                            if self.mode != "paused":
-                                self.mode = "idle"
-                                self.run_kind = ""
-                        break
-                    time.sleep(0.2)
+                    time.sleep(0.5 if paused else 0.2)
                     continue
                 empty_rounds = 0
                 # 断点续跑：必须有证据（同任务同参数已有作品且文件有效）才跳过
@@ -423,6 +427,8 @@ class Scheduler:
         except Exception as e:
             self.last_error = f"{type(e).__name__}: {e}"
         finally:
+            with self.lock:
+                self.mode = "stopping"
             self._drain_saves()
             # 收尾：把耗尽重试的失败任务标清楚原因
             try:
@@ -432,9 +438,8 @@ class Scheduler:
             except Exception:
                 pass
             with self.lock:
-                if self.mode != "paused":
-                    self.mode = "idle"
-                    self.run_kind = ""
+                self.mode = "idle"
+                self.run_kind = ""
                 self.current_task = 0
                 self.current_prompt = ""
                 self.cancel_pid = ""

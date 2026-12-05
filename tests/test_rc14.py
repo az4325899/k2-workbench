@@ -2,6 +2,7 @@
 """RC1.3 回归：常驻编辑器 / 作品删除与恢复 / 工作流读取 / 参数隔离 / 历史快照不可变。"""
 import json
 import os
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -44,6 +45,30 @@ def _seed(db, out, name="b", prompt="raw girl", loras=None, final=None):
                " VALUES(?,?,?,?,64,64,123,?,'1',?,'bad',?,3,1,0)",
                (tid, bid, str(p), str(p), json.dumps(loras or []), prompt, json.dumps(snap)))
     return bid, tid, iid
+
+
+def test_old_database_is_backed_up_and_migrated(tmp_path):
+    path = tmp_path / "old.db"
+    with sqlite3.connect(path) as c:
+        c.executescript("""
+        CREATE TABLE projects(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,created_at INTEGER);
+        CREATE TABLE batches(id INTEGER PRIMARY KEY AUTOINCREMENT,project_id INTEGER,name TEXT NOT NULL,
+          note TEXT DEFAULT '',created_at INTEGER,updated_at INTEGER);
+        CREATE TABLE tasks(id INTEGER PRIMARY KEY AUTOINCREMENT,batch_id INTEGER,idx INTEGER,name TEXT,
+          prompt TEXT,neg TEXT,ratio TEXT,seed INTEGER,status TEXT DEFAULT 'pending',attempts INTEGER DEFAULT 0,
+          error TEXT,prompt_id TEXT,snapshot TEXT,cfg_hash TEXT,out_path TEXT,w INTEGER,h INTEGER,
+          created_at INTEGER,started_at INTEGER,finished_at INTEGER);
+        CREATE TABLE images(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id INTEGER,batch_id INTEGER,path TEXT,
+          thumb TEXT,w INTEGER,h INTEGER,seed INTEGER,loras TEXT,seconds REAL,prompt TEXT,neg TEXT,
+          snapshot TEXT,created_at INTEGER);
+        """)
+    core.DBH(str(path))
+    assert (tmp_path / "old.db.v0.bak").exists(), "迁移前必须留可回滚副本"
+    with sqlite3.connect(path) as c:
+        cols = {row[1] for row in c.execute("PRAGMA table_info(images)")}
+        assert {"rating", "ratio", "aspect", "cfg_hash", "src_batch_id"} <= cols
+        version = c.execute("PRAGMA user_version").fetchone()[0]
+    assert version == core.SCHEMA_VERSION
 
 
 def test_task_listing_global_and_batch(env):

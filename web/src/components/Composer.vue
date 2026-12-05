@@ -20,20 +20,34 @@ const ratio = computed(() => String(S.scopeData?.effective?.ratio || S.settings.
 const LAYER_RATIOS = ['1:1', '4:5', '2:3', '3:4', '16:9', '9:16']
 const eff = computed(() => (S.scopeData?.effective || S.settings) as Record<string, any>)
 const savingParam = ref('')
-/** 就地改参数是异步写库；点「立即生成」时必须先等它落库，否则新任务会用旧值 */
-let inflightParam: Promise<unknown> | null = null
+const paramError = ref('')
+/** 就地改参数是异步写库；提交前要等全部写完，任一失败都不能静默用旧值生成 */
+const inflightParams = new Set<Promise<void>>()
 async function saveParam(key: string, value: any) {
   if (!S.batch) { say('先选择用于创作的批次'); return }
   if (typeof value === 'number' && !Number.isFinite(value)) return
+  const batch = S.batch
   savingParam.value = key
-  const job = api.setParam(key, value, { scope: 'batch', batch: S.batch, ids: [] })
-    .then(() => loadScope())
-    .catch((e: any) => { say(`保存「${key}」失败：` + e.message) })
-  inflightParam = job
+  const job = (async () => {
+    try {
+      await api.setParam(key, value, { scope: 'batch', batch, ids: [] })
+      if (S.batch === batch) paramError.value = ''
+      if (S.batch === batch) await loadScope()
+    } catch (e: any) {
+      paramError.value = `参数「${key}」保存失败：${e.message}`
+      say(paramError.value)
+    }
+  })()
+  inflightParams.add(job)
   try { await job } finally {
-    if (inflightParam === job) inflightParam = null
-    savingParam.value = ''
+    inflightParams.delete(job)
+    if (savingParam.value === key) savingParam.value = ''
   }
+}
+/** 提交前等全部参数落库；有失败时返回 false，让用户先处理而不是用旧值出图 */
+async function settleParams() {
+  while (inflightParams.size) await Promise.allSettled([...inflightParams])
+  return !paramError.value
 }
 const numOn = (key: string, fallback: number) => Number(eff.value[key] ?? fallback)
 const busy = ref(false)
@@ -308,7 +322,10 @@ async function generate() {
   busy.value = true
   submitError.value = ''
   try {
-    if (inflightParam) await inflightParam
+    if (!(await settleParams())) {
+      submitError.value = paramError.value || '批次参数还没保存成功，请重试后再生成'
+      return
+    }
     const scope = S.scope === 'global' ? 'global' : 'batch'
     const result = await api.compose(batch, prompt.value, neg.value, count.value, ratio.value, scope, source.value)
     if (!result.ok) {
@@ -460,7 +477,7 @@ defineExpose({ fill, focusPrompt, fillFromResult })
                     rows="2" @keydown="editorShortcut"></textarea>
         </div>
       </div>
-      <div v-if="submitError" class="submit-error" role="alert">{{ submitError }}</div>
+      <div v-if="submitError || paramError" class="submit-error" role="alert">{{ submitError || paramError }}</div>
       <div class="row">
         <button class="ghost tiny" :aria-expanded="negOpen" @click="negOpen = !negOpen">{{ negOpen ? '收起反向' : '反向提示词' }}</button>
         <div class="batch-controls" role="group" aria-label="批次参数">

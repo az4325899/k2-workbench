@@ -155,7 +155,7 @@ const suggestFactor = computed(() => {
   return Math.max(1.05, Math.min(2, Math.floor(f * 100) / 100)).toFixed(2)
 })
 
-const plan = computed(() => {
+function localPlan() {
   const up = Math.max(1, upNum.value)
   const direct = upModeNow.value === 'direct'
   const extra = passExtra.value
@@ -165,7 +165,8 @@ const plan = computed(() => {
   const finish = (s2w: number, s2h: number, bw: number, bh: number, capped: boolean, manual: boolean) => {
     const [fw, fh] = grow(s2w, s2h)
     return { fw, fh, bw, bh, up, direct, passes: upPassesNow.value,
-             mp: (fw * fh) / 1e6, capped, manual, blocked: Math.max(fw, fh) > capP, capP }
+             mp: (fw * fh) / 1e6, capped, manual, blocked: Math.max(fw, fh) > capP, capP,
+             serverError: '' }
   }
   if (outW.value >= 64 && outH.value >= 64) {
     const sw = r8(outW.value), sh = r8(outH.value)
@@ -182,6 +183,26 @@ const plan = computed(() => {
   const capped = long > cap
   if (capped) { const k = cap / long; sw = r8(sw * k); sh = r8(sh * k) }
   return finish(sw, sh, direct ? sw : bw, direct ? sh : bh, capped, false)
+}
+
+/** 以后端冻结用的同一套尺寸公式为准；本地公式只作为接口未返回时的兜底 */
+const plan = computed(() => {
+  const local = localPlan()
+  const sp = S.scopeData?.plan
+  if (!sp) return local
+  if (sp.fw && sp.fh) {
+    return {
+      ...local,
+      bw: sp.bw ?? local.bw,
+      bh: sp.bh ?? local.bh,
+      fw: sp.fw,
+      fh: sp.fh,
+      mp: (sp.fw * sp.fh) / 1e6,
+      blocked: Math.max(sp.fw, sp.fh) > local.capP,
+      serverError: '',
+    }
+  }
+  return { ...local, serverError: sp.error || '' }
 })
 
 async function pickRatio(o: { v: string; w: number; h: number }) {
@@ -404,6 +425,7 @@ async function applyPreset(n: string) {
             : '先出小图再放大重绘，构图不变；denoise 越高细节越多也越容易出噪点' }}
         </div>
         <div class="hint" v-if="plan.capped" style="margin-top:4px;color:var(--warning)">已按长边上限 {{ eff('upMax') }} 截断</div>
+        <div class="hint" v-if="plan.serverError" style="margin-top:4px;color:var(--danger)">当前参数无法出图：{{ plan.serverError }}</div>
         <div class="hint" v-if="plan.blocked" style="margin-top:4px;color:var(--warning)">
           追加后长边 {{ Math.max(plan.fw, plan.fh) }}px 超过上限 {{ plan.capP }}px，生成会被拒绝：
           把每轮倍数降到 {{ suggestFactor }} 以下，或把采样轮次改回 {{ upPassesNow - 1 }} 次

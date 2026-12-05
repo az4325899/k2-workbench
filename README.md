@@ -25,12 +25,14 @@
 - LoRA 三种挂载：固定列表、随机（全部 / 分类 / **按类型分组**）、不使用。分组模式可给每类单独配成员与抽取数量，例如「画师画风 2–3 个 + 角色 1 个」，组间严格不串池。
 - 尺寸：单阶段直出或二阶段重绘，支持 2/3/4 次采样与 2K（长边 2560）/ 4K（3840）固定输出；超过长边上限直接拒绝，不偷偷缩水。
 - 采样预设：速度 / 均衡 / 画质。
+- 任务中心默认列出所有批次（带所属批次列），可单独筛选某一批；批量操作按任务真实归属执行。
 
 **作品**
 
 - 画廊：筛选、布局、评分收藏、批量再生成、联系表、导出原图、回收站与撤销删除。
 - 大图查看器：切图、缩略图条、收藏与星级、A/B 分割对比、参数与提示词差异、缩放平移。
 - 原图写入完整 PNG `iTXt`（Studio 快照、ComfyUI 原始 prompt、正负提示词）；拖回 PNG 可还原参数，也识别 A1111 / ComfyUI / NovelAI。
+- 界面配色：经典深色 / 石墨蓝 / 暖钛金 / 银白蓝 / 深海青，在「系统设置 → 界面外观」切换并记住选择。
 
 **模型与素材**
 
@@ -54,10 +56,10 @@
 
 ## 快速开始
 
-前置：Python 3.11+（验证 3.13）、Node 20+、正在运行的 ComfyUI，以及可用的底模 / CLIP / VAE（默认配置指向 Krea 2 Turbo 系列，可自行在检查器里换）。
+前置：Python 3.11+（验证 3.13）、Node 20.19+ 或 22.12+（Vite 8 的运行时要求，验证 22.23）、正在运行的 ComfyUI，以及可用的底模 / CLIP / VAE（默认配置指向 Krea 2 Turbo 系列，可自行在检查器里换）。
 
 ```bash
-git clone <your-repo-url> studio
+git clone https://github.com/az4325899/k2-.git studio
 cd studio
 
 python -m venv .venv
@@ -135,7 +137,7 @@ inspiration.py         标签 / 配方 / 抽卡
 creative_ai.py         AI 提示词服务（OpenAI 兼容）
 meta_reader.py         PNG 元数据读写
 tools/                 维护脚本（标签导入、LoRA 实测等）
-tests/                 pytest 回归（226 项）
+tests/                 pytest 回归（247 项）
 web/                   Vue 3 + TS 前端
 dist/                  前端构建产物（不提交，需自行构建）
 ```
@@ -148,7 +150,8 @@ dist/                  前端构建产物（不提交，需自行构建）
 python -m pytest tests -q
 ```
 
-当前 226 项通过。`tests/e2e/` 下的脚本需要 Node、Playwright 与真实服务，未纳入 CI。
+当前 247 项通过。`tests/e2e/` 下的脚本需要 Node、Playwright 与真实服务，未纳入 CI。
+前端构建另需 `cd web && npm run build`（含 `vue-tsc` 类型检查）。
 
 ---
 

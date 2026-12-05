@@ -5,6 +5,10 @@ import { S, say, writeSetting, loadScope, refresh } from '../stores/useApp'
 import { api } from '../api'
 import Seg from './Seg.vue'
 import { setTheme, theme, themes } from '../stores/useTheme'
+import { useDialogFocus } from '../stores/useDialog'
+
+const panelEl = ref<HTMLElement>()
+useDialogFocus(computed(() => S.settingsOpen), panelEl, () => { S.settingsOpen = false })
 
 const s = computed(() => S.settings)
 onMounted(() => { loadCiv(); loadComfy() })
@@ -98,12 +102,23 @@ function importCfg() {
   inp.onchange = async () => {
     const f = inp.files?.[0]
     if (!f) return
-    const js = JSON.parse(await f.text())
-    await api.configImport(js.settings || {})
-    const b = await api.boot()
-    S.settings = b.settings
-    await loadScope()
-    say('已导入配置')
+    try {
+      const js = JSON.parse(await f.text())
+      if (!js || typeof js !== 'object' || !js.settings || typeof js.settings !== 'object') {
+        say('导入失败：文件里没有 settings 配置对象')
+        return
+      }
+      const r = await api.configImport(js.settings)
+      const b = await api.boot()
+      S.settings = b.settings
+      await loadScope()
+      await refresh()
+      const ignored = r.ignored?.length || 0
+      say(`已导入 ${r.applied ?? Object.keys(js.settings).length} 项配置` +
+          (ignored ? `，忽略 ${ignored} 个未识别字段` : ''))
+    } catch (e: any) {
+      say('导入配置失败：' + (e.message || '文件不是有效 JSON'))
+    }
   }
   inp.click()
 }
@@ -117,9 +132,9 @@ async function caps(force: number) {
 
 <template>
   <div class="mask" @click.self="S.settingsOpen = false">
-    <div class="panel">
+    <div ref="panelEl" class="panel" role="dialog" aria-modal="true" aria-labelledby="studio-settings-title" tabindex="-1">
       <header>
-        <b>系统设置</b>
+        <b id="studio-settings-title">系统设置</b>
         <div class="grow"></div>
         <button class="ghost" @click="S.settingsOpen = false">关闭</button>
       </header>

@@ -463,7 +463,16 @@ tr:hover td{background:var(--bg-hover)}
 .batch-name{max-width:clamp(100px,13vw,200px);color:var(--text-secondary)}
 .why{max-width:420px;overflow:hidden;color:var(--text-group);text-overflow:ellipsis}
 .why small{display:inline;margin-left:8px}
-.tools{min-width:140px}
+.tools{min-width:140px;position:sticky;right:0;background:var(--bg-canvas);
+  box-shadow:-1px 0 0 var(--border-subtle)}
+th:last-child{position:sticky;right:0;z-index:3;background:var(--bg-canvas)}
+tr:hover td.tools{background:var(--bg-hover)}
+@media(max-width:1180px){
+  .queue th,.queue td{padding:0 5px}
+  .nm{max-width:150px}
+  .why{max-width:170px}
+  .tools{min-width:118px}
+}
 .tools button{margin:2px}
 .st{font-size:var(--fs-10-5);padding:1px 6px;border:1px solid var(--border-default);border-radius:3px;color:var(--text-group)}
 .st.failed,.st.interrupted,.st.recovery_required{color:var(--danger);border-color:rgba(215,124,124,.4)}

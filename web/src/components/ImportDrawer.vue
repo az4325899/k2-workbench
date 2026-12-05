@@ -3,6 +3,11 @@ import { computed, ref } from 'vue'
 import Icon from './Icon.vue'
 import { S, refresh, say, sayAction, openBatchTasks } from '../stores/useApp'
 import { api } from '../api'
+import { useDialogFocus } from '../stores/useDialog'
+
+const open = ref(true)
+const panelEl = ref<HTMLElement>()
+useDialogFocus(open, panelEl, () => { S.drawer = '' })
 
 const targetId = S.batch
 const target = S.batches.find(b => b.id === targetId)
@@ -110,9 +115,9 @@ async function pickFile(e: Event) {
 
 <template>
   <div class="mask" @click.self="S.drawer = ''">
-    <div class="drawer">
+    <div ref="panelEl" class="drawer" role="dialog" aria-modal="true" aria-labelledby="studio-import-title" tabindex="-1">
       <header>
-        <b>导入提示词</b>
+        <b id="studio-import-title">导入提示词</b>
         <span class="mono" v-if="last">{{ last.added }} 新增 / {{ last.duplicate }} 重复 / {{ last.total }} 识别</span>
         <div class="grow"></div>
         <label class="file">选择文件<input type="file" accept=".txt,.md,.csv,.json" @change="pickFile" /></label>
