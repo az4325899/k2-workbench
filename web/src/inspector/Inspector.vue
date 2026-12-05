@@ -141,7 +141,8 @@ const upNum = computed(() => Number(eff('up') || 1))
 const upModeNow = computed(() => String(eff('upMode') || 'latent'))
 const upPassesNow = computed(() => Math.min(4, Math.max(2, Number(eff('upPasses') || 2))))
 const passFactor = computed(() => Math.min(2, Math.max(1.05, Number(eff('upPassFactor') || 1.35))))
-const passExtra = computed(() => upPassesNow.value - 2)
+/** 直出只有一次采样，轮次设置不参与；避免界面暗示会跑多轮 */
+const passExtra = computed(() => upModeNow.value === 'direct' ? 0 : upPassesNow.value - 2)
 /** 超上限时给出仍可行的每轮倍数（长边压到上限内） */
 const suggestFactor = computed(() => {
   const extra = passExtra.value
@@ -410,12 +411,13 @@ async function applyPreset(n: string) {
                :options="[{ v: '1.5', t: '×1.5' }, { v: '2', t: '×2' }, { v: '3', t: '×3' }]"
                @update:model-value="(v: string) => put('up', +v)" />
         </div>
-        <div class="segline" title="在第 2 次结果的基础上继续放大重采样，轮次越多越大也越慢">
+        <div class="segline" v-if="upModeNow !== 'direct'" title="在第 2 次结果的基础上继续放大重采样，轮次越多越大也越慢">
           <span class="parameter-label">采样轮次</span>
           <Seg aria-label="采样轮次" :model-value="String(upPassesNow)"
                :options="[{ v: '2', t: '2 次' }, { v: '3', t: '3 次' }, { v: '4', t: '4 次' }]"
                @update:model-value="(v: string) => put('upPasses', +v)" />
         </div>
+        <div class="hint" v-else style="margin-top:6px">单阶段直出：按输出尺寸采样一次，不插二段放大。</div>
         <div class="hint mono size-meta">
           <span v-if="plan.bw !== plan.fw || plan.bh !== plan.fh">首采 {{ plan.bw }} × {{ plan.bh }} · </span>
           {{ ratioLabel(plan.fw, plan.fh, ratioNow) }} · {{ plan.mp.toFixed(2) }} MP

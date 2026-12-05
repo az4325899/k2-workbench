@@ -143,12 +143,16 @@ def validate_upscale(s: dict) -> list[str]:
     return errs
 
 def pass_plan(s: dict) -> dict:
-    """追加采样规划：总轮次 2–4 → 额外轮次 0–2，并给出每轮的倍数与重绘参数。"""
+    """追加采样规划：总轮次 2–4 → 额外轮次 0–2，并给出每轮倍数与重绘参数。
+
+    direct（单阶段直出）只做一次采样：无论遗留的 upPasses 是多少，都不追加放大轮次。
+    """
+    direct = str(s.get("upMode") or "latent").lower() == "direct"
     try:
         total = int(s.get("upPasses") or 2)
     except Exception:
         total = 2
-    total = max(2, min(4, total))
+    total = 1 if direct else max(2, min(4, total))
     try:
         factor = float(s.get("upPassFactor") or 1.35)
     except Exception:
@@ -163,7 +167,7 @@ def pass_plan(s: dict) -> dict:
         steps = int(s.get("upPassSteps") or 8)
     except Exception:
         steps = 8
-    return {"total": total, "extra": total - 2, "factor": factor,
+    return {"total": total, "extra": max(0, total - 2), "factor": factor,
             "denoise": denoise, "steps": max(MIN_UP_STEPS, min(40, steps))}
 
 def pass_final_size(s: dict, w: int, h: int) -> tuple[int, int]:

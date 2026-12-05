@@ -324,6 +324,19 @@ def test_latent_mode_keeps_two_stage_graph():
     assert wf["9"]["inputs"]["images"] == ["14", 0]
 
 
+def test_direct_mode_ignores_leftover_pass_rounds():
+    """直出时遗留的「采样轮次 3/4」不得追加放大，也不得改变输出尺寸。"""
+    snap = {**_snap("direct"), "upPasses": 4, "upPassFactor": 1.35}
+    plan = core.pass_plan(snap)
+    assert (plan["total"], plan["extra"]) == (1, 0)
+    assert core.pass_final_size(snap, 1080, 1920) == (1080, 1920)
+    wf = core.build_workflow(snap, "p", "", 7, 1080, 1920, 1080, 1920, [], "t")
+    types = [v["class_type"] for v in wf.values()]
+    assert types.count("KSampler") == 1
+    assert "LatentUpscaleBy" not in types and "VAEDecodeTiled" not in types
+    assert wf["9"]["inputs"]["images"] == ["8", 0]
+
+
 def test_direct_mode_skips_upscale_step_rule():
     """direct 不走二阶段采样，就不该被「二段步数 < 4」拦住。"""
     assert core.validate_upscale(_snap("direct", up_steps=1)) == []
