@@ -502,6 +502,31 @@ def tags(q: str = "", category: int = 0, fav: int = -1, limit: int = 60, offset:
     return {"ok": True, "total": total, "items": items[offset:offset + limit]}
 
 
+@router.post("/lookup")
+def lookup(payload: dict = Body(...)):
+    """把中文标签名换成英文片段：先精确匹配中文名/英文名，再退化为包含匹配。"""
+    ensure()
+    terms = []
+    for raw in (payload.get("terms") or [])[:60]:
+        term = str(raw or "").strip()
+        if term and term not in terms:
+            terms.append(term)
+    found = {}
+    for term in terms:
+        rows = core.DB.q(
+            "SELECT * FROM insp_tags WHERE name_cn=? OR name_en=? COLLATE NOCASE "
+            "ORDER BY sort_no, id LIMIT 1", (term, term))
+        if not rows:
+            rows = core.DB.q(
+                "SELECT * FROM insp_tags WHERE name_cn LIKE ? OR name_en LIKE ? "
+                "ORDER BY sort_no, id LIMIT 1", (f"%{term}%", f"%{term}%"))
+        if rows:
+            t = _tag_out(rows[0])
+            found[term] = {"name_cn": t.get("name_cn"), "name_en": t.get("name_en"),
+                           "fragment": t.get("fragment")}
+    return {"ok": True, "map": found}
+
+
 # ================================================================= 分类
 @router.post("/categories")
 def create_category(payload: dict = Body(...)):

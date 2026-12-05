@@ -35,6 +35,7 @@ const numOn = (key: string, fallback: number) => Number(eff.value[key] ?? fallba
 const busy = ref(false)
 const modal = ref(false)
 const undoTip = ref(false)
+const undoMsg = ref('已替换原草稿')
 let undoSnap: { p: string; n: string; s: any } | null = null
 const undoBusy = ref(false)
 /** 单击结果图后按原参数复刻：记录来源作品和参数还原动作 */
@@ -155,6 +156,7 @@ function replaceDraft(text: string, negative: string, src: any) {
   const same = prompt.value === text && neg.value === (negative || '')
   if (!same && (prompt.value.trim() || neg.value.trim())) {
     undoSnap = { p: prompt.value, n: neg.value, s: source.value }
+    undoMsg.value = '已替换原草稿'
     undoTip.value = true
     if (undoTimer) clearTimeout(undoTimer)
     undoTimer = window.setTimeout(() => { undoTip.value = false }, 9000)
@@ -174,6 +176,32 @@ function undoReplace() {
   undoTip.value = false
   say('已恢复原草稿')
 }
+/** 中文片段 → 英文标签：按逗号切分，只替换纯中文段，保留其余原文 */
+async function convertChinese() {
+  const segs = prompt.value.split(/[,，]/).map(x => x.trim()).filter(Boolean)
+  const terms = [...new Set(segs.filter(x => /[\u4e00-\u9fa5]/.test(x) && !/[A-Za-z]/.test(x)))]
+  if (!terms.length) { say('提示词里没有可转换的中文片段'); return }
+  try {
+    const { map } = await api.inspirationLookup(terms)
+    let hits = 0
+    const next = segs.map(x => {
+      const hit = map[x]
+      if (hit?.fragment) { hits++; return hit.fragment }
+      return x
+    })
+    if (!hits) { say('没有匹配到标签，先在标签库里补中文名'); return }
+    undoSnap = { p: prompt.value, n: neg.value, s: source.value }
+    undoMsg.value = `已把 ${hits} 个中文片段换成英文标签`
+    undoTip.value = true
+    if (undoTimer) clearTimeout(undoTimer)
+    undoTimer = window.setTimeout(() => { undoTip.value = false }, 9000)
+    prompt.value = next.join(', ')
+    say(`已转换 ${hits} 个中文标签`)
+  } catch (e: any) {
+    say('转换失败：' + e.message)
+  }
+}
+
 function fill(text: string, negative: string, origin: any) {
   return replaceDraft(text, negative, origin)
 }
@@ -329,6 +357,7 @@ defineExpose({ fill, focusPrompt, fillFromResult })
       <span class="mono dim">提示词草稿</span>
       <div class="grow"></div>
       <button class="ghost tiny" :class="{ on: tagsOpen }" title="从标签超市插入标签片段" @click="toggleTags">标签</button>
+      <button class="ghost tiny" title="把提示词里的中文标签换成英文片段" @click="convertChinese">中→标签</button>
       <button class="ghost tiny" title="从选中作品填入原始提示词" @click="useHistory">用历史</button>
       <button class="ghost tiny" @click="copyPrompt">复制</button>
       <button class="ghost tiny" @click="clearAll">清空</button>
@@ -393,12 +422,12 @@ defineExpose({ fill, focusPrompt, fillFromResult })
                 @click="upscaleFrom(4)">{{ upBusy === 4 ? '入队中…' : '采样到 4 次' }}</button>
       </div>
       <div v-if="undoTip" class="undoTip">
-        <span>已替换原草稿</span>
+        <span>{{ undoMsg }}</span>
         <button class="ghost tiny" @click="undoReplace">撤销</button>
         <button class="ghost tiny" @click="undoTip = false">知道了</button>
       </div>
       <textarea ref="positiveField" v-model="prompt" class="ta mono" aria-label="正向提示词"
-                placeholder="输入正向提示词，Ctrl+Enter 生成" @keydown="editorShortcut"></textarea>
+                placeholder="输入正向提示词，Ctrl+Enter 生成" title="支持 {红|蓝} 随机、__通配符__（data/wildcards/*.txt）；权重 (word:1.2) 原样传给 ComfyUI" @keydown="editorShortcut"></textarea>
       <div v-if="negOpen" class="negrow">
         <textarea ref="negativeField" v-model="neg" class="ta neg mono" aria-label="反向提示词" placeholder="反向提示词（可留空，使用默认）"
                   rows="2" @keydown="editorShortcut"></textarea>

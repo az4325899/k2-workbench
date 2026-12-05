@@ -63,3 +63,10 @@ def test_tags_fav_filter(env):
     db.x("UPDATE insp_tags SET fav=1 WHERE id=?", (tag["id"],))
     d = c.get("/api/inspiration/tags", params={"fav": 1}).json()
     assert d["total"] == 1 and d["items"][0]["id"] == tag["id"]
+
+
+def test_lookup_chinese_name(env):
+    _, c = env
+    d = c.post("/api/inspiration/lookup", json={"terms": ["未来都市少女", "不存在的词"]}).json()
+    assert d["map"]["未来都市少女"]["fragment"]
+    assert "不存在的词" not in d["map"]

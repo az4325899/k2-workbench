@@ -307,7 +307,7 @@ function deleteTasks(tasks: Task[]) {
       <div class="grow"></div>
       <template v-if="running">
         <button class="ghost" :disabled="busy" @click="stopQueue(false)">停止派发</button>
-        <button class="ghost danger" :disabled="busy" @click="stopQueue(true)">中断当前任务</button>
+        <button class="ghost danger" :disabled="busy" @click="stopQueue(true)">中断并放回队列</button>
       </template>
       <button :disabled="busy || !retryIds.length" @click="retryAll">批量重试失败及中断</button>
       <button :disabled="busy || !saveCount" @click="resaveAll">批量补存</button>

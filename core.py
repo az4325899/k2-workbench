@@ -33,6 +33,7 @@ from PIL import Image
 from lora_rules import (  # noqa: E402
     lora_category, lora_compat, lora_match, compatible_loras, build_pool, lora_pool_diag,
     mulberry32, resolve_group_loras, resolve_loras, set_compat_resolver)
+from prompt_syntax import expand_prompt  # noqa: E402
 from workflow_builder import (  # noqa: E402
     build_workflow, MIN_UP_STEPS, validate_upscale, pass_plan, pass_final_size)
 
@@ -1204,8 +1205,12 @@ def freeze_plan(row: dict, eff: dict, lib: list, nt: dict) -> tuple[dict, str]:
         triggers = [t for t in triggers if t and t not in ("待补", "无", "无（自动生效）")]
         if triggers:
             injected = ", ".join(triggers) + ", " + raw_prompt
+    # 语法展开：{a|b} 随机、__wildcard__ 取词；权重 (word:1.2) 原样交给 ComfyUI
+    injected, syn_warn = expand_prompt(injected, seed)
+    neg_raw = raw_neg or str(eff.get("universalNeg") or "").strip() or DEFAULT_NEG
+    neg, neg_warn = expand_prompt(neg_raw, seed + 1)
     pos = ", ".join([x for x in [prefix_s, injected, suffix_s] if x])
-    neg = raw_neg or str(eff.get("universalNeg") or "").strip() or DEFAULT_NEG
+    syn_warn = syn_warn + [w for w in neg_warn if w not in syn_warn]
 
     snap = dict(eff)
     snap.update({
@@ -1214,6 +1219,7 @@ def freeze_plan(row: dict, eff: dict, lib: list, nt: dict) -> tuple[dict, str]:
         "ratio": ratio,
         "rawPrompt": raw_prompt, "rawNegative": raw_neg,
         "prefix": prefix_s, "suffix": suffix_s, "injectedTriggers": triggers,
+        "syntaxWarnings": syn_warn,
         "finalPrompt": pos, "finalNegative": neg, "negative": neg,
         "frozen_at": now(), "snapshot_version": 3,
     })

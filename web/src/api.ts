@@ -235,6 +235,8 @@ export const api = {
   loraStats: () => j<{ items: { name: string; uses: number }[] }>('/api/lora/stats'),
   inspirationCatalog: () => j<{ categories: any[]; tags: any[]; counts: any }>('/api/inspiration/catalog'),
   inspirationCategories: () => j<{ categories: any[] }>('/api/inspiration/categories'),
+  inspirationLookup: (terms: string[]) =>
+    j<{ map: Record<string, { name_cn?: string; name_en?: string; fragment?: string }> }>('/api/inspiration/lookup', { terms }),
   inspirationTags: (p: { q?: string; category?: number; fav?: number; limit?: number; offset?: number }) => {
     const qs = new URLSearchParams()
     if (p.q) qs.set('q', p.q)

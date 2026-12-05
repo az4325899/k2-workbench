@@ -235,13 +235,18 @@ class Scheduler:
                     break
             except Exception:
                 pass
+        self.cancel_pid = pid          # 先立标记，执行线程看到后不会再把状态改成失败
         if ok and tid:
-            core.DB.x("UPDATE tasks SET status='cancelled', error='用户取消' WHERE id=?", (tid,))
-            self.broadcast({"type": "task", "id": tid, "status": "cancelled"})
-        self.cancel_pid = pid
+            # 中断不丢任务：放回 pending，保留快照与种子，重新开始即按原参数重跑
+            core.DB.x("UPDATE tasks SET status='pending', error=NULL, save_error=NULL, "
+                      "prompt_id=NULL, attempt_id=NULL, client_id=NULL, started_at=NULL "
+                      "WHERE id=? AND status IN ('submitting','submitted','running','saving')", (tid,))
+            self.broadcast({"type": "task", "id": tid, "status": "pending"})
         with self.lock:
             self.mode = "draining" if self.mode == "running" else self.mode
-        return {"ok": ok, "note": "已取消当前任务" if ok else "中断已发出，但 ComfyUI 仍在执行（请稍后确认）"}
+        return {"ok": ok, "requeued": bool(ok and tid),
+                "note": "已中断，这张已放回队列（重新开始后继续）" if ok else
+                        "中断已发出，但 ComfyUI 仍在执行（请稍后确认）"}
 
     def cancel_pending(self):
         """取消本台排队未开始的任务。
@@ -536,7 +541,7 @@ class Scheduler:
             # 取消：由 cancel_current 校验后才标记 cancelled，这里只结束等待
             if self.cancel_pid and self.cancel_pid == pid:
                 row2 = core.DB.q("SELECT status FROM tasks WHERE id=?", (tid,), one=True)
-                if row2 and row2["status"] == "cancelled":
+                if row2 and row2["status"] in ("cancelled", "pending"):
                     core.DB.x("UPDATE attempts SET status='cancelled', finished_at=?, seconds=? WHERE attempt_id=?",
                          (core.now(), round(time.time() - t0, 1), attempt_id))
                     return
