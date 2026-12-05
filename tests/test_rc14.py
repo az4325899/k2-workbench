@@ -84,6 +84,10 @@ def test_task_listing_global_and_batch(env):
     assert local_list["total"] == 1
     assert local_list["items"][0]["id"] == first
     assert local_list["items"][0]["snapshot"]
+    brief = app_mod.tasks(compact=True, brief=True)["items"][0]
+    assert {"id", "batch_id", "name", "status", "error", "save_error"} <= set(brief)
+    assert not {"prompt", "neg", "overrides", "locked", "snapshot"} & set(brief)
+    assert app_mod.task_detail(first)["task"]["prompt"] == "raw girl"
 
 
 def test_task_scope_uses_each_tasks_batch_overrides(env):

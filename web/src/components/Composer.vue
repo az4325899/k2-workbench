@@ -3,6 +3,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { S, say, refresh, loadScope } from '../stores/useApp'
 import { api } from '../api'
+import { useDialogFocus } from '../stores/useDialog'
 
 const open = ref(localStorage.getItem('ks_composerOpen') !== '0')
 const negOpen = ref(false)
@@ -52,6 +53,8 @@ async function settleParams() {
 const numOn = (key: string, fallback: number) => Number(eff.value[key] ?? fallback)
 const busy = ref(false)
 const modal = ref(false)
+const longPanel = ref<HTMLElement>()
+useDialogFocus(modal, longPanel, () => { modal.value = false })
 const undoTip = ref(false)
 const undoMsg = ref('已替换原草稿')
 let undoSnap: { p: string; n: string; s: any } | null = null
@@ -511,10 +514,10 @@ defineExpose({ fill, focusPrompt, fillFromResult })
     </div>
 
     <div v-if="modal" class="mask" role="dialog" aria-modal="true" aria-label="长文本编辑" @keydown.esc="modal = false" @click.self="modal = false">
-      <div class="box">
+      <div ref="longPanel" class="box" tabindex="-1">
         <header><b>长文本编辑</b><div class="grow"></div>
           <button class="ghost" @click="modal = false">完成</button></header>
-        <textarea ref="longField" v-model="prompt" class="ta mono big" aria-label="长文本正向提示词"></textarea>
+        <textarea ref="longField" v-model="prompt" class="ta mono big" aria-label="长文本正向提示词" autofocus></textarea>
         <textarea v-model="neg" class="ta mono big neg" placeholder="反向提示词"></textarea>
       </div>
     </div>

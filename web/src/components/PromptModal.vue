@@ -1,9 +1,15 @@
 <script setup lang="ts">
 // 长提示词大窗口：完整显示、可选、可复制、可一键送进提示词编辑器
+import { ref } from 'vue'
 import { say } from '../stores/useApp'
+import { useDialogFocus } from '../stores/useDialog'
 
 const props = defineProps<{ title?: string; text: string; negative?: string }>()
 const emit = defineEmits<{ (e: 'close'): void; (e: 'send', text: string): void }>()
+
+const open = ref(true)
+const panelEl = ref<HTMLElement>()
+useDialogFocus(open, panelEl, () => emit('close'))
 
 async function copy(t: string) {
   try { await navigator.clipboard.writeText(t); say('已复制') } catch { say('复制失败') }
@@ -12,7 +18,7 @@ async function copy(t: string) {
 
 <template>
   <div class="mask" @click.self="emit('close')">
-    <div class="box">
+    <div ref="panelEl" class="box" role="dialog" aria-modal="true" :aria-label="title || '完整提示词'" tabindex="-1">
       <header>
         <b>{{ title || '完整提示词' }}</b>
         <div class="grow"></div>

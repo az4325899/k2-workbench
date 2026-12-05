@@ -3,8 +3,12 @@
 import { computed, onMounted, ref } from 'vue'
 import { S, say, loadScope } from '../stores/useApp'
 import { api } from '../api'
+import { useDialogFocus } from '../stores/useDialog'
 
 const emit = defineEmits<{ (e: 'close'): void }>()
+const open = ref(true)
+const panelEl = ref<HTMLElement>()
+useDialogFocus(open, panelEl, () => { if (!busy.value) emit('close') })
 const items = ref<any[]>([])
 const kw = ref('')
 const picked = ref<any>(null)
@@ -84,7 +88,7 @@ const toggle = (k: string) => { parts.value.includes(k) ? parts.value = parts.va
 
 <template>
   <div class="mask" @click.self="emit('close')">
-    <div class="box">
+    <div ref="panelEl" class="box" role="dialog" aria-modal="true" aria-label="读取工作流" tabindex="-1">
       <header>
         <b>读取工作流</b>
         <span class="mono dim">模式 A：提取参数 → 应用内置配置（不执行原始工作流）</span>

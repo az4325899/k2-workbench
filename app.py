@@ -162,15 +162,28 @@ def bootstrap():
 
 
 @app.get("/api/tasks")
-def tasks(batch: Optional[int] = None, offset: int = 0, limit: int = 0, compact: bool = False):
+def tasks(batch: Optional[int] = None, offset: int = 0, limit: int = 0, compact: bool = False, brief: bool = False):
+    """brief=True 只给列表展示需要的字段：全局视图不随任务数搬运提示词和覆盖快照。"""
     where, args = (" WHERE batch_id=?", (batch,)) if batch is not None else ("", ())
     total = DB.q("SELECT COUNT(*) n FROM tasks" + where, args, one=True)["n"]
-    snapshot = "" if compact else ",snapshot"
     order = " ORDER BY idx,id" if batch is not None else " ORDER BY id DESC"
-    sql = ("SELECT id,batch_id,idx,name,prompt,neg,ratio,seed,status,attempts,error,prompt_id,w,h,out_path,"
-           f"overrides,locked,save_error,recovery_reason{snapshot} FROM tasks" + where + order)
+    if brief:
+        cols = "id,batch_id,idx,name,status,attempts,error,prompt_id,w,h,save_error,recovery_reason"
+    else:
+        cols = ("id,batch_id,idx,name,prompt,neg,ratio,seed,status,attempts,error,prompt_id,w,h,out_path,"
+                "overrides,locked,save_error,recovery_reason" + ("" if compact else ",snapshot"))
+    sql = f"SELECT {cols} FROM tasks" + where + order
     rows = DB.q(sql + (" LIMIT ? OFFSET ?" if limit else ""), (*args, limit, offset) if limit else args)
     return {"items": rows, "total": total}
+
+
+@app.get("/api/task/detail")
+def task_detail(id: int):
+    """单条任务完整记录：改提示词等需要 prompt 的操作按需取，不随列表下发。"""
+    row = DB.q("SELECT * FROM tasks WHERE id=?", (id,), one=True)
+    if not row:
+        raise HTTPException(404, "任务不存在")
+    return {"task": row}
 
 
 @app.get("/api/gallery/facets")

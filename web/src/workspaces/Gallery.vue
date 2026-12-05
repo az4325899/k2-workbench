@@ -8,6 +8,7 @@ import InspectorDetail from '../inspector/InspectorDetail.vue'
 import ProjectPanel from './ProjectPanel.vue'
 import { S, say, sayAction } from '../stores/useApp'
 import { api, type ImageRow } from '../api'
+import { useDialogFocus } from '../stores/useDialog'
 
 type Layout = 'auto' | 'big' | 'masonry' | 'single'
 const LS = (k: string) => 'ks_g_' + k
@@ -456,6 +457,20 @@ async function saveSample() {
 /* ---------------- 复用 → 创作工作台 ---------------- */
 type Part = 'prompt' | 'loras' | 'params'
 const reuseOpen = ref(false)
+const samplePanel = ref<HTMLElement>()
+const reusePanel = ref<HTMLElement>()
+const regenPanel = ref<HTMLElement>()
+const sheetPanel = ref<HTMLElement>()
+const deletePanel = ref<HTMLElement>()
+useDialogFocus(computed(() => !!sample.value), samplePanel, () => { sample.value = null })
+useDialogFocus(reuseOpen, reusePanel, () => { reuseOpen.value = false })
+useDialogFocus(computed(() => !!regenBox.value), regenPanel, () => {
+  if (bulkBusy.value !== 'regen') regenBox.value = null
+})
+useDialogFocus(computed(() => !!sheetBox.value), sheetPanel, () => {
+  if (bulkBusy.value !== 'sheet') sheetBox.value = null
+})
+useDialogFocus(computed(() => !!delBox.value), deletePanel, () => { delBox.value = null })
 async function reuse(parts: Part[], seedMode: 'none' | 'same' | 'new' = 'none') {
   const id = [...sel][0] ?? rows.value[focus.value]?.id ?? S.detailId
   reuseOpen.value = false
@@ -858,7 +873,7 @@ const ratioOpts = computed(() => {
     </div>
 
     <div v-if="sample" class="mask" @click.self="sample = null">
-      <div class="dlg">
+      <div ref="samplePanel" class="dlg" role="dialog" aria-modal="true" aria-label="设为 LoRA 样图" tabindex="-1">
         <h4>设为 LoRA 样图</h4>
         <p class="mono">作品 #{{ sample.id }} 实际挂载的已入库 LoRA</p>
         <label v-for="a in sample.assets" :key="a.id" class="opt">
@@ -875,7 +890,7 @@ const ratioOpts = computed(() => {
 
     <!-- 复用菜单 -->
     <div v-if="reuseOpen" class="mask" @click.self="reuseOpen = false">
-      <div class="dlg">
+      <div ref="reusePanel" class="dlg" role="dialog" aria-modal="true" aria-label="复用这张作品的配置" tabindex="-1">
         <h4>复用这张作品的配置</h4>
         <p class="mono dim">只读取历史快照，不修改已冻结的任务；复用后需在创作工作台确认再生成。</p>
         <div class="reuse">
@@ -893,7 +908,7 @@ const ratioOpts = computed(() => {
 
     <!-- 批量再生成 -->
     <div v-if="regenBox" class="mask" @click.self="regenBox = null">
-      <div class="dlg">
+      <div ref="regenPanel" class="dlg" role="dialog" aria-modal="true" aria-label="批量再生成" tabindex="-1">
         <h4>批量再生成 {{ sel.size }} 张</h4>
         <p class="mono dim">按每张作品自己的提示词 / LoRA / 参数快照新建任务；新任务属于待生成，不会自动开跑。</p>
         <div class="regenform">
@@ -916,7 +931,7 @@ const ratioOpts = computed(() => {
 
     <!-- 联系表 -->
     <div v-if="sheetBox" class="mask" @click.self="sheetBox = null">
-      <div class="dlg">
+      <div ref="sheetPanel" class="dlg" role="dialog" aria-modal="true" aria-label="生成联系表" tabindex="-1">
         <h4>生成联系表</h4>
         <p class="mono dim">{{ sel.size ? `用选中的 ${sel.size} 张拼图` : '未选作品，将使用当前批次的全部作品' }}；原始作品不会被修改。</p>
         <label class="opt">每行张数
@@ -932,7 +947,7 @@ const ratioOpts = computed(() => {
     </div>
 
     <div v-if="delBox" class="mask" @click.self="delBox = null">
-      <div class="dlg">
+      <div ref="deletePanel" class="dlg" role="dialog" aria-modal="true" aria-label="删除作品" tabindex="-1">
         <h4>删除作品</h4>
         <p class="mono">将处理 {{ delBox.ids.length }} 张作品</p>
         <label class="opt"><input v-model="delBox.mode" type="radio" value="trash" /> 移入回收站（可恢复，默认）</label>

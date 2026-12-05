@@ -4,6 +4,12 @@ import { computed, ref } from 'vue'
 import Icon from '../components/Icon.vue'
 import { S, refresh, say, selectBatch } from '../stores/useApp'
 import { api, type Batch, type BatchDeletePreview, type BatchDeleteResult } from '../api'
+import { useDialogFocus } from '../stores/useDialog'
+
+const deletePanel = ref<HTMLElement>()
+useDialogFocus(computed(() => !!confirmBox.value), deletePanel, () => {
+  if (!deleteBusy.value) confirmBox.value = null
+})
 
 const props = defineProps<{ mode?: 'batch' | 'filter'; activeId?: number }>()
 const emit = defineEmits<{ pick: [id: number] }>()
@@ -182,7 +188,7 @@ async function add() {
 
     <!-- 删除确认 -->
     <div v-if="confirmBox" class="mask" @click.self="!deleteBusy && (confirmBox = null)">
-      <div class="dlg" role="dialog" aria-modal="true" aria-labelledby="batch-delete-title">
+      <div ref="deletePanel" class="dlg" role="dialog" aria-modal="true" aria-labelledby="batch-delete-title" tabindex="-1">
         <h4 id="batch-delete-title">{{ confirmBox.result ? '删除结果' : `删除 ${confirmBox.preview.items.length} 个批次` }}</h4>
         <template v-if="confirmBox.result">
           <p>已删除 {{ confirmBox.result.deleted.length }} 个批次</p>

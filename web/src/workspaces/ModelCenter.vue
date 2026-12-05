@@ -4,6 +4,7 @@ import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from
 import Icon from '../components/Icon.vue'
 import { S, say, loadScope, mountLoras } from '../stores/useApp'
 import { api } from '../api'
+import { useDialogFocus } from '../stores/useDialog'
 
 type Tab = 'online' | 'local' | 'downloads' | 'fav'
 const tab = ref<Tab>('online')
@@ -496,6 +497,10 @@ async function setCover(imgId: number) {
 /* ---------------- 删除本地模型 ---------------- */
 const delAsk = ref<{ items: any[] } | null>(null)
 const delBusy = ref(false)
+const delPanel = ref<HTMLElement>()
+useDialogFocus(computed(() => !!delAsk.value), delPanel, () => { if (!delBusy.value) delAsk.value = null })
+const orgPanel = ref<HTMLElement>()
+useDialogFocus(orgOpen, orgPanel, () => { if (!orgBusy.value) orgOpen.value = false })
 function askDelete(items: any[]) {
   const list = (items || []).filter(Boolean)
   if (list.length) delAsk.value = { items: list }
@@ -965,7 +970,7 @@ onUnmounted(() => {
     </div>
     <!-- ================= 删除确认 ================= -->
     <div v-if="delAsk" class="mask" @click.self="delAsk = null">
-      <div class="box delbox">
+      <div ref="delPanel" class="box delbox" role="dialog" aria-modal="true" aria-label="删除模型确认" tabindex="-1">
         <header><b>删除 {{ delAsk.items.length }} 个模型</b><div class="grow"></div>
           <button class="ghost" :disabled="delBusy" @click="delAsk = null">取消</button>
         </header>
@@ -989,7 +994,7 @@ onUnmounted(() => {
     </div>
 
     <div v-if="orgOpen" class="mask" @click.self="orgOpen = false">
-      <div class="dlg">
+      <div ref="orgPanel" class="dlg" role="dialog" aria-modal="true" aria-label="按底模整理 LoRA" tabindex="-1">
         <h4>按底模整理 LoRA</h4>
         <p class="mono dim">{{ orgPreview?.root }}</p>
         <div v-if="orgPreview" class="orggroups">

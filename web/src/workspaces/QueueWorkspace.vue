@@ -103,7 +103,7 @@ async function load(force = false) {
   const rid = ++request
   loading.value = true
   try {
-    const t = await api.tasks(batch || undefined, true)
+    const t = await api.tasks(batch || undefined, true, !batch)
     if (rid !== request || batch !== batchFilter.value) return
     allTasks.value = batch ? t.items.reverse() : t.items
     loaded.value = true
@@ -268,9 +268,15 @@ function refreeze(ids: number[]) {
   })
 }
 
-function editPrompt(task: Task) {
-  const prompt = window.prompt('修改提示词并重新冻结任务', task.prompt)?.trim()
-  if (!prompt || prompt === task.prompt) return
+async function editPrompt(task: Task) {
+  if (busy.value) return
+  let current = task.prompt
+  if (current == null) {
+    try { current = (await api.taskDetail(task.id)).task.prompt || '' }
+    catch (e) { say('读取任务提示词失败：' + (e as Error).message); return }
+  }
+  const prompt = window.prompt('修改提示词并重新冻结任务', current)?.trim()
+  if (!prompt || prompt === current) return
   void action('更新提示词', async () => {
     await api.updateTask(task.id, { prompt, refreeze: true })
     return `已修改任务 #${task.id} 的提示词并重新冻结`
@@ -392,7 +398,7 @@ function deleteTasks(tasks: Task[]) {
         <thead><tr>
           <th><input v-if="shownSelectable.length" type="checkbox" aria-label="全选当前列表任务"
                      :checked="allShownSelected" :disabled="busy" @change="toggleAllShown" /></th>
-          <th>#</th><th>名字</th><th v-if="!batchFilter">所属批次</th><th>状态</th><th>原因</th><th>操作</th>
+          <th>#</th><th>名字</th><th v-if="!batchFilter">所属批次</th><th>状态</th><th class="col-why">原因</th><th>操作</th>
         </tr></thead>
         <tbody>
           <tr v-if="range.start" class="pad top" aria-hidden="true"
@@ -472,6 +478,11 @@ tr:hover td.tools{background:var(--bg-hover)}
   .nm{max-width:150px}
   .why{max-width:170px}
   .tools{min-width:118px}
+}
+@media(max-width:900px){
+  .col-why,.why{display:none}
+  .nm{max-width:120px}
+  .batch-name{max-width:110px}
 }
 .tools button{margin:2px}
 .st{font-size:var(--fs-10-5);padding:1px 6px;border:1px solid var(--border-default);border-radius:3px;color:var(--text-group)}
