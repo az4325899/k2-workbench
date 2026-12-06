@@ -45,6 +45,12 @@ const sizeError = computed(() => {
   return ''
 })
 const negAll = ref(S.settings?.universalNeg || '')
+/** 一键快速出图：1K 长边 + 单次直出，不插放大 */
+function quick1k() {
+  secondPass.value = 'off'
+  outputEdge.value = 1024
+  nativeEdge.value = ''
+}
 const keepDup = ref(false)
 const busy = ref(false)
 const last = ref<{ added: number; duplicate: number; total: number; mismatch: boolean } | null>(null)
@@ -180,9 +186,15 @@ async function pickFile(e: Event) {
           <label class="lbl" for="import-output">最终输出</label>
           <select id="import-output" v-model="outputEdge">
             <option value="">沿用现有放大规则</option>
+            <option :value="1024">1K · 长边 1024 px</option>
             <option :value="2560">2K · 长边 2560 px</option>
             <option :value="3840">4K · 长边 3840 px</option>
           </select>
+          <div class="quick">
+            <button type="button" class="ghost tiny" :class="{ on: outputEdge === 1024 && secondPass === 'off' }"
+                    @click="quick1k">1K 快速直出</button>
+            <span class="hint">长边 1024 · 单次采样 · 最快</span>
+          </div>
         </div>
         <div style="grid-column:1/-1"><label class="lbl">通用反向提示词</label>
           <textarea v-model="negAll" rows="2" placeholder="这批里没写反向的条目都用它（留空则用系统默认）"></textarea>
@@ -220,6 +232,8 @@ footer{display:flex;align-items:center;gap:10px;padding:10px 14px;border-top:1px
 .hint{color:var(--text-group);font-size:var(--fs-11)}
 .cfg-hint{display:block;margin-top:4px}
 .cfg-hint.warn{color:var(--warning)}
+.quick{display:flex;align-items:center;gap:8px;margin-top:6px}
+.quick button.on{background:var(--bg-selected);color:var(--text-primary)}
 .keepdup{grid-column:1/-1;display:flex;align-items:center;gap:6px;font-size:var(--fs-11-5);color:var(--text-secondary)}
 .opts textarea{margin:4px 0 0;width:100%;resize:vertical;font-size:var(--fs-12)}
 </style>
