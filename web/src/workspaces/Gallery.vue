@@ -817,7 +817,7 @@ const ratioOpts = computed(() => {
         <button class="allbtn" :class="{ on: !f.batch }" @click="pickBatch(0)">全部批次</button>
         <ProjectPanel mode="filter" :active-id="f.batch" @pick="pickBatch" />
       </aside>
-      <div class="gbody review-surface">
+      <div class="gbody">
       <div ref="stageEl" class="gstage scroll" @scroll="onScroll">
         <div v-if="locateLoading || locateError || showLocated" class="locatebar" role="status">
           <span v-if="locateLoading">正在定位作品 #{{ locateId }}…</span>

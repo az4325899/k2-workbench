@@ -284,7 +284,7 @@ function applyHandoff() {
       <button class="primary tiny" @click="applyHandoff">填入编辑器</button>
     </div>
 
-    <section class="results review-surface" :class="{ shut: !previewOpen }">
+    <section class="results" :class="{ shut: !previewOpen }">
       <div class="rh">
         <button class="ghost result-toggle" :aria-expanded="previewOpen" aria-controls="workbench-results"
                 @click="previewOpen = !previewOpen">
