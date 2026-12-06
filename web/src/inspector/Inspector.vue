@@ -316,24 +316,12 @@ function onPoolChange(v: string) {
 }
 const est = computed(() => S.tasks.filter(t => t.status === 'pending').length)
 const draftN = computed(() => S.tasks.filter(t => t.status === 'draft').length)
-
-async function applyPreset(n: string) {
-  const r = await api.preset(n)
-  Object.assign(S.settings, r.settings)
-  await loadScope()
-  say('已应用预设：' + n)
-}
 </script>
 
 <template>
   <aside class="insp scroll">
     <div class="scopebar">
-      <div v-if="!taskRepair" class="presets">
-        <button class="ghost tiny" title="少步数、单阶段" @click="applyPreset('speed')">速度</button>
-        <button class="ghost tiny" title="8 步 + 二阶段" @click="applyPreset('balanced')">均衡</button>
-        <button class="ghost tiny" title="12 步 + 直出大图" @click="applyPreset('quality')">画质</button>
-      </div>
-      <template v-else>
+      <template v-if="taskRepair">
         <span class="repair-ttl">任务参数修正</span>
         <div class="grow"></div>
         <button class="ghost tiny" @click="setScope('batch')">退出修正</button>
@@ -649,7 +637,6 @@ async function applyPreset(n: string) {
 .scopebar{display:flex;align-items:center;gap:var(--sp2);padding:var(--sp2) var(--studio-gutter) var(--sp1);flex:none}
 .repair-ttl{font-size:var(--fs-13);font-weight:600;color:var(--text-primary)}
 .grow{flex:1}
-.presets{display:flex;gap:var(--sp1);flex:none}
 .scopeseg{flex:1;min-width:0}
 .scopeseg :deep(button){padding-inline:var(--sp1);white-space:nowrap}
 .scopehint{padding:0 var(--studio-gutter) var(--sp2);color:var(--text-group);font-size:var(--fs-11-5);border-bottom:1px solid var(--border-subtle);flex:none}
