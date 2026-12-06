@@ -41,6 +41,11 @@ watch(() => S.detailId, load)
 const p = computed(() => d.value?.prompts || {})
 const pr = computed(() => d.value?.params || {})
 const loras = computed(() => (d.value?.loras || []) as any[])
+/** 直出或没有放大时，快照里的二段参数并未参与执行 */
+const singlePass = computed(() => {
+  const s = pr.value || {}
+  return String(s.upMode || '') === 'direct' || Number(s.up || 1) <= 1
+})
 const star = computed(() => d.value?.image?.rating || 0)
 
 async function copy(text: string, label: string) {
@@ -206,7 +211,9 @@ ${p.value.negative || ''}`)
           <span>Steps / CFG</span><b class="mono">{{ pr.steps ?? '—' }} / {{ pr.cfg ?? '—' }}</b>
           <span>denoise</span><b class="mono">{{ pr.denoise ?? '—' }}</b>
           <span>基础尺寸</span><b class="mono">{{ pr.bw ?? '—' }}×{{ pr.bh ?? '—' }} · {{ pr.ratio || '—' }}</b>
-          <span>放大</span><b class="mono">×{{ pr.up ?? 1 }} · 二段 {{ pr.upSteps ?? '—' }} 步 / den {{ pr.upDen ?? '—' }} / cfg {{ pr.upCfg ?? '—' }}</b>
+          <span>放大</span>
+          <b v-if="singlePass" class="mono">直出 · 单次采样</b>
+          <b v-else class="mono">×{{ pr.up }} · 二段 {{ pr.upSteps ?? '—' }} 步 / den {{ pr.upDen ?? '—' }} / cfg {{ pr.upCfg ?? '—' }}</b>
           <span>输出</span><b class="mono">{{ d.image.w }}×{{ d.image.h }}</b>
           <span>耗时</span><b class="mono">{{ d.image.seconds ?? '—' }} s</b>
           <span>文件</span><b class="mono ell" :title="d.image.path">{{ d.image.path || '未记录' }}</b>
