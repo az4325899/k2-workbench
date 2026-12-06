@@ -2717,6 +2717,7 @@ class ComposeReq(BaseModel):
     start: bool = True
     taskIds: list[int] = Field(default_factory=list)   # scope=task 时的目标任务
     source: dict = Field(default_factory=dict)         # RC1.6 创作来源（AI/标签/资产）
+    front: bool = False           # Shift+生成：插队到队列最前（当前这张跑完就生成它）
 
 
 @app.post("/api/compose")
@@ -2733,7 +2734,13 @@ def compose(r: ComposeReq):
         c.execute("BEGIN IMMEDIATE")
         if not c.execute("SELECT 1 FROM batches WHERE id=?", (r.batch,)).fetchone():
             raise HTTPException(404, "目标批次不存在或已删除")
-        idx0 = (c.execute("SELECT COALESCE(MAX(idx),-1) FROM tasks WHERE batch_id=?", (r.batch,)).fetchone()[0] or -1) + 1
+        if r.front:
+            # 插队：idx 取"当前最小 idx - n"，调度器 ORDER BY idx 会立刻先取到这几张。
+            # 正在生成的那张不打断（打断白烧一次采样），它一结束就轮到这里。
+            mn = c.execute("SELECT MIN(idx) FROM tasks WHERE batch_id=?", (r.batch,)).fetchone()[0]
+            idx0 = (mn if mn is not None else 0) - n
+        else:
+            idx0 = (c.execute("SELECT COALESCE(MAX(idx),-1) FROM tasks WHERE batch_id=?", (r.batch,)).fetchone()[0] or -1) + 1
         ids = []
         for i in range(n):
             ids.append(c.execute(
@@ -2772,7 +2779,8 @@ def compose(r: ComposeReq):
         DB.x(f"UPDATE tasks SET status='draft', error=? WHERE id IN ({','.join('?' * len(ids))})",
              ("参数体检未通过：" + str(e), *ids))
         raise HTTPException(400, str(e))
-    out = {"ok": True, "tasks": ids, "count": len(ids), "frozen": fr.get("frozen", 0)}
+    out = {"ok": True, "tasks": ids, "count": len(ids), "frozen": fr.get("frozen", 0),
+           "front": bool(r.front)}
     # 静默不挂 LoRA 是坑：明确告诉用户原因（不改参数）
     try:
         row = DB.q("SELECT snapshot FROM tasks WHERE id=?", (ids[0],), one=True) if ids else None

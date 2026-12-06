@@ -313,7 +313,8 @@ function resizeWithKeys(event: KeyboardEvent) {
 }
 
 const submitError = ref('')
-async function generate() {
+/** front = true：插队到队列最前，当前这张跑完立刻生成它（不打断正在跑的） */
+async function generate(front = false) {
   if (busy.value || modal.value || S.drawer || S.settingsOpen || S.picker || document.querySelector('[data-command-palette]')) return
   if (!S.batch) { submitError.value = '请先在作品画廊新建或选择用于创作的批次'; return }
   if (!prompt.value.trim()) { submitError.value = '先写提示词'; return }
@@ -330,13 +331,17 @@ async function generate() {
       return
     }
     const scope = S.scope === 'global' ? 'global' : 'batch'
-    const result = await api.compose(batch, prompt.value, neg.value, count.value, ratio.value, scope, source.value)
+    const result = await api.compose(batch, prompt.value, neg.value, count.value, ratio.value, scope, source.value, [], front)
     if (!result.ok) {
       const message = `已创建 ${result.count} 个任务，入队失败：${result.error || '请检查队列状态'}`
       if (S.batch === batch) submitError.value = message
       else say(message)
     } else {
-      const message = result.appended ? `已追加 ${result.count} 个任务` : `已创建 ${result.count} 个任务并启动队列`
+      const message = result.front
+        ? `已插队 ${result.count} 张：当前这张跑完就轮到它`
+        : result.appended
+          ? `已追加 ${result.count} 个任务`
+          : `已创建 ${result.count} 个任务并启动队列`
       say(message + (result.warn ? `。${result.warn}` : ''))
     }
   } catch (error) {
@@ -351,7 +356,7 @@ async function generate() {
 function editorShortcut(event: KeyboardEvent) {
   if (event.isComposing || event.repeat || !(event.ctrlKey || event.metaKey) || event.key !== 'Enter') return
   event.preventDefault()
-  void generate()
+  void generate(event.shiftKey)
 }
 async function copyPrompt() {
   try { await navigator.clipboard.writeText(prompt.value); say('已复制提示词') } catch { say('复制失败') }
@@ -506,8 +511,8 @@ defineExpose({ fill, focusPrompt, fillFromResult })
           <input v-model.number="count" type="number" min="1" max="32" class="mono pin" />
         </label>
         <button class="primary" :disabled="busy"
-                :title="`按当前提示词新建 ${count} 个任务；队列空闲时自动开始，正在运行则追加`"
-                @click="generate">
+                :title="`按当前提示词新建 ${count} 个任务；队列空闲时自动开始，正在运行则追加。按住 Shift 点击 = 插队（当前这张跑完就生成它），也可 Shift+Ctrl+Enter`"
+                @click="generate($event.shiftKey)">
           {{ busy ? '提交中…' : `${['running', 'draining'].includes(String(S.stat.mode)) ? '追加' : '生成'} ${count} 张` }}
         </button>
       </div>
