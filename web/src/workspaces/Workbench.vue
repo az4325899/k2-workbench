@@ -8,7 +8,7 @@ import InspirationDrawer from '../components/InspirationDrawer.vue'
 import Viewfinder from '../components/Viewfinder.vue'
 import { S, say, pullState, refresh, selectBatch, loadScope, openBatchTasks } from '../stores/useApp'
 import { api, type ImageRow, type Settings } from '../api'
-import { P } from '../stores/useProgress'
+import { P, resetProgress, expectPrompt } from '../stores/useProgress'
 
 const composer = ref<InstanceType<typeof Composer> | null>(null)
 const creation = ref<InstanceType<typeof InspirationDrawer> | null>(null)
@@ -183,6 +183,12 @@ function openInGallery(id: number) {
   S.ws = 'gallery'
 }
 watch(() => S.batch, () => { clearTimeout(clickTimer); reusedImage.value = 0 })
+/** 换了一张任务就清掉上一张的预览帧，避免取景器里显示别的图 */
+watch(() => runningTask.value?.id, () => {
+  expectPrompt(String((runningTask.value as any)?.prompt_id || ''))
+  resetProgress()
+})
+watch(() => (runningTask.value as any)?.prompt_id, pid => { expectPrompt(String(pid || '')) })
 watch(previewOpen, v => localStorage.setItem('ks_wb_preview', v ? '1' : '0'))
 
 /* 生成中定时刷新结果；结束前后多补几次，避免最后一两张图落库晚于状态切换 */

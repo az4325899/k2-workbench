@@ -20,6 +20,12 @@ export function onProgress(fn: (m: any) => void) {
 }
 
 let clientId = ''
+let expectedPid = ''
+
+/** 告诉进度订阅当前该看哪个 prompt：其它 prompt 的预览帧直接丢弃，避免取景器显示别的图 */
+export function expectPrompt(pid: string) {
+  expectedPid = pid || ''
+}
 
 /**
  * ComfyUI 只把某个 prompt 的进度推给「提交时用的 clientId」对应的 socket，
@@ -65,6 +71,7 @@ export function connectWS() {
     //   4 = PREVIEW_IMAGE_WITH_METADATA    → [u32 type][u32 meta长度][meta JSON][图片字节]
     // 旧代码只切 4 字节，会把 4 字节图片类型留在 JPEG 前面，浏览器无法解码。
     if (ev.data instanceof ArrayBuffer) {
+      if (expectedPid && P.pid && P.pid !== expectedPid) return
       const buf = ev.data as ArrayBuffer
       const view = new DataView(buf)
       const put = (start: number, mime: string) => {
@@ -92,7 +99,7 @@ export function connectWS() {
     let msg: any
     try { msg = JSON.parse(ev.data) } catch { return }
     const { type, data } = msg
-    if (type === 'execution_start') { P.pid = data?.prompt_id || ''; P.step = 0; P.total = 0; P.preview = '' }
+    if (type === 'execution_start') { P.pid = data?.prompt_id || ''; P.step = 0; P.total = 0; clearPreview() }
     if (type === 'progress') {
       P.step = data?.value ?? 0
       P.total = data?.max ?? P.total
@@ -101,14 +108,22 @@ export function connectWS() {
     if (type === 'executing') {
       if (data?.prompt_id) P.pid = data.prompt_id
       P.node = data?.node ?? ''
-      if (data?.node === null) { P.step = 0; P.total = 0 }
+      if (data?.node === null) { P.step = 0; P.total = 0; clearPreview() }
     }
     if (type === 'execution_cached' && data?.prompt_id) P.pid = data.prompt_id
-    if (type === 'execution_success' || type === 'execution_error') { P.step = 0 }
+    if (type === 'execution_success' || type === 'execution_error') { P.step = 0; clearPreview() }
     listeners.forEach(fn => fn(msg))
   }
 }
 
+export function clearPreview() {
+  if (P.preview) {
+    try { URL.revokeObjectURL(P.preview) } catch { /* ignore */ }
+  }
+  P.preview = ''
+}
+
 export function resetProgress() {
-  P.step = 0; P.total = 0; P.preview = ''
+  P.step = 0; P.total = 0
+  clearPreview()
 }
