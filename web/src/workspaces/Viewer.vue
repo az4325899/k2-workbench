@@ -220,7 +220,7 @@ header button.on{background:var(--bg-selected);color:var(--text-primary)}
 .ab{position:relative;width:min(calc(100% - 112px),1500px);height:calc(100% - 12px);overflow:hidden;cursor:ew-resize}
 .ab img{position:absolute;inset:0;margin:auto;max-width:100%;max-height:100%;object-fit:contain}
 .ab .b{clip-path:inset(0 0 0 50%)}
-.divider{position:absolute;top:0;bottom:0;width:1px;background:var(--accent);box-shadow:0 0 6px #d2f57866}
+.divider{position:absolute;top:0;bottom:0;width:1px;background:var(--accent)}
 .tag{position:absolute;top:8px;font-size:var(--fs-10-5);color:#fff;background:#000000a8;padding:1px 6px;border-radius:3px}
 .tag.a{left:8px}
 .tag.b{right:8px}

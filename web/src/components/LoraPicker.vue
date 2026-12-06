@@ -246,7 +246,7 @@ footer{border-top:1px solid var(--border-subtle)}
 .card.on{background:var(--bg-selected)}
 .card:has(.mount-check:focus-visible){outline:2px solid var(--text-primary);outline-offset:1px}
 input.mount-check[type=checkbox]{appearance:auto;position:absolute;z-index:1;top:8px;right:8px;margin:0;padding:0;
-  width:20px;height:20px;accent-color:#bfc6d0;color-scheme:dark;cursor:pointer;box-shadow:0 0 0 3px #111214;border-radius:2px}
+  width:20px;height:20px;accent-color:var(--accent);color-scheme:dark;cursor:pointer;box-shadow:0 0 0 3px var(--bg-surface);border-radius:2px}
 .mount-check[aria-disabled='true']{cursor:wait}
 .preview{position:relative;display:block;height:clamp(198px,18vw,255px);min-width:0;background:var(--bg-input);overflow:hidden}
 .preview img{display:block;width:100%;height:100%;position:absolute;inset:0;object-fit:contain}

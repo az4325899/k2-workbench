@@ -1,22 +1,22 @@
-/* 精密仪器视觉 Token（方案 §1.2）*/
+/* 精密仪器视觉 Token：Linear 骨架（近黑画布、窄表面阶梯、hairline 边框、白描边主操作） */
 :root{
-  --bg-canvas:#0B0B0C;
-  --bg-app:#121315;
-  --bg-surface:#18191C;
-  --bg-elevated:#202226;
-  --bg-input:#111214;
-  --bg-hover:#25272C;
-  --bg-selected:#26282D;
+  --bg-canvas:#08090A;
+  --bg-app:#08090A;
+  --bg-surface:#0F1011;
+  --bg-elevated:#161718;
+  --bg-input:#141516;
+  --bg-hover:#1F2023;
+  --bg-selected:#26282C;
 
-  --border-subtle:rgba(255,255,255,.06);
-  --border-default:rgba(255,255,255,.10);
-  --border-selected:rgba(255,255,255,.14);
-  --highlight-top:inset 0 1px 0 rgba(255,255,255,.06);
+  --border-subtle:#23252A;
+  --border-default:#34343A;
+  --border-selected:#4A4D52;
+  --highlight-top:none;
 
-  --text-primary:#F0F1F3;
-  --text-secondary:#B4B8C0;
-  --text-group:#8E929B;
-  --text-mono:#A8ADB8;
+  --text-primary:#F7F8F8;
+  --text-secondary:#D0D6E0;
+  --text-group:#8A8F98;
+  --text-mono:#B8BEC8;
   /* 字号阶梯：组件统一引用，便于高 DPI 与无障碍整体调整 */
   --fs-8:8px; --fs-9:9px; --fs-9-5:9.5px;
   --fs-10:10px; --fs-10-5:10.5px;
@@ -24,12 +24,19 @@
   --fs-12:12px; --fs-12-5:12.5px;
   --fs-13:13px; --fs-14:14px; --fs-15:15px;
 
-  --accent:#D2F578;
-  --accent-hover:#E1FFA1;
-  --accent-fg:#14170D;
-  --success:#77B99A;
+  --accent:#5E6AD2;
+  --accent-hover:#828FFF;
+  --accent-fg:#FFFFFF;
+  --success:#27A644;
   --warning:#D6B477;
-  --danger:#D77C7C;
+  --danger:#EB5757;
+  /* 主操作：默认白描边，悬停反色；需要填充的主题覆盖这五个变量 */
+  --btn-primary-bg:transparent;
+  --btn-primary-fg:#F7F8F8;
+  --btn-primary-border:#F7F8F8;
+  --btn-primary-bg-hover:#F7F8F8;
+  --btn-primary-fg-hover:#08090A;
+  --scroll-thumb:#34343A;
 
   --sp1:4px; --sp2:8px; --sp3:12px; --sp4:16px; --sp5:24px;
   --r-sm:4px; --r-md:6px; --r-lg:8px;
@@ -42,35 +49,41 @@
   --highlight-top:none;
   color-scheme:dark;
 }
-:root[data-theme='amber']{
-  --bg-canvas:#0F0F0F;
-  --bg-app:#131313; --bg-surface:#1A1A19; --bg-elevated:#26261F;
-  --bg-input:#141413; --bg-hover:#2C2B26; --bg-selected:#33312B;
-  --text-primary:#EDEAE4; --text-secondary:#C9C4BA; --text-group:#9A968E; --text-mono:#B8B2A6;
-  --accent:#E0A458; --accent-hover:#EFB874; --accent-fg:#241A0C;
-  --border-subtle:#2A2A26; --border-default:#3A3833; --border-selected:#5A564E;
-  --success:#8FB88C; --warning:#D9A85E; --danger:#D07A6E;
-  --scroll-thumb:#46433C;
+/* Linear + 酸橙：只把主操作与进度前沿染成高对比青柠 */
+:root[data-theme='acid']{
+  --bg-canvas:#08090A; --bg-app:#08090A; --bg-surface:#0F1011; --bg-elevated:#161718;
+  --bg-input:#141516; --bg-hover:#1F2023; --bg-selected:#26282C;
+  --border-subtle:#23252A; --border-default:#34343A; --border-selected:#4A4D52;
+  --text-primary:#F7F8F8; --text-secondary:#D0D6E0; --text-group:#8A8F98; --text-mono:#B8BEC8;
+  --accent:#E4F222; --accent-hover:#F0FF4D; --accent-fg:#0B0C02;
+  --success:#27A644; --warning:#D6B477; --danger:#EB5757;
+  --btn-primary-bg:#E4F222; --btn-primary-fg:#0B0C02; --btn-primary-border:#E4F222;
+  --btn-primary-bg-hover:#F0FF4D; --btn-primary-fg-hover:#0B0C02;
+  --scroll-thumb:#34343A;
 }
+/* Vercel Geist：更纯的黑，主按钮白底黑字 */
+:root[data-theme='geist']{
+  --bg-canvas:#0A0A0A; --bg-app:#0A0A0A; --bg-surface:#111111; --bg-elevated:#1A1A1A;
+  --bg-input:#161616; --bg-hover:#232323; --bg-selected:#2B2B2B;
+  --border-subtle:#262626; --border-default:#343434; --border-selected:#4A4A4A;
+  --text-primary:#EDEDED; --text-secondary:#C7C7C7; --text-group:#A1A1A1; --text-mono:#C7C7C7;
+  --accent:#0072F5; --accent-hover:#3291FF; --accent-fg:#FFFFFF;
+  --success:#3FBF5C; --warning:#E0B15A; --danger:#F2555A;
+  --btn-primary-bg:#EDEDED; --btn-primary-fg:#0A0A0A; --btn-primary-border:#EDEDED;
+  --btn-primary-bg-hover:#FFFFFF; --btn-primary-fg-hover:#0A0A0A;
+  --scroll-thumb:#3A3A3A;
+}
+/* Radix Slate：带蓝味的 12 阶灰，每阶用途明确 */
 :root[data-theme='slate']{
-  --bg-canvas:#0A0C0E;
-  --bg-app:#0E1113; --bg-surface:#151A1D; --bg-elevated:#20292E;
-  --bg-input:#101417; --bg-hover:#263136; --bg-selected:#2C383E;
-  --text-primary:#E6EDF0; --text-secondary:#B9C6CD; --text-group:#8B9AA3; --text-mono:#AAB7BE;
-  --accent:#6FB6D9; --accent-hover:#8CC9E6; --accent-fg:#0B1D26;
-  --border-subtle:#263036; --border-default:#33424A; --border-selected:#55666F;
-  --success:#7FB79E; --warning:#D3B173; --danger:#CF7A7A;
-  --scroll-thumb:#3E4C55;
-}
-:root[data-theme='moss']{
-  --bg-canvas:#0D0F0E;
-  --bg-app:#111312; --bg-surface:#181B19; --bg-elevated:#232824;
-  --bg-input:#121514; --bg-hover:#2A302C; --bg-selected:#313831;
-  --text-primary:#E8EDE7; --text-secondary:#C2CBC3; --text-group:#93A096; --text-mono:#B0B9B2;
-  --accent:#8FBF6A; --accent-hover:#A3D07F; --accent-fg:#16200F;
-  --border-subtle:#272D29; --border-default:#364038; --border-selected:#56645A;
-  --success:#83B58B; --warning:#CFB072; --danger:#C97C74;
-  --scroll-thumb:#3A453C;
+  --bg-canvas:#151718; --bg-app:#151718; --bg-surface:#1A1D1E; --bg-elevated:#202425;
+  --bg-input:#1F2426; --bg-hover:#2B3033; --bg-selected:#33383B;
+  --border-subtle:#2B2F31; --border-default:#3A3F42; --border-selected:#4C5155;
+  --text-primary:#ECEDEE; --text-secondary:#C4C9CB; --text-group:#9BA1A6; --text-mono:#B8BEC1;
+  --accent:#0090FF; --accent-hover:#3BA1FF; --accent-fg:#04121F;
+  --success:#30A46C; --warning:#D6B477; --danger:#E5484D;
+  --btn-primary-bg:#0090FF; --btn-primary-fg:#04121F; --btn-primary-border:#0090FF;
+  --btn-primary-bg-hover:#3BA1FF; --btn-primary-fg-hover:#04121F;
+  --scroll-thumb:#4C5155;
 }
 :root[data-theme='paper']{
   color-scheme:light;
@@ -82,18 +95,20 @@
   --accent:#B4472E; --accent-hover:#9C3A24; --accent-fg:#FFFFFF;
   --border-subtle:#E4DDD0; --border-default:#C4BAAB; --border-selected:#8C8274;
   --success:#2F5D3C; --warning:#7A5200; --danger:#A33832;
+  --btn-primary-bg:#B4472E; --btn-primary-fg:#FFFFFF; --btn-primary-border:#B4472E;
+  --btn-primary-bg-hover:#9C3A24; --btn-primary-fg-hover:#FFFFFF;
   --scroll-thumb:#8C8274;
 }
 /* 浅色外壳包围中性暗色看图画布。 */
 [data-theme='paper'] .review-surface{
   color-scheme:dark;
   color:var(--text-primary);
-  --bg-canvas:#0B0B0C; --bg-app:#121315; --bg-surface:#18191C; --bg-elevated:#202226;
-  --bg-input:#16171A; --bg-hover:#25272C; --bg-selected:#26282D;
-  --text-primary:#F0F1F3; --text-secondary:#B4B8C0; --text-group:#A4A7AE; --text-mono:#B4B8C0;
-  --border-subtle:#34363B; --border-default:#48484D; --border-selected:#64676E;
-  --accent:#6FB6D9; --accent-hover:#8CC9E6; --accent-fg:#0B1D26;
-  --success:#77B99A; --warning:#D6B477; --danger:#D77C7C; --scroll-thumb:#52545B;
+  --bg-canvas:#08090A; --bg-app:#08090A; --bg-surface:#0F1011; --bg-elevated:#161718;
+  --bg-input:#0C0D0E; --bg-hover:#1C1D1F; --bg-selected:#23252A;
+  --text-primary:#F7F8F8; --text-secondary:#D0D6E0; --text-group:#8A8F98; --text-mono:#B8BEC8;
+  --border-subtle:#1B1D1F; --border-default:#23252A; --border-selected:#34343A;
+  --accent:#5E6AD2; --accent-hover:#828FFF; --accent-fg:#FFFFFF;
+  --success:#27A644; --warning:#D6B477; --danger:#EB5757; --scroll-thumb:#34343A;
 }
 /* Desktop workspace rhythm: gutters, compact controls, and primary actions. */
 .wb,.insp{
@@ -119,8 +134,10 @@ button{font:inherit;color:inherit;background:var(--bg-elevated);border:1px solid
   border-color var(--dur) var(--ease),color var(--dur) var(--ease);box-shadow:var(--highlight-top)}
 button:hover{background:var(--bg-hover);border-color:var(--border-selected)}
 button:disabled{opacity:.4;cursor:not-allowed}
-button.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-fg);font-weight:600}
-button.primary:hover{background:var(--accent-hover)}
+button.primary{background:var(--btn-primary-bg);border-color:var(--btn-primary-border);
+  color:var(--btn-primary-fg);font-weight:500}
+button.primary:hover{background:var(--btn-primary-bg-hover);border-color:var(--btn-primary-bg-hover);
+  color:var(--btn-primary-fg-hover)}
 button.ghost{background:transparent;border-color:transparent;box-shadow:none;color:var(--text-secondary)}
 button.ghost:hover{background:var(--bg-hover);color:var(--text-primary)}
 input:not([type=checkbox]):not([type=radio]):not([type=range]),select,textarea{font:inherit;color:var(--text-primary);background:var(--bg-input);

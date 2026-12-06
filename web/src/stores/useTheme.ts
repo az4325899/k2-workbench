@@ -1,10 +1,10 @@
 import { ref } from 'vue'
 
 export const themes = [
-  { id: 'classic', label: '经典深色' },
-  { id: 'amber', label: '炭灰·琥珀' },
-  { id: 'slate', label: '冷石板·天青' },
-  { id: 'moss', label: '炭黑·苔绿' },
+  { id: 'classic', label: 'Linear 中性' },
+  { id: 'acid', label: 'Linear 酸橙' },
+  { id: 'geist', label: 'Geist 纯黑' },
+  { id: 'slate', label: 'Radix 石板' },
   { id: 'paper', label: '暖纸·朱砂' },
 ] as const
 
