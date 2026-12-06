@@ -95,6 +95,37 @@ let locateRevision = 0
 let offset = 0
 let timer: number | undefined
 let restoreInitialScroll = true
+let autoTimer: number | undefined
+let lastDone = -1
+let pollTimer: number | undefined
+let seenTotal = -1
+let autoReady = false
+/** 统一的重载入口：停在首屏才自动重载，翻页中只提示 */
+function scheduleAutoReload() {
+  clearTimeout(autoTimer)
+  autoTimer = window.setTimeout(() => {
+    if (offset <= PAGE) void load()
+    else say('有新作品完成，点「刷新」加载')
+  }, 800)
+}
+/** 出图完成时自动刷新列表：调度器统计每几秒更新一次，只在完成数增加时重载 */
+watch(() => Number(S.stat?.done || 0), n => {
+  if (lastDone < 0 || n <= lastDone) { lastDone = n; return }
+  lastDone = n
+  scheduleAutoReload()
+}, { immediate: true })
+/** 双保险：直接查作品总数的轻量轮询，避免统计口径不同步时漏刷新 */
+async function pollTotal() {
+  if (document.hidden || loading.value) return
+  try {
+    const r = await api.images(f.batch, { ...query(0), limit: 1 })
+    if (!autoReady) { autoReady = true; seenTotal = r.total; return }
+    if (r.total > seenTotal) { seenTotal = r.total; scheduleAutoReload() }
+    else if (r.total < seenTotal) seenTotal = r.total
+  } catch { /* 网络抖动忽略，下轮再试 */ }
+}
+onUnmounted(() => clearTimeout(autoTimer))
+onUnmounted(() => window.clearInterval(pollTimer))
 
 function emptyFacets() { return { models: [], sources: [], ratios: [], tags: [] } }
 /* 筛选项来自库里真实出现过的值（避免选出永远 0 条的模型） */
@@ -638,6 +669,8 @@ function toggleDetail() {
 }
 
 onMounted(() => {
+  void pollTotal()
+  pollTimer = window.setInterval(pollTotal, 8000)
   const ro = new ResizeObserver(() => { if (stageEl.value) stageW.value = stageEl.value.clientWidth })
   if (stageEl.value) { stageW.value = stageEl.value.clientWidth; ro.observe(stageEl.value) }
   window.addEventListener('keydown', onKeyDown)
