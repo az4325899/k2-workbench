@@ -219,6 +219,7 @@ textarea{margin:12px 14px;width:auto;resize:vertical;line-height:1.5;font-size:v
 footer{display:flex;align-items:center;gap:10px;padding:10px 14px;border-top:1px solid var(--border-subtle)}
 .hint{color:var(--text-group);font-size:var(--fs-11)}
 .cfg-hint{display:block;margin-top:4px}
+.cfg-hint.warn{color:var(--warning)}
 .keepdup{grid-column:1/-1;display:flex;align-items:center;gap:6px;font-size:var(--fs-11-5);color:var(--text-secondary)}
 .opts textarea{margin:4px 0 0;width:100%;resize:vertical;font-size:var(--fs-12)}
 </style>
