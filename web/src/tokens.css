@@ -1,22 +1,22 @@
-/* 精密仪器视觉 Token：Linear 骨架（近黑画布、窄表面阶梯、hairline 边框、白描边主操作） */
+/* 配色取自 Happy Hues（happyhues.co）：#4 Dark Mode 为默认 */
 :root{
-  --bg-canvas:#08090A;
-  --bg-app:#08090A;
-  --bg-surface:#0F1011;
-  --bg-elevated:#161718;
-  --bg-input:#141516;
-  --bg-hover:#1F2023;
-  --bg-selected:#26282C;
+  --bg-canvas:#16161A;
+  --bg-app:#16161A;
+  --bg-surface:#242629;
+  --bg-elevated:#2C2F33;
+  --bg-input:#282A2D;
+  --bg-hover:#323539;
+  --bg-selected:#3C3F44;
 
-  --border-subtle:#23252A;
-  --border-default:#34343A;
-  --border-selected:#4A4D52;
+  --border-subtle:#393B3C;
+  --border-default:#484A4C;
+  --border-selected:#5B5E62;
   --highlight-top:none;
 
-  --text-primary:#F7F8F8;
-  --text-secondary:#D0D6E0;
-  --text-group:#8A8F98;
-  --text-mono:#B8BEC8;
+  --text-primary:#FFFFFE;
+  --text-secondary:#94A1B2;
+  --text-group:#94A1B2;
+  --text-mono:#94A1B2;
   /* 字号阶梯：组件统一引用，便于高 DPI 与无障碍整体调整 */
   --fs-8:8px; --fs-9:9px; --fs-9-5:9.5px;
   --fs-10:10px; --fs-10-5:10.5px;
@@ -24,19 +24,19 @@
   --fs-12:12px; --fs-12-5:12.5px;
   --fs-13:13px; --fs-14:14px; --fs-15:15px;
 
-  --accent:#5E6AD2;
-  --accent-hover:#828FFF;
-  --accent-fg:#FFFFFF;
-  --success:#27A644;
-  --warning:#D6B477;
-  --danger:#EB5757;
+  --accent:#7F5AF0;
+  --accent-hover:#9576F3;
+  --accent-fg:#FFFFFE;
+  --success:#2CB67D;
+  --warning:#7F5AF0;
+  --danger:#F2555A;
   /* 主操作：默认白描边，悬停反色；需要填充的主题覆盖这五个变量 */
-  --btn-primary-bg:transparent;
-  --btn-primary-fg:#F7F8F8;
-  --btn-primary-border:#F7F8F8;
-  --btn-primary-bg-hover:#F7F8F8;
-  --btn-primary-fg-hover:#08090A;
-  --scroll-thumb:#34343A;
+  --btn-primary-bg:#7F5AF0;
+  --btn-primary-fg:#FFFFFE;
+  --btn-primary-border:#7F5AF0;
+  --btn-primary-bg-hover:#9576F3;
+  --btn-primary-fg-hover:#FFFFFE;
+  --scroll-thumb:#4D4F51;
 
   --sp1:4px; --sp2:8px; --sp3:12px; --sp4:16px; --sp5:24px;
   --r-sm:4px; --r-md:6px; --r-lg:8px;
@@ -49,66 +49,79 @@
   --highlight-top:none;
   color-scheme:dark;
 }
-/* Linear + 酸橙：只把主操作与进度前沿染成高对比青柠 */
-:root[data-theme='acid']{
-  --bg-canvas:#08090A; --bg-app:#08090A; --bg-surface:#0F1011; --bg-elevated:#161718;
-  --bg-input:#141516; --bg-hover:#1F2023; --bg-selected:#26282C;
-  --border-subtle:#23252A; --border-default:#34343A; --border-selected:#4A4D52;
-  --text-primary:#F7F8F8; --text-secondary:#D0D6E0; --text-group:#8A8F98; --text-mono:#B8BEC8;
-  --accent:#E4F222; --accent-hover:#F0FF4D; --accent-fg:#0B0C02;
-  --success:#27A644; --warning:#D6B477; --danger:#EB5757;
-  --btn-primary-bg:#E4F222; --btn-primary-fg:#0B0C02; --btn-primary-border:#E4F222;
-  --btn-primary-bg-hover:#F0FF4D; --btn-primary-fg-hover:#0B0C02;
-  --scroll-thumb:#34343A;
+/* Happy Hues #13 Fire Dark：橙作主操作，红作失败，底色带一点紫 */
+:root[data-theme='fire']{
+  --bg-canvas:#0F0E17; --bg-app:#0F0E17; --bg-surface:#1A1926; --bg-elevated:#212031;
+  --bg-input:#1D1C2B; --bg-hover:#272538; --bg-selected:#2F2D45;
+  --border-subtle:#2D2B3D; --border-default:#3A384E; --border-selected:#4B4867;
+  --text-primary:#FFFFFE; --text-secondary:#A7A9BE; --text-group:#A7A9BE; --text-mono:#A7A9BE;
+  --accent:#FF8906; --accent-hover:#FF9825; --accent-fg:#FFFFFE;
+  --success:#3DBE8B; --warning:#FF8906; --danger:#F2555A;
+  --btn-primary-bg:#FF8906; --btn-primary-fg:#FFFFFE; --btn-primary-border:#FF8906;
+  --btn-primary-bg-hover:#FF9825; --btn-primary-fg-hover:#FFFFFE;
+  --scroll-thumb:#3E3C54;
 }
-/* Vercel Geist：更纯的黑，主按钮白底黑字 */
-:root[data-theme='geist']{
-  --bg-canvas:#0A0A0A; --bg-app:#0A0A0A; --bg-surface:#111111; --bg-elevated:#1A1A1A;
-  --bg-input:#161616; --bg-hover:#232323; --bg-selected:#2B2B2B;
-  --border-subtle:#262626; --border-default:#343434; --border-selected:#4A4A4A;
-  --text-primary:#EDEDED; --text-secondary:#C7C7C7; --text-group:#A1A1A1; --text-mono:#C7C7C7;
-  --accent:#0072F5; --accent-hover:#3291FF; --accent-fg:#FFFFFF;
-  --success:#3FBF5C; --warning:#E0B15A; --danger:#F2555A;
-  --btn-primary-bg:#EDEDED; --btn-primary-fg:#0A0A0A; --btn-primary-border:#EDEDED;
-  --btn-primary-bg-hover:#FFFFFF; --btn-primary-fg-hover:#0A0A0A;
-  --scroll-thumb:#3A3A3A;
+/* Happy Hues #10 Forest：墨绿底 + 金作主操作 */
+:root[data-theme='forest']{
+  --bg-canvas:#004643; --bg-app:#004643; --bg-surface:#03534F; --bg-elevated:#045E5A;
+  --bg-input:#045753; --bg-hover:#035D59; --bg-selected:#036B67;
+  --border-subtle:#04615D; --border-default:#04706B; --border-selected:#048983;
+  --text-primary:#FFFFFE; --text-secondary:#ABD1C6; --text-group:#ABD1C6; --text-mono:#ABD1C6;
+  --accent:#F9BC60; --accent-hover:#FAC87D; --accent-fg:#001E1D;
+  --success:#7FD1B0; --warning:#F9BC60; --danger:#F2555A;
+  --btn-primary-bg:#F9BC60; --btn-primary-fg:#001E1D; --btn-primary-border:#F9BC60;
+  --btn-primary-bg-hover:#FAC87D; --btn-primary-fg-hover:#001E1D;
+  --scroll-thumb:#057F79;
 }
-/* Radix Slate：带蓝味的 12 阶灰，每阶用途明确 */
-:root[data-theme='slate']{
-  --bg-canvas:#151718; --bg-app:#151718; --bg-surface:#1A1D1E; --bg-elevated:#202425;
-  --bg-input:#1F2426; --bg-hover:#2B3033; --bg-selected:#33383B;
-  --border-subtle:#2B2F31; --border-default:#3A3F42; --border-selected:#4C5155;
-  --text-primary:#ECEDEE; --text-secondary:#C4C9CB; --text-group:#9BA1A6; --text-mono:#B8BEC1;
-  --accent:#0090FF; --accent-hover:#3BA1FF; --accent-fg:#04121F;
-  --success:#30A46C; --warning:#D6B477; --danger:#E5484D;
-  --btn-primary-bg:#0090FF; --btn-primary-fg:#04121F; --btn-primary-border:#0090FF;
-  --btn-primary-bg-hover:#3BA1FF; --btn-primary-fg-hover:#04121F;
-  --scroll-thumb:#4C5155;
+/* Happy Hues #12 Deep Purple：深蓝底 + 粉作主操作 */
+:root[data-theme='navy']{
+  --bg-canvas:#232946; --bg-app:#232946; --bg-surface:#2D3455; --bg-elevated:#333B61;
+  --bg-input:#30375A; --bg-hover:#384069; --bg-selected:#3F4876;
+  --border-subtle:#3F476C; --border-default:#4A5380; --border-selected:#57639B;
+  --text-primary:#FFFFFE; --text-secondary:#B8C1EC; --text-group:#B8C1EC; --text-mono:#B8C1EC;
+  --accent:#EEBBC3; --accent-hover:#F4D3D9; --accent-fg:#232946;
+  --success:#7FD1B0; --warning:#EEBBC3; --danger:#F2555A;
+  --btn-primary-bg:#EEBBC3; --btn-primary-fg:#232946; --btn-primary-border:#EEBBC3;
+  --btn-primary-bg-hover:#F4D3D9; --btn-primary-fg-hover:#232946;
+  --scroll-thumb:#4D5786;
 }
+/* Happy Hues #16 Dark Peach：深棕底 + 桃色主操作 + 粉强调 */
+:root[data-theme='peach']{
+  --bg-canvas:#271C19; --bg-app:#271C19; --bg-surface:#352824; --bg-elevated:#40302B;
+  --bg-input:#3A2B27; --bg-hover:#473630; --bg-selected:#533F39;
+  --border-subtle:#4B3C37; --border-default:#5C4A44; --border-selected:#755C54;
+  --text-primary:#FFFFFE; --text-secondary:#FFF3EC; --text-group:#FFF3EC; --text-mono:#FFF3EC;
+  --accent:#FFC0AD; --accent-hover:#FFD8CC; --accent-fg:#271C19;
+  --success:#7FD1B0; --warning:#FFC0AD; --danger:#F2555A;
+  --btn-primary-bg:#FFC0AD; --btn-primary-fg:#271C19; --btn-primary-border:#FFC0AD;
+  --btn-primary-bg-hover:#FFD8CC; --btn-primary-fg-hover:#271C19;
+  --scroll-thumb:#624E48;
+}
+/* Happy Hues #11 Luxury：暖白纸 + 棕金 */
 :root[data-theme='paper']{
   color-scheme:light;
   --highlight-top:none;
-  --bg-canvas:#EFEBE3;
-  --bg-app:#F5F2EC; --bg-surface:#FBFAF6; --bg-elevated:#FFFFFF;
-  --bg-input:#FFFFFF; --bg-hover:#EFEAE0; --bg-selected:#E5DED1;
-  --text-primary:#1E1B17; --text-secondary:#4A453E; --text-group:#6F6961; --text-mono:#5A544C;
-  --accent:#B4472E; --accent-hover:#9C3A24; --accent-fg:#FFFFFF;
-  --border-subtle:#E4DDD0; --border-default:#C4BAAB; --border-selected:#8C8274;
+  --bg-canvas:#F1EAE1;
+  --bg-app:#F9F4EF; --bg-surface:#FFFFFE; --bg-elevated:#FFFFFE;
+  --bg-input:#FFFFFF; --bg-hover:#F1E9DF; --bg-selected:#E8DDCF;
+  --text-primary:#020826; --text-secondary:#716040; --text-group:#716040; --text-mono:#716040;
+  --accent:#8C7851; --accent-hover:#7A6744; --accent-fg:#FFFFFE;
+  --border-subtle:#E9E0D2; --border-default:#D9CCBA; --border-selected:#B9A88F;
   --success:#2F5D3C; --warning:#7A5200; --danger:#A33832;
-  --btn-primary-bg:#B4472E; --btn-primary-fg:#FFFFFF; --btn-primary-border:#B4472E;
-  --btn-primary-bg-hover:#9C3A24; --btn-primary-fg-hover:#FFFFFF;
-  --scroll-thumb:#8C8274;
+  --btn-primary-bg:#8C7851; --btn-primary-fg:#FFFFFE; --btn-primary-border:#8C7851;
+  --btn-primary-bg-hover:#7A6744; --btn-primary-fg-hover:#FFFFFE;
+  --scroll-thumb:#B9A88F;
 }
-/* 浅色外壳包围中性暗色看图画布。 */
+/* 浅色外壳包围暗色看图画布。 */
 [data-theme='paper'] .review-surface{
   color-scheme:dark;
   color:var(--text-primary);
-  --bg-canvas:#08090A; --bg-app:#08090A; --bg-surface:#0F1011; --bg-elevated:#161718;
-  --bg-input:#0C0D0E; --bg-hover:#1C1D1F; --bg-selected:#23252A;
-  --text-primary:#F7F8F8; --text-secondary:#D0D6E0; --text-group:#8A8F98; --text-mono:#B8BEC8;
-  --border-subtle:#1B1D1F; --border-default:#23252A; --border-selected:#34343A;
-  --accent:#5E6AD2; --accent-hover:#828FFF; --accent-fg:#FFFFFF;
-  --success:#27A644; --warning:#D6B477; --danger:#EB5757; --scroll-thumb:#34343A;
+  --bg-canvas:#16161A; --bg-app:#16161A; --bg-surface:#242629; --bg-elevated:#2C2F33;
+  --bg-input:#282A2D; --bg-hover:#323539; --bg-selected:#3C3F44;
+  --text-primary:#FFFFFE; --text-secondary:#94A1B2; --text-group:#94A1B2; --text-mono:#94A1B2;
+  --border-subtle:#393B3C; --border-default:#484A4C; --border-selected:#5B5E62;
+  --accent:#7F5AF0; --accent-hover:#9576F3; --accent-fg:#FFFFFE;
+  --success:#2CB67D; --warning:#7F5AF0; --danger:#F2555A; --scroll-thumb:#4D4F51;
 }
 /* Desktop workspace rhythm: gutters, compact controls, and primary actions. */
 .wb,.insp{

@@ -1,11 +1,12 @@
 import { ref } from 'vue'
 
 export const themes = [
-  { id: 'classic', label: 'Linear 中性' },
-  { id: 'acid', label: 'Linear 酸橙' },
-  { id: 'geist', label: 'Geist 纯黑' },
-  { id: 'slate', label: 'Radix 石板' },
-  { id: 'paper', label: '暖纸·朱砂' },
+  { id: 'classic', label: 'Dark Mode 紫' },
+  { id: 'fire', label: 'Fire Dark 橙' },
+  { id: 'forest', label: 'Forest 深绿' },
+  { id: 'navy', label: 'Deep Purple 粉' },
+  { id: 'peach', label: 'Dark Peach 桃' },
+  { id: 'paper', label: 'Luxury 暖白' },
 ] as const
 
 type Theme = typeof themes[number]['id']
