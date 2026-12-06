@@ -38,51 +38,61 @@
   --mono:"JetBrains Mono","Cascadia Mono",Consolas,monospace;
   --sans:"Inter","Segoe UI","Microsoft YaHei",system-ui,sans-serif;
 }
-:root[data-theme]:not([data-theme='classic']){
+:root[data-theme]:not([data-theme='classic']):not([data-theme='paper']){
   --highlight-top:none;
   color-scheme:dark;
 }
-:root[data-theme='graphite']{
-  --bg-app:#141415; --bg-surface:#1C1C1E; --bg-elevated:#28282B;
-  --bg-input:#171719; --bg-hover:#303033; --bg-selected:#353538;
-  --text-primary:#F5F5F7; --text-secondary:#C5C5CA; --text-group:#AAAAB1; --text-mono:#C2C2CC;
-  --accent:#84B5FF; --accent-hover:#A2C8FF; --accent-fg:#102139;
-  --border-subtle:#343438; --border-default:#48484D; --border-selected:#77777F;
+:root[data-theme='amber']{
+  --bg-canvas:#0F0F0F;
+  --bg-app:#131313; --bg-surface:#1A1A19; --bg-elevated:#26261F;
+  --bg-input:#141413; --bg-hover:#2C2B26; --bg-selected:#33312B;
+  --text-primary:#EDEAE4; --text-secondary:#C9C4BA; --text-group:#9A968E; --text-mono:#B8B2A6;
+  --accent:#E0A458; --accent-hover:#EFB874; --accent-fg:#241A0C;
+  --border-subtle:#2A2A26; --border-default:#3A3833; --border-selected:#5A564E;
+  --success:#8FB88C; --warning:#D9A85E; --danger:#D07A6E;
+  --scroll-thumb:#46433C;
 }
-:root[data-theme='titanium']{
-  --bg-app:#171614; --bg-surface:#201F1D; --bg-elevated:#2A2926;
-  --bg-input:#181715; --bg-hover:#34322F; --bg-selected:#3A3733;
-  --text-primary:#F4F1EA; --text-secondary:#D2CDC3; --text-group:#B4ADA0; --text-mono:#CCC5B9;
-  --accent:#E1CCAE; --accent-hover:#EFDDC2; --accent-fg:#2B231A;
-  --border-subtle:#3B3834; --border-default:#504C45; --border-selected:#81766A;
+:root[data-theme='slate']{
+  --bg-canvas:#0A0C0E;
+  --bg-app:#0E1113; --bg-surface:#151A1D; --bg-elevated:#20292E;
+  --bg-input:#101417; --bg-hover:#263136; --bg-selected:#2C383E;
+  --text-primary:#E6EDF0; --text-secondary:#B9C6CD; --text-group:#8B9AA3; --text-mono:#AAB7BE;
+  --accent:#6FB6D9; --accent-hover:#8CC9E6; --accent-fg:#0B1D26;
+  --border-subtle:#263036; --border-default:#33424A; --border-selected:#55666F;
+  --success:#7FB79E; --warning:#D3B173; --danger:#CF7A7A;
+  --scroll-thumb:#3E4C55;
 }
-:root[data-theme='silver']{
+:root[data-theme='moss']{
+  --bg-canvas:#0D0F0E;
+  --bg-app:#111312; --bg-surface:#181B19; --bg-elevated:#232824;
+  --bg-input:#121514; --bg-hover:#2A302C; --bg-selected:#313831;
+  --text-primary:#E8EDE7; --text-secondary:#C2CBC3; --text-group:#93A096; --text-mono:#B0B9B2;
+  --accent:#8FBF6A; --accent-hover:#A3D07F; --accent-fg:#16200F;
+  --border-subtle:#272D29; --border-default:#364038; --border-selected:#56645A;
+  --success:#83B58B; --warning:#CFB072; --danger:#C97C74;
+  --scroll-thumb:#3A453C;
+}
+:root[data-theme='paper']{
   color-scheme:light;
-  --bg-canvas:#ECECF0;
-  --bg-app:#ECECF0; --bg-surface:#F5F5F7; --bg-elevated:#FFFFFF;
-  --bg-input:#FFFFFF; --bg-hover:#E7E7EC; --bg-selected:#DEDEE5;
-  --text-primary:#1D1D1F; --text-secondary:#45454A; --text-group:#55555D; --text-mono:#484850;
-  --accent:#0066CC; --accent-hover:#0057B0; --accent-fg:#FFFFFF;
-  --border-subtle:#DADAE0; --border-default:#B9BAC3; --border-selected:#737782;
-  --success:#276641; --warning:#795000; --danger:#AD282D;
-  --scroll-thumb:#777984;
+  --highlight-top:none;
+  --bg-canvas:#EFEBE3;
+  --bg-app:#F5F2EC; --bg-surface:#FBFAF6; --bg-elevated:#FFFFFF;
+  --bg-input:#FFFFFF; --bg-hover:#EFEAE0; --bg-selected:#E5DED1;
+  --text-primary:#1E1B17; --text-secondary:#4A453E; --text-group:#6F6961; --text-mono:#5A544C;
+  --accent:#B4472E; --accent-hover:#9C3A24; --accent-fg:#FFFFFF;
+  --border-subtle:#E4DDD0; --border-default:#C4BAAB; --border-selected:#8C8274;
+  --success:#2F5D3C; --warning:#7A5200; --danger:#A33832;
+  --scroll-thumb:#8C8274;
 }
-:root[data-theme='ink']{
-  --bg-app:#101C22; --bg-surface:#18282E; --bg-elevated:#23383F;
-  --bg-input:#122026; --bg-hover:#2B4148; --bg-selected:#304851;
-  --text-primary:#EFF6F7; --text-secondary:#C0D3D6; --text-group:#9EB9BC; --text-mono:#B8CFD2;
-  --accent:#9DDFD8; --accent-hover:#B5EAE5; --accent-fg:#122D2B;
-  --border-subtle:#30474D; --border-default:#426067; --border-selected:#759196;
-}
-/* Light chrome surrounds the neutral dark review areas. */
-[data-theme='silver'] .review-surface{
+/* 浅色外壳包围中性暗色看图画布。 */
+[data-theme='paper'] .review-surface{
   color-scheme:dark;
   color:var(--text-primary);
   --bg-canvas:#0B0B0C; --bg-app:#121315; --bg-surface:#18191C; --bg-elevated:#202226;
   --bg-input:#16171A; --bg-hover:#25272C; --bg-selected:#26282D;
   --text-primary:#F0F1F3; --text-secondary:#B4B8C0; --text-group:#A4A7AE; --text-mono:#B4B8C0;
   --border-subtle:#34363B; --border-default:#48484D; --border-selected:#64676E;
-  --accent:#84B5FF; --accent-hover:#A2C8FF; --accent-fg:#102139;
+  --accent:#6FB6D9; --accent-hover:#8CC9E6; --accent-fg:#0B1D26;
   --success:#77B99A; --warning:#D6B477; --danger:#D77C7C; --scroll-thumb:#52545B;
 }
 /* Desktop workspace rhythm: gutters, compact controls, and primary actions. */

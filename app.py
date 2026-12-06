@@ -1023,6 +1023,76 @@ def _base_of(name: str, meta: dict) -> str:
     return "unknown"
 
 
+@app.get("/api/lora/presets")
+def lora_presets_list():
+    return {"items": DB.get_settings().get("loraPresets") or []}
+
+
+@app.post("/api/lora/presets")
+def lora_presets_save(p: dict):
+    """存一组 LoRA：可直接给 items，也可从某张作品/任务的实际挂载里提取。"""
+    items = p.get("items")
+    if not items:
+        image_id = int(p.get("imageId") or 0)
+        task_id = int(p.get("taskId") or 0)
+        row = None
+        if image_id:
+            row = DB.q("SELECT snapshot, loras FROM images WHERE id=?", (image_id,), one=True)
+        elif task_id:
+            row = DB.q("SELECT snapshot FROM tasks WHERE id=?", (task_id,), one=True)
+        if row:
+            try:
+                snap = json.loads(row.get("snapshot") or "{}")
+                items = snap.get("loras")
+            except Exception:
+                items = None
+            if not items and row.get("loras"):
+                try:
+                    items = json.loads(row["loras"])
+                except Exception:
+                    items = None
+    clean = []
+    for x in items or []:
+        name = str((x or {}).get("name") or "").strip()
+        if not name:
+            continue
+        clean.append({"name": name,
+                      "weight": float((x or {}).get("weight") if (x or {}).get("weight") is not None else 1),
+                      "clipWeight": float((x or {}).get("clipWeight") or 0)})
+    if not clean:
+        raise HTTPException(400, "这组里没有可用的 LoRA")
+    name = str(p.get("name") or "").strip() or time.strftime("LoRA 组 %m-%d %H:%M")
+    presets = list(DB.get_settings().get("loraPresets") or [])
+    entry = {"id": int(time.time() * 1000), "name": name, "items": clean, "created_at": now()}
+    presets.append(entry)
+    DB.set_settings({"loraPresets": presets[-60:]})
+    return {"ok": True, "preset": entry}
+
+
+@app.post("/api/lora/presets/remove")
+def lora_presets_remove(p: dict):
+    pid = int(p.get("id") or 0)
+    presets = [x for x in (DB.get_settings().get("loraPresets") or []) if int(x.get("id") or 0) != pid]
+    DB.set_settings({"loraPresets": presets})
+    return {"ok": True, "removed": pid}
+
+
+@app.post("/api/lora/presets/apply")
+def lora_presets_apply(p: dict):
+    """应用一组 LoRA：写入 loraFixed 并切到固定挂载，按指定层（批次/全局）。"""
+    pid = int(p.get("id") or 0)
+    preset = next((x for x in (DB.get_settings().get("loraPresets") or [])
+                   if int(x.get("id") or 0) == pid), None)
+    if not preset:
+        raise HTTPException(404, "找不到这个 LoRA 组")
+    scope = p.get("scope") if p.get("scope") in ("global", "batch") else "batch"
+    bid = int(p.get("batch") or 0)
+    items = [{**x, "on": True} for x in preset.get("items") or []]
+    set_param({"key": "loraFixed", "value": items, "scope": scope, "batch": bid})
+    set_param({"key": "loraMode", "value": "fixed", "scope": scope, "batch": bid})
+    return {"ok": True, "applied": len(items), "scope": scope, "batch": bid}
+
+
 @app.get("/api/lora/organize")
 def assets_organize_preview():
     """预览：按底模把 loras 根目录下的模型分进子目录（不改文件）。"""

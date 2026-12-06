@@ -2,10 +2,10 @@ import { ref } from 'vue'
 
 export const themes = [
   { id: 'classic', label: '经典深色' },
-  { id: 'graphite', label: '石墨蓝' },
-  { id: 'titanium', label: '暖钛金' },
-  { id: 'silver', label: '银白蓝' },
-  { id: 'ink', label: '深海青' },
+  { id: 'amber', label: '炭灰·琥珀' },
+  { id: 'slate', label: '冷石板·天青' },
+  { id: 'moss', label: '炭黑·苔绿' },
+  { id: 'paper', label: '暖纸·朱砂' },
 ] as const
 
 type Theme = typeof themes[number]['id']

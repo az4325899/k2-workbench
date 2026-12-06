@@ -115,6 +115,7 @@ DEFAULTS = {
     "loraDir": "",           # 留空=用 ComfyUI 下的 models/loras；启动时由 launcher 应用
     "comfyArgs": "--lowvram --preview-method auto",
     "loraCombos": [],
+    "loraPresets": [],        # LoRA 组预设：[{id,name,items:[{name,weight,clipWeight}]}]
     # ---- 模型资源中心（Civitai）
     "civitaiProxyMode": "system",      # system | custom | none
     "civitaiProxy": "",

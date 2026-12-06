@@ -314,6 +314,35 @@ async function bulkFav() {
     say(`已收藏 ${n0} 张`)
   } catch (e: any) { say('收藏失败：' + e.message) }
 }
+/** 把选中作品实际挂载过的 LoRA 合并去重，存成一组预设 */
+async function saveSelLoraGroup() {
+  if (!sel.size) return
+  const unique = new Map<string, any>()
+  for (const id of sel) {
+    const row = rows.value.find(r => r.id === id)
+    let list: any[] = []
+    try { list = JSON.parse(row?.loras || '[]') } catch { list = [] }
+    for (const item of list) {
+      const name = String(item?.name || '')
+      if (!name || unique.has(name)) continue
+      unique.set(name, {
+        name,
+        weight: Number(item.weight ?? 1),
+        clipWeight: Number(item.clipWeight ?? 0),
+      })
+    }
+  }
+  const items = [...unique.values()]
+  if (!items.length) { say('选中的作品没有 LoRA 记录'); return }
+  const stamp = new Date().toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+  const name = window.prompt(`把 ${sel.size} 张作品的 ${items.length} 个 LoRA 存为一组`, `作品 LoRA 组 ${stamp}`)?.trim()
+  if (!name) return
+  try {
+    const r = await api.loraPresetSave({ name, items })
+    say(`已存为「${r.preset.name}」：${items.length} 个 LoRA，下次在挂载管理里选它`)
+  } catch (e: any) { say('存组失败：' + e.message) }
+}
+
 async function exportSel() {
   if (!sel.size) return
   try {
@@ -775,6 +804,8 @@ const ratioOpts = computed(() => {
       <button class="tiny" title="把选中作品（或整批）拼成一张对照图" @click="askSheet">联系表</button>
       <button class="tiny" :disabled="sel.size !== 1" :title="sel.size !== 1 ? '仅单张可用' : '复用这张作品的配置'"
               @click="reuseOpen = true">复用配置…</button>
+      <button class="tiny" title="把选中作品实际挂载的 LoRA 存成一组，下次在挂载管理里一键套用"
+              @click="saveSelLoraGroup">LoRA 存为组</button>
       <span class="sepv"></span>
       <button class="tiny danger" title="移入回收站（可恢复）" @click="askDelete([...sel])">移入回收站</button>
       <button class="tiny ghost" title="恢复最近一次删除" @click="restoreLast">撤销删除</button>

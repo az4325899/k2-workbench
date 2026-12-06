@@ -151,6 +151,12 @@ export const api = {
   workflowParse: (body: { path?: string; json?: any }) => j<any>('/api/workflow/parse', body),
   workflowApply: (body: any) => j<any>('/api/workflow/apply', body),
   loraCompat: (unet = '') => j<{ items: any[]; unet: string }>('/api/lora/compat?unet=' + encodeURIComponent(unet)),
+  loraPresets: () => j<{ items: any[] }>('/api/lora/presets'),
+  loraPresetSave: (body: { name?: string; items?: any[]; imageId?: number; taskId?: number }) =>
+    j<{ ok: boolean; preset: any }>('/api/lora/presets', body),
+  loraPresetRemove: (id: number) => j<{ ok: boolean; removed: number }>('/api/lora/presets/remove', { id }),
+  loraPresetApply: (id: number, scope = 'batch', batch = 0) =>
+    j<{ ok: boolean; applied: number }>('/api/lora/presets/apply', { id, scope, batch }),
   setParam: (key: string, value: any, opts: { scope?: string; batch?: number; ids?: number[] } = {}) =>
     j<{ layer: string; effective: any }>('/api/param', { key, value, ...opts }),
   configExport: () => j<any>('/api/config/export'),

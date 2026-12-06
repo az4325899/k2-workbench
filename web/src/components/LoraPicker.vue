@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import Icon from './Icon.vue'
 import { api } from '../api'
-import { S, toggleLoraMount, type LoraMount } from '../stores/useApp'
+import { S, toggleLoraMount, loadScope, type LoraMount } from '../stores/useApp'
 
 const emit = defineEmits<{ close: [] }>()
 const batch = S.batch
@@ -13,6 +13,9 @@ const search = ref<HTMLInputElement>()
 const grid = ref<HTMLElement>()
 const kw = ref('')
 const cat = ref('全部')
+const presets = ref<any[]>([])
+const presetId = ref('')
+const presetBusy = ref(false)
 const previousWeights = new Map<string, LoraMount>()
 const effective = computed(() => {
   const view = S.scopeData
@@ -56,6 +59,7 @@ onMounted(() => {
   dialog.value?.showModal()
   search.value?.focus()
   void refreshCatalog()
+  void loadPresets()
 })
 onUnmounted(() => { disposed = true })
 
@@ -97,6 +101,63 @@ async function toggle(name: string, event: Event) {
     saveError.value = `${checked ? '挂载' : '取消挂载'}失败：${(error as Error).message}`
   } finally { saving.value = false }
 }
+
+/* ---------------- LoRA 组预设 ---------------- */
+async function loadPresets() {
+  try { presets.value = (await api.loraPresets()).items || [] } catch { /* 读不到就保持空列表 */ }
+}
+
+async function applyPreset() {
+  const preset = presets.value.find(x => String(x.id) === presetId.value)
+  if (!preset || saving.value || presetBusy.value) return
+  presetBusy.value = true
+  saveError.value = ''
+  try {
+    const items = (preset.items || []).map((x: any) => ({ ...x, on: true }))
+    if (!items.length) throw new Error('这组里没有 LoRA')
+    if (ids.length) {
+      await api.setParam('loraFixed', items, { scope: 'task', batch, ids })
+      await api.setParam('loraMode', 'fixed', { scope: 'task', batch, ids })
+    } else {
+      await api.loraPresetApply(preset.id, S.scope === 'global' ? 'global' : 'batch', batch)
+    }
+    await loadScope()
+  } catch (error) {
+    saveError.value = `应用组失败：${(error as Error).message}`
+  } finally { presetBusy.value = false }
+}
+
+async function savePreset() {
+  const items = stack.value.filter(x => x.on !== false)
+    .map(x => ({ name: x.name, weight: x.weight, clipWeight: x.clipWeight || 0 }))
+  if (!items.length) { saveError.value = '当前没有挂载 LoRA，先勾选几个再存组'; return }
+  const stamp = new Date().toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+  const name = window.prompt('给这组 LoRA 起个名字', `LoRA 组 ${stamp}`)?.trim()
+  if (!name) return
+  presetBusy.value = true
+  saveError.value = ''
+  try {
+    const r = await api.loraPresetSave({ name, items })
+    presets.value = [...presets.value, r.preset]
+    presetId.value = String(r.preset.id)
+  } catch (error) {
+    saveError.value = `存组失败：${(error as Error).message}`
+  } finally { presetBusy.value = false }
+}
+
+async function removePreset() {
+  const preset = presets.value.find(x => String(x.id) === presetId.value)
+  if (!preset) return
+  if (!window.confirm(`删除 LoRA 组「${preset.name}」？只删预设，不影响已挂载的任务。`)) return
+  presetBusy.value = true
+  try {
+    await api.loraPresetRemove(preset.id)
+    presets.value = presets.value.filter(x => x.id !== preset.id)
+    presetId.value = ''
+  } catch (error) {
+    saveError.value = `删除失败：${(error as Error).message}`
+  } finally { presetBusy.value = false }
+}
 </script>
 
 <template>
@@ -111,6 +172,15 @@ async function toggle(name: string, event: Event) {
       </header>
       <div class="tools">
         <input ref="search" v-model="kw" type="search" aria-label="搜索 LoRA" placeholder="搜索名称 / 效果 / 触发词" />
+      </div>
+      <div class="presets">
+        <select v-model="presetId" aria-label="LoRA 组预设" style="flex:1;min-width:0">
+          <option value="">LoRA 组预设…</option>
+          <option v-for="p in presets" :key="p.id" :value="String(p.id)">{{ p.name }} · {{ p.items.length }} 个</option>
+        </select>
+        <button class="ghost" :disabled="!presetId || presetBusy" @click="applyPreset">应用组</button>
+        <button class="ghost" :disabled="presetBusy || saving" @click="savePreset">存为组</button>
+        <button class="ghost" :disabled="!presetId || presetBusy" @click="removePreset">删除</button>
       </div>
       <div class="cats" aria-label="LoRA 分类">
         <button v-for="c in cats" :key="c" class="ghost" :class="{ on: cat === c }" :aria-pressed="cat === c"
@@ -163,6 +233,8 @@ footer{border-top:1px solid var(--border-subtle)}
 .count{color:var(--text-secondary);font-size:var(--fs-12)}
 .tools{padding:8px 12px}
 .tools input{width:100%}
+.presets{display:flex;align-items:center;gap:6px;padding:0 12px 8px}
+.presets button{white-space:nowrap;font-size:var(--fs-11-5)}
 .cats{display:flex;flex-wrap:wrap;gap:4px;padding:0 12px 8px}
 .cats button{font-size:var(--fs-11-5);padding:3px 8px}
 .cats button.on{background:var(--bg-selected);color:var(--text-primary);box-shadow:0 0 0 1px var(--border-selected) inset}
