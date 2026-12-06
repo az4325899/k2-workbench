@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 属性检查器：模型感知参数控件 / 可搜索采样器 / LoRA 栈 / 三层作用域
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import Seg from '../components/Seg.vue'
 import ParamField from '../components/ParamField.vue'
 import RangeField from '../components/RangeField.vue'
@@ -23,10 +23,17 @@ const wfOpen = ref(false)
 const advOpen = ref(false)
 const twoOpen = ref(false)
 const loraSection = ref<HTMLElement>()
+const postSection = ref<HTMLElement>()
+const outSection = ref<HTMLElement>()
+/** 顶部快捷按钮：展开并滚到对应区块，不改动页面原有顺序 */
+function jumpTo(which: 'lora' | 'post' | 'out') {
+  const target = which === 'lora' ? loraSection : which === 'post' ? postSection : outSection
+  if (which === 'lora') S.loraOpen = true
+  if (which === 'post') postOpen.value = true
+  void nextTick(() => target.value?.scrollIntoView({ block: 'start', behavior: 'smooth' }))
+}
 function revealLoras() {
-  if (!S.loraOpen) return
-  paramTab.value = 'lora'
-  loraSection.value?.scrollIntoView({ block: 'nearest' })
+  if (S.loraOpen) loraSection.value?.scrollIntoView({ block: 'nearest' })
 }
 onMounted(revealLoras)
 watch(() => S.picker, open => { if (!open) revealLoras() }, { flush: 'post' })
@@ -41,8 +48,7 @@ async function loadCompat() {
   } catch { compatibleNames.value = [] }
 }
 const modelOpen = ref(false)
-/** 顶部标签页：LoRA 挂载 / 后处理 / 输出 */
-const paramTab = ref<'lora' | 'post' | 'out'>('lora')
+const postOpen = ref(false)
 const eff = (k: string) => {
   const d = S.scopeData
   if (d && d.effective && k in d.effective) return d.effective[k]
@@ -337,95 +343,11 @@ const draftN = computed(() => S.tasks.filter(t => t.status === 'draft').length)
         : `锁定 ${S.selTasks.size} 个任务 · 未改字段跟随批次` }}
       <span v-if="S.scopeData?.mixed?.length" class="mixed"> · 混合 {{ S.scopeData.mixed.length }} 项</span>
     </div>
-
-    <div class="tabbar">
-      <Seg class="tabseg" :model-value="paramTab"
-           :options="[{ v: 'lora', t: 'LoRA 挂载' }, { v: 'post', t: '后处理' }, { v: 'out', t: '输出' }]"
-           @update:model-value="(v: string) => paramTab = v as 'lora' | 'post' | 'out'" />
+    <div class="jumpbar">
+      <button class="ghost tiny" title="展开并滚到 LoRA 挂载" @click="jumpTo('lora')">LoRA 挂载</button>
+      <button class="ghost tiny" title="展开并滚到后处理" @click="jumpTo('post')">后处理</button>
+      <button class="ghost tiny" title="滚到输出目录" @click="jumpTo('out')">输出</button>
     </div>
-
-    <section ref="loraSection" v-show="paramTab === 'lora'" class="tabpane">
-      <div class="tab-sum"><span class="gsum mono">{{ loraSummary }}</span></div>
-      <div class="pad">
-        <Seg :model-value="loraModeView"
-             :options="[{ v: 'none', t: '无' }, { v: 'fixed', t: '固定' }, { v: 'random', t: '随机' }]"
-             @update:model-value="(v: string) => put('loraMode', v)" />
-
-        <div v-if="legacyPool" class="hint" style="margin-top:6px;color:var(--warning)">
-          「自选池」已移除。该批次仍在用自选清单（{{ legacyPicks.length }} 个），
-          <button class="ghost tiny" style="margin-left:2px" @click="migrateLegacyPool">转为固定列表</button>
-        </div>
-        <div v-if="eff('loraMode') === 'fixed'" style="margin-top:8px">
-          <LoraStack :list="(eff('loraFixed') || []) as any[]"
-                     @commit="(v: any[]) => put('loraFixed', v)" @add="S.picker = true" />
-        </div>
-
-        <div v-else-if="['random', 'custom_pool'].includes(String(eff('loraMode')))" style="margin-top:8px">
-          <div class="field">
-            <label class="lbl">候选池</label>
-            <select :value="eff('loraPool')" @change="onPoolChange(($event.target as HTMLSelectElement).value)">
-              <option value="all_krea">全部 Krea LoRA</option>
-              <option value="groups">按类型分组（可配数量）</option>
-              <option value="category">按分类随机</option>
-              <option value="all">全部 LoRA</option>
-            </select>
-          </div>
-          <div v-if="eff('loraPool') === 'category'" class="field" style="margin-top:6px">
-            <label class="lbl">分类</label>
-            <select :value="eff('loraCategory')" @change="put('loraCategory', ($event.target as HTMLSelectElement).value)">
-              <option v-for="c in ['官方风格', '画师画风', '光影画质', '角色', '其他']" :key="c" :value="c">{{ c }}</option>
-            </select>
-          </div>
-          <div v-if="eff('loraPool') === 'groups'" style="margin-top:8px">
-            <LoraGroups :groups="loraGroups" :lib="S.lib" :notes="S.notes" :compat="compatibleNames"
-                        @commit="(v: any[]) => put('loraGroups', v)" />
-          </div>
-          <div v-if="eff('loraPool') !== 'groups'" class="two" style="margin-top:6px">
-            <ParamField :model-value="eff('loraMin')" :cfg="{ min: 0, max: 6, step: 1, precision: 0, def: 1 }"
-                        label="每图最少" @update:model-value="(v: number) => put('loraMin', v)"
-                      :overridden="isOverridden('loraMin')" @unlock="unlock('loraMin')" />
-            <ParamField :model-value="eff('loraMax')" :cfg="{ min: 0, max: 6, step: 1, precision: 0, def: 2 }"
-                        label="最多" @update:model-value="(v: number) => put('loraMax', v)"
-                      :overridden="isOverridden('loraMax')" @unlock="unlock('loraMax')" />
-          </div>
-          <div style="margin-top:8px">
-            <RangeField :min="0.05" :max="1.5" :step="0.01" label="随机权重区间"
-                        :lo="Number(eff('loraWMin') ?? 0.4)" :hi="Number(eff('loraWMax') ?? 0.9)"
-                        lo-label="下限" hi-label="上限"
-                        @update:lo="(v: number) => put('loraWMin', v)"
-                        @update:hi="(v: number) => put('loraWMax', v)" />
-          </div>
-          <div style="margin-top:8px">
-            <ParamField :model-value="Number(eff('loraWSumMax') ?? 1.8)"
-                        :cfg="{ min: 0.4, max: 4, step: 0.1, precision: 1, def: 1.8 }"
-                        label="合计权重上限" @update:model-value="(v: number) => put('loraWSumMax', v)"
-                      :overridden="isOverridden('loraWSumMax')" @unlock="unlock('loraWSumMax')" />
-          </div>
-          <div class="hint" v-if="squeezed" style="margin-top:6px;color:var(--warning)">
-            最多 {{ eff('loraMax') }} 个 × 单重上限 {{ eff('loraWMax') }} 超过合计上限，抽到的权重会被等比压扁
-          </div>
-          <button style="margin-top:8px;width:100%" @click="S.picker = true">挑选并切换为固定挂载</button>
-        </div>
-      </div>
-    </section>
-
-    <section v-show="paramTab === 'post'" class="tabpane">
-      <div class="pad">
-        <ParamField :model-value="Number(eff('sharpen') ?? 30)"
-                    :cfg="sharpenCfg"
-                    label="锐化" unit="%" @update:model-value="(v: number) => put('sharpen', v)"
-                      :overridden="isOverridden('sharpen')" @unlock="unlock('sharpen')" />
-        <div class="hint" style="margin-top:4px">保存时对成图做 UnsharpMask 后处理，0 = 关闭</div>
-      </div>
-    </section>
-
-    <section v-show="paramTab === 'out'" class="tabpane">
-      <div class="pad">
-        <label class="lbl">输出目录</label>
-        <input :value="eff('outDir')" @change="put('outDir', ($event.target as HTMLInputElement).value)" />
-        <div class="hint" style="margin-top:4px">每张图落盘的根目录，留空会用默认输出位置</div>
-      </div>
-    </section>
 
     <section>
       <div class="grp">模型与工作流</div>
@@ -621,6 +543,96 @@ const draftN = computed(() => S.tasks.filter(t => t.status === 'draft').length)
       </div>
     </section>
 
+    <section ref="loraSection">
+      <div class="grp split-heading">
+        <span>LoRA 挂载</span>
+        <span class="gsum mono">{{ loraSummary }}</span>
+        <button class="ghost tiny" :aria-expanded="S.loraOpen" @click="S.loraOpen = !S.loraOpen">{{ S.loraOpen ? '收起' : '展开' }}</button>
+      </div>
+      <div class="pad" v-show="S.loraOpen">
+        <Seg :model-value="loraModeView"
+             :options="[{ v: 'none', t: '无' }, { v: 'fixed', t: '固定' }, { v: 'random', t: '随机' }]"
+             @update:model-value="(v: string) => put('loraMode', v)" />
+
+        <div v-if="legacyPool" class="hint" style="margin-top:6px;color:var(--warning)">
+          「自选池」已移除。该批次仍在用自选清单（{{ legacyPicks.length }} 个），
+          <button class="ghost tiny" style="margin-left:2px" @click="migrateLegacyPool">转为固定列表</button>
+        </div>
+        <div v-if="eff('loraMode') === 'fixed'" style="margin-top:8px">
+          <LoraStack :list="(eff('loraFixed') || []) as any[]"
+                     @commit="(v: any[]) => put('loraFixed', v)" @add="S.picker = true" />
+        </div>
+
+        <div v-else-if="['random', 'custom_pool'].includes(String(eff('loraMode')))" style="margin-top:8px">
+          <div class="field">
+            <label class="lbl">候选池</label>
+            <select :value="eff('loraPool')" @change="onPoolChange(($event.target as HTMLSelectElement).value)">
+              <option value="all_krea">全部 Krea LoRA</option>
+              <option value="groups">按类型分组（可配数量）</option>
+              <option value="category">按分类随机</option>
+              <option value="all">全部 LoRA</option>
+            </select>
+          </div>
+          <div v-if="eff('loraPool') === 'category'" class="field" style="margin-top:6px">
+            <label class="lbl">分类</label>
+            <select :value="eff('loraCategory')" @change="put('loraCategory', ($event.target as HTMLSelectElement).value)">
+              <option v-for="c in ['官方风格', '画师画风', '光影画质', '角色', '其他']" :key="c" :value="c">{{ c }}</option>
+            </select>
+          </div>
+          <div v-if="eff('loraPool') === 'groups'" style="margin-top:8px">
+            <LoraGroups :groups="loraGroups" :lib="S.lib" :notes="S.notes" :compat="compatibleNames"
+                        @commit="(v: any[]) => put('loraGroups', v)" />
+          </div>
+          <div v-if="eff('loraPool') !== 'groups'" class="two" style="margin-top:6px">
+            <ParamField :model-value="eff('loraMin')" :cfg="{ min: 0, max: 6, step: 1, precision: 0, def: 1 }"
+                        label="每图最少" @update:model-value="(v: number) => put('loraMin', v)"
+                      :overridden="isOverridden('loraMin')" @unlock="unlock('loraMin')" />
+            <ParamField :model-value="eff('loraMax')" :cfg="{ min: 0, max: 6, step: 1, precision: 0, def: 2 }"
+                        label="最多" @update:model-value="(v: number) => put('loraMax', v)"
+                      :overridden="isOverridden('loraMax')" @unlock="unlock('loraMax')" />
+          </div>
+          <div style="margin-top:8px">
+            <RangeField :min="0.05" :max="1.5" :step="0.01" label="随机权重区间"
+                        :lo="Number(eff('loraWMin') ?? 0.4)" :hi="Number(eff('loraWMax') ?? 0.9)"
+                        lo-label="下限" hi-label="上限"
+                        @update:lo="(v: number) => put('loraWMin', v)"
+                        @update:hi="(v: number) => put('loraWMax', v)" />
+          </div>
+          <div style="margin-top:8px">
+            <ParamField :model-value="Number(eff('loraWSumMax') ?? 1.8)"
+                        :cfg="{ min: 0.4, max: 4, step: 0.1, precision: 1, def: 1.8 }"
+                        label="合计权重上限" @update:model-value="(v: number) => put('loraWSumMax', v)"
+                      :overridden="isOverridden('loraWSumMax')" @unlock="unlock('loraWSumMax')" />
+          </div>
+          <div class="hint" v-if="squeezed" style="margin-top:6px;color:var(--warning)">
+            最多 {{ eff('loraMax') }} 个 × 单重上限 {{ eff('loraWMax') }} 超过合计上限，抽到的权重会被等比压扁
+          </div>
+          <button style="margin-top:8px;width:100%" @click="S.picker = true">挑选并切换为固定挂载</button>
+        </div>
+      </div>
+    </section>
+
+    <section ref="postSection">
+      <div class="grp split-heading">
+        <span>后处理</span>
+        <button class="ghost tiny" :aria-expanded="postOpen" @click="postOpen = !postOpen">{{ postOpen ? '收起' : '展开' }}</button>
+      </div>
+      <div class="pad" v-show="postOpen">
+        <ParamField :model-value="Number(eff('sharpen') ?? 30)"
+                    :cfg="sharpenCfg"
+                    label="锐化" unit="%" @update:model-value="(v: number) => put('sharpen', v)"
+                      :overridden="isOverridden('sharpen')" @unlock="unlock('sharpen')" />
+        <div class="hint" style="margin-top:4px">保存时对成图做 UnsharpMask 后处理，0 = 关闭</div>
+      </div>
+    </section>
+
+    <section ref="outSection">
+      <div class="grp">输出</div>
+      <div class="pad">
+        <input :value="eff('outDir')" @change="put('outDir', ($event.target as HTMLInputElement).value)" />
+      </div>
+    </section>
+
     <WorkflowPanel v-if="wfOpen" @close="wfOpen = false" />
 
     <div v-if="!taskRepair" class="genbar">
@@ -642,12 +654,9 @@ const draftN = computed(() => S.tasks.filter(t => t.status === 'draft').length)
 .scopeseg{flex:1;min-width:0}
 .scopeseg :deep(button){padding-inline:var(--sp1);white-space:nowrap}
 .scopehint{padding:0 var(--studio-gutter) var(--sp2);color:var(--text-group);font-size:var(--fs-11-5);border-bottom:1px solid var(--border-subtle);flex:none}
-.tabbar{padding:var(--sp2) var(--studio-gutter) var(--sp2);flex:none}
-.tabseg{width:100%}
-.tabseg :deep(button){padding-inline:var(--sp1);white-space:nowrap}
-.tabpane{flex:none}
-.tab-sum{display:flex;justify-content:flex-end;padding:var(--sp2) var(--studio-gutter) 0;color:var(--text-group);font-size:var(--fs-11-5)}
 .scopehint .mixed{color:var(--warning)}
+.jumpbar{display:flex;gap:var(--sp1);padding:0 var(--studio-gutter) var(--sp2);flex:none}
+.jumpbar button{flex:1 1 0;min-width:0;white-space:nowrap;border-color:var(--border-default)}
 section{border-bottom:1px solid var(--border-subtle);flex:none}
 section .grp{padding:var(--sp2) var(--studio-gutter) 0;border-top:0;min-height:var(--studio-action);
   display:flex;align-items:center;font-size:var(--fs-13);font-weight:600;letter-spacing:normal;color:var(--text-primary)}
