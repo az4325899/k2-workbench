@@ -22,6 +22,16 @@ const multi = ref(1)
 const cfg = ref<number | ''>('')
 const cfgInvalid = computed(() => cfg.value !== '' && (!Number.isFinite(cfg.value) || cfg.value < 0 || cfg.value > 20))
 const secondPass = ref<'inherit' | 'on' | 'off'>('inherit')
+/** 当前批次生效的二段步数：开启二段前先确认它够用，避免导完才在启动时失败 */
+const effectiveUpSteps = computed(() => {
+  const eff = S.scopeData?.effective || S.settings || {}
+  const n = Number(eff.upSteps)
+  return Number.isFinite(n) ? n : 0
+})
+const secondWarn = computed(() =>
+  secondPass.value === 'on' && effectiveUpSteps.value > 0 && effectiveUpSteps.value < 4
+    ? `当前批次的二段步数只有 ${effectiveUpSteps.value}，开启二段会无法启动。请先在右侧「二段」调到 8，或改选「单次直出」。`
+    : '')
 const nativeEdge = ref<number | ''>('')
 const outputEdge = ref<number | ''>('')
 const ratioMode = ref('source')
@@ -145,10 +155,11 @@ async function pickFile(e: Event) {
         <div>
           <label class="lbl" for="import-second">二次采样</label>
           <select id="import-second" v-model="secondPass">
-            <option value="inherit">沿用批次（固定输出默认开启）</option>
-            <option value="on">开启 · 放大重绘</option>
-            <option value="off">关闭 · 单次直出</option>
+            <option value="inherit">沿用批次设置</option>
+            <option value="on">二次采样 · 放大后重绘（更慢）</option>
+            <option value="off">单次直出 · 不放大、不重绘</option>
           </select>
+          <small v-if="secondWarn" class="hint cfg-hint warn" role="alert">{{ secondWarn }}</small>
         </div>
         <div>
           <label class="lbl" for="import-native">原生分辨率 · 首采长边</label>
