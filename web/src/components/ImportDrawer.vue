@@ -2,7 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import Icon from './Icon.vue'
 import { S, refresh, say, sayAction, openBatchTasks } from '../stores/useApp'
-import { api } from '../api'
+import { api, loraPresetCover, type LoraPreset } from '../api'
 import { useDialogFocus } from '../stores/useDialog'
 
 const open = ref(true)
@@ -13,22 +13,38 @@ const targetId = S.batch
 const target = S.batches.find(b => b.id === targetId)
 const targetName = target ? target.name || `批次 #${targetId}` : ''
 const targetAvailable = computed(() => !!target && S.batches.some(b => b.id === targetId))
+type ImportSettings = {
+  prefix: string; suffix: string; replaceFrom: string; replaceTo: string; multiplicity: number
+  loraPresetIds: number[]; negAll: string; onDuplicate: 'keep' | 'skip'; cfg?: number
+  secondPass: boolean | null; nativeEdge: number | null; outputEdge: number | null; ratioMode: string
+}
+const importSettingsKey = 'ks_lastImportSettings'
+function readImportSettings(): Partial<ImportSettings> {
+  try { return JSON.parse(localStorage.getItem(importSettingsKey) || '{}') || {} }
+  catch { return {} }
+}
+const saved = readImportSettings()
+const storedText = (value: unknown, fallback = '') => typeof value === 'string' ? value : fallback
 const text = ref('')
-const pre = ref('')
-const postSuffix = ref('')
-const rf = ref('')
-const rt = ref('')
-const multi = ref(1)
+const pre = ref(storedText(saved.prefix))
+const postSuffix = ref(storedText(saved.suffix))
+const rf = ref(storedText(saved.replaceFrom))
+const rt = ref(storedText(saved.replaceTo))
+const multi = ref(typeof saved.multiplicity === 'number' && Number.isInteger(saved.multiplicity)
+  && saved.multiplicity >= 1 && saved.multiplicity <= 8 ? saved.multiplicity : 1)
 const multiInvalid = computed(() => !Number.isInteger(multi.value) || multi.value < 1 || multi.value > 8)
-const loraPresets = ref<{ id: number; name: string; items: unknown[] }[]>([])
-const presetIds = ref<number[]>([])
+const loraPresets = ref<(LoraPreset & { cover: string })[]>([])
+const brokenCovers = ref(new Set<string>())
+const presetIds = ref(Array.isArray(saved.loraPresetIds)
+  ? [...new Set(saved.loraPresetIds.filter(id => Number.isSafeInteger(id) && id > 0))] : [])
+const missingPresets = ref(0)
 const presetError = ref('')
 const presetLoading = ref(true)
 const variantsPerPrompt = computed(() => Math.max(1, presetIds.value.length) * multi.value)
 const preview = ref<{ signature: string; prompts: number; tasks: number }>()
-const cfg = ref<number | ''>('')
+const cfg = ref<number | ''>(typeof saved.cfg === 'number' && saved.cfg >= 0 && saved.cfg <= 20 ? saved.cfg : '')
 const cfgInvalid = computed(() => cfg.value !== '' && (!Number.isFinite(cfg.value) || cfg.value < 0 || cfg.value > 20))
-const secondPass = ref<'inherit' | 'on' | 'off'>('inherit')
+const secondPass = ref<'inherit' | 'on' | 'off'>(saved.secondPass === true ? 'on' : saved.secondPass === false ? 'off' : 'inherit')
 /** 当前批次生效的二段步数：开启二段前先确认它够用，避免导完才在启动时失败 */
 const effectiveUpSteps = computed(() => {
   const eff = S.scopeData?.effective || S.settings || {}
@@ -39,10 +55,11 @@ const secondWarn = computed(() =>
   secondPass.value === 'on' && effectiveUpSteps.value > 0 && effectiveUpSteps.value < 4
     ? `当前批次的二段步数只有 ${effectiveUpSteps.value}，开启二段会无法启动。请先在右侧「二段」调到 8，或改选「单次直出」。`
     : '')
-const nativeEdge = ref<number | ''>('')
-const outputEdge = ref<number | ''>('')
-const ratioMode = ref('source')
+const nativeEdge = ref<number | ''>(typeof saved.nativeEdge === 'number' && Number.isInteger(saved.nativeEdge)
+  && saved.nativeEdge >= 256 && saved.nativeEdge <= 4096 ? saved.nativeEdge : '')
+const outputEdge = ref<number | ''>(typeof saved.outputEdge === 'number' && [1024, 2560, 3072, 3840].includes(saved.outputEdge) ? saved.outputEdge : '')
 const ratios = ['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '16:9', '9:16']
+const ratioMode = ref(saved.ratioMode && ['random', ...ratios].includes(saved.ratioMode) ? saved.ratioMode : 'source')
 const directPreset = computed(() => outputEdge.value !== '' && secondPass.value === 'off')
 const sizeError = computed(() => {
   const edge = nativeEdge.value
@@ -51,28 +68,36 @@ const sizeError = computed(() => {
   if (outputEdge.value !== '' && Math.round(edge / 8) * 8 >= outputEdge.value) return '原生长边须小于最终输出长边'
   return ''
 })
-const negAll = ref(S.settings?.universalNeg || '')
+const negAll = ref(storedText(saved.negAll, S.settings?.universalNeg || ''))
 /** 一键快速出图：1K 长边 + 单次直出，不插放大 */
 function quick1k() {
   secondPass.value = 'off'
   outputEdge.value = 1024
   nativeEdge.value = ''
 }
-const keepDup = ref(false)
+const keepDup = ref(saved.onDuplicate === 'keep')
 const busy = ref(false)
+const readyToImport = computed(() => targetAvailable.value && !cfgInvalid.value && !multiInvalid.value
+  && !sizeError.value && (!presetIds.value.length || (!presetLoading.value && !presetError.value)))
 const last = ref<{ added: number; duplicate: number; total: number; mismatch: boolean } | null>(null)
 const duplicates = ref<any[]>([])
 
 async function loadPresets() {
   presetLoading.value = true
   presetError.value = ''
-  try { loraPresets.value = (await api.loraPresets()).items }
-  catch { presetError.value = '无法读取 LoRA 组预设' }
+  try {
+    const { items } = await api.loraPresets()
+    loraPresets.value = items.map(preset => ({ ...preset, cover: loraPresetCover(preset) }))
+    const available = new Set(items.map(preset => preset.id))
+    const valid = presetIds.value.filter(id => available.has(id))
+    missingPresets.value += presetIds.value.length - valid.length
+    presetIds.value = valid
+  } catch { presetError.value = '无法读取 LoRA 组预设' }
   finally { presetLoading.value = false }
 }
 onMounted(loadPresets)
 
-function importBody() {
+function importBody(): ImportSettings & { batch: number; text: string } {
   return {
     batch: targetId, text: text.value,
     prefix: pre.value, suffix: postSuffix.value, replaceFrom: rf.value, replaceTo: rt.value,
@@ -96,7 +121,7 @@ async function postImport(body: ReturnType<typeof importBody>, extra: Record<str
 }
 
 async function doImport(dryRun = false) {
-  if (busy.value || !targetAvailable.value || cfgInvalid.value || multiInvalid.value || sizeError.value) return
+  if (busy.value || !readyToImport.value) return
   const body = importBody()
   if (!body.text.trim()) { say('先粘贴提示词'); return }
   busy.value = true
@@ -135,6 +160,11 @@ async function doImport(dryRun = false) {
     if (dryRun) {
       preview.value = { signature: JSON.stringify(body), prompts: r.total, tasks: r.wouldAdd }
       return
+    }
+    if (r.added > 0) {
+      const { batch: _batch, text: _text, ...settings } = body
+      try { localStorage.setItem(importSettingsKey, JSON.stringify(settings)) }
+      catch { /* 存储不可用时仍然完成导入 */ }
     }
     last.value = r
     const dup = r.duplicate || 0
@@ -193,12 +223,19 @@ async function pickFile(e: Event) {
             <span v-else-if="presetError" class="hint">{{ presetError }} <button type="button" class="ghost tiny" @click="loadPresets">重试</button></span>
             <span v-else-if="!loraPresets.length" class="hint">暂无组预设，沿用批次 LoRA 设置</span>
             <div v-else class="preset-options">
-              <label v-for="preset in loraPresets" :key="preset.id" class="preset-option">
-                <input v-model="presetIds" type="checkbox" :value="preset.id" :disabled="busy" />
-                <span>{{ preset.name }}</span><small class="hint">{{ preset.items.length }} 个</small>
+              <label v-for="preset in loraPresets" :key="preset.id" class="preset-option" :class="{ selected: presetIds.includes(preset.id) }">
+                <span class="preset-cover" aria-hidden="true">
+                  <img v-if="preset.cover && !brokenCovers.has(preset.cover)" :src="preset.cover" alt="" loading="lazy"
+                       @error="brokenCovers.add(preset.cover)" />
+                  <Icon v-else n="layers" :s="19" />
+                </span>
+                <span class="preset-copy"><strong :title="preset.name">{{ preset.name }}</strong>
+                  <small class="hint">{{ preset.items.length }} 个 LoRA</small></span>
+                <input v-model="presetIds" type="checkbox" :value="preset.id" :aria-label="preset.name" :disabled="busy" />
               </label>
             </div>
             <small v-if="loraPresets.length" class="hint">{{ presetIds.length ? `已选 ${presetIds.length} 组 · 每条提示词 ${variantsPerPrompt} 张` : '可多选，每条提示词套用所选的每一组；未选时沿用批次 LoRA 设置' }}</small>
+            <small v-if="missingPresets" class="hint missing-presets" role="status">上次选择的 {{ missingPresets }} 组已不在预设列表，请核对本次勾选。</small>
           </fieldset>
           <div>
             <label class="lbl" for="import-cfg">CFG（仅本次导入）</label>
@@ -255,10 +292,8 @@ async function pickFile(e: Event) {
         <span v-if="currentPreview" class="mono" role="status">{{ currentPreview.prompts }} 条提示词 · 新增 {{ currentPreview.tasks }} 张</span>
         <div class="grow"></div>
         <button class="ghost" @click="S.drawer = ''">取消</button>
-        <button class="ghost" :disabled="busy || !targetAvailable || !text.trim() || cfgInvalid || multiInvalid || !!sizeError"
-                @click="doImport(true)">预览张数</button>
-        <button class="primary" :disabled="busy || !targetAvailable || cfgInvalid || multiInvalid || !!sizeError"
-                @click="doImport()">{{ busy ? '处理中…' : '确认导入' }}</button>
+        <button class="ghost" :disabled="busy || !readyToImport || !text.trim()" @click="doImport(true)">预览张数</button>
+        <button class="primary" :disabled="busy || !readyToImport" @click="doImport()">{{ busy ? '处理中…' : '确认导入' }}</button>
       </footer>
     </div>
   </div>
@@ -286,11 +321,19 @@ textarea{margin:12px 14px;width:auto;resize:vertical;line-height:1.5;font-size:v
 .opts{display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:0 14px 12px}
 .preset-field{grid-column:1/-1;min-width:0;margin:0;padding:7px 10px 9px;border:1px solid var(--border-default);border-radius:var(--r-sm)}
 .preset-field legend{padding:0 4px;color:var(--text-secondary);font-size:var(--fs-12)}
-.preset-options{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,215px),1fr));gap:2px 12px;
-  max-height:104px;overflow:auto;margin-bottom:4px}
-.preset-option{display:flex;align-items:center;gap:7px;min-width:0;min-height:24px;font-size:var(--fs-12);cursor:pointer}
-.preset-option span{overflow-wrap:anywhere}
-.preset-option small{flex:none}
+.preset-options{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,246px),1fr));gap:6px;
+  max-height:174px;overflow:auto;margin-bottom:6px;padding:1px}
+.preset-option{display:flex;align-items:center;gap:9px;min-width:0;padding:4px 8px 4px 4px;cursor:pointer;
+  border:1px solid var(--border-subtle);border-radius:var(--r-sm);background:var(--bg-surface)}
+.preset-option:hover,.preset-option:focus-within{border-color:var(--border-selected)}
+.preset-option.selected{border-color:var(--border-selected);background:var(--bg-selected)}
+.preset-cover{position:relative;display:grid;place-items:center;flex:0 0 72px;height:54px;overflow:hidden;
+  background:var(--bg-canvas);color:var(--text-secondary);border-radius:3px}
+.preset-cover img{position:absolute;inset:0;display:block;width:100%;height:100%;object-fit:contain}
+.preset-copy{display:grid;gap:3px;min-width:0;flex:1}
+.preset-copy strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--fs-12);font-weight:600}
+.preset-option input{flex:none;margin:0}
+.missing-presets{display:block;margin-top:4px;color:var(--warning)}
 footer{display:flex;align-items:center;gap:10px;padding:10px 14px;border-top:1px solid var(--border-subtle)}
 .hint{color:var(--text-group);font-size:var(--fs-11)}
 .cfg-hint{display:block;margin-top:4px}

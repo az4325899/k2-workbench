@@ -36,6 +36,10 @@ export type OutputPlan = { bw?: number; bh?: number; stageW?: number; stageH?: n
 export type OutputSizePatch = { outW: number; outH: number; ratio?: string }
 export type LoraPresetItem = { name: string; weight: number; clipWeight: number }
 export type LoraPreset = { id: number; name: string; items: LoraPresetItem[]; imageId?: number }
+export function loraPresetCover(preset: LoraPreset) {
+  const id = preset.imageId || Number(/^作品(\d+) LoRA组合$/.exec(preset.name)?.[1] || 0)
+  return id > 0 ? `/api/thumb?id=${id}` : ''
+}
 export type ReviewMark = { id: number; rating: number; fav: number }
 export type ReviewFolder = 'rating' | 'fav'
 export type ReviewArchive = { root: string; copied: number; removed: number; failed: number; errors: string[] }

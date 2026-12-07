@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import Icon from './Icon.vue'
-import { api, ApiError, type LoraPreset } from '../api'
+import { api, ApiError, loraPresetCover, type LoraPreset } from '../api'
 import { S, toggleLoraMount, loadScope, type LoraMount } from '../stores/useApp'
 
 const emit = defineEmits<{ close: [] }>()
@@ -21,13 +21,12 @@ const presetsLoading = ref(false)
 const presetsError = ref('')
 const editingPreset = ref<number>()
 const presetName = ref('')
-const coverId = (preset: LoraPreset) => preset.imageId || Number(/^作品(\d+) LoRA组合$/.exec(preset.name)?.[1] || 0)
 const presetShows = computed(() => {
   const query = kw.value.trim().toLowerCase().split(/\s+/)
   return presets.value.filter(preset => {
     const keywords = [preset.name, ...preset.items.map(item => item.name)].join(' ').toLowerCase()
     return query.every(term => keywords.includes(term))
-  })
+  }).map(preset => ({ ...preset, cover: loraPresetCover(preset) }))
 })
 const previousWeights = new Map<string, LoraMount>()
 const effective = computed(() => {
@@ -216,9 +215,9 @@ async function removePreset(preset: LoraPreset) {
       <div v-if="inPresets" ref="grid" class="grid scroll" :aria-busy="presetsLoading || presetBusy">
         <article v-for="preset in presetShows" :key="preset.id" class="card preset-card" :aria-label="preset.name">
           <span class="preview">
-            <img v-if="coverId(preset) && !broken.has(String(coverId(preset)))" :src="`/api/thumb?id=${coverId(preset)}`"
-                 alt="来源作品样图" loading="lazy" @error="broken.add(String(coverId(preset)))" />
-            <span v-else class="placeholder"><Icon n="layers" :s="24" />{{ coverId(preset) ? '样图不可用' : '无作品样图' }}</span>
+            <img v-if="preset.cover && !broken.has(preset.cover)" :src="preset.cover"
+                 alt="来源作品样图" loading="lazy" @error="broken.add(preset.cover)" />
+            <span v-else class="placeholder"><Icon n="layers" :s="24" />{{ preset.cover ? '样图不可用' : '无作品样图' }}</span>
           </span>
           <div class="card-copy">
             <form v-if="editingPreset === preset.id" class="rename" @submit.prevent="renamePreset(preset)">
