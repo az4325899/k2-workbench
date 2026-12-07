@@ -146,7 +146,7 @@ function startDrag(e: PointerEvent) {
     <Inspector v-else-if="S.ready && S.ws === 'queue' && S.scope === 'task' && S.selTasks.size" task-repair />
     <StatusBar />
 
-    <div v-if="toast.show" class="toast" role="status">
+    <div v-if="toast.show" class="toast" :class="{ 'with-import': S.drawer === 'import' }" role="status">
       <span class="tmsg">{{ toast.msg }}</span>
       <button v-if="toast.action" class="tact" @click="toast._fn && toast._fn(); dismissToast()">{{ toast.action }}</button>
       <button class="tclose" title="关闭" @click="dismissToast()">×</button>
@@ -170,6 +170,7 @@ function startDrag(e: PointerEvent) {
   border:1px solid var(--border-default);border-left:2px solid var(--accent);border-radius:6px;
   box-shadow:0 16px 40px #000c;font-size:var(--fs-12);color:var(--text-primary);animation:tin .16s var(--ease)}
 @keyframes tin{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.toast.with-import{top:8px;bottom:auto}
 .toast .tmsg{min-width:0;overflow-wrap:anywhere;max-height:6em;overflow:auto}
 .toast .tact{padding:2px 8px;font-size:var(--fs-11);background:transparent;border:1px solid var(--border-selected);
   color:var(--accent);box-shadow:none;flex:none}

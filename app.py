@@ -65,7 +65,7 @@ class ImportReq(BaseModel):
     cfg: float | None = Field(None, ge=0, le=20)
     secondPass: bool | None = None
     nativeEdge: int | None = Field(None, ge=256, le=4096)
-    outputEdge: Literal[2560, 3840] | None = None
+    outputEdge: Literal[1024, 2560, 3072, 3840] | None = None
     ratioMode: Literal["source", "random", "1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "16:9", "9:16"] = "source"
     dryRun: bool = False
     confirmMismatch: bool = False
@@ -1704,44 +1704,57 @@ def image_upscale(p: dict):
 
 @app.post("/api/param")
 def set_param(p: dict):
-    """写入单个参数，自动选择层：任务 > 批次覆盖 > 全局，保证「看到什么就改什么」。"""
+    """按任务、批次或全局写入参数。尺寸的宽高与比例在同一事务内保存。"""
+    size_patch = "patch" in p
     k = (p.get("key") or "").strip()
-    if not k:
-        raise HTTPException(400, "缺少参数名")
-    if k not in core.DEFAULTS:
-        # 静默丢弃会让界面显示一个后端不认的值（例如旧进程没有新增设置项）
-        raise HTTPException(400, f"未知参数「{k}」：当前进程可能尚未加载该设置，重启 Studio 后生效")
-    v = p.get("value")
+    size_keys = {"outW", "outH"}
+    if size_patch:
+        patch = p["patch"]
+        if not isinstance(patch, dict) or not size_keys <= patch.keys() <= size_keys | {"ratio"}:
+            raise HTTPException(400, "尺寸调整须同时提交宽度和高度")
+        for key in size_keys:
+            value = patch[key]
+            if type(value) is not int or (value != 0 and not 64 <= value <= 4096):
+                raise HTTPException(400, "宽高须为 64–4096 像素，自动尺寸请使用 0")
+        if "ratio" in patch and (not isinstance(patch["ratio"], str)
+                                 or not re.fullmatch(r"[1-9][0-9]*:[1-9][0-9]*", patch["ratio"])):
+            raise HTTPException(400, "宽高比例无效")
+    else:
+        if not k:
+            raise HTTPException(400, "缺少参数名")
+        if k not in core.DEFAULTS:
+            raise HTTPException(400, f"未知参数「{k}」：当前进程可能尚未加载该设置，重启 Studio 后生效")
+        patch = {k: p.get("value")}
+
     scope = p.get("scope") or "global"
     bid = int(p.get("batch") or 0)
     ids = [int(x) for x in (p.get("ids") or [])]
+    encoded = [(key, json.dumps(value, ensure_ascii=False)) for key, value in patch.items()]
+    json_args = [arg for key, value in encoded for arg in ("$." + key, value)]
+    updates = ", ".join("?, json(?)" for _ in encoded)
     layer = "global"
-    if scope == "task" and ids:
-        DB.x(f"UPDATE tasks SET overrides=json_set(COALESCE(overrides,'{{}}'),'$.{k}',json(?)) "
-             f"WHERE id IN ({','.join('?'*len(ids))})",
-             (json.dumps(v, ensure_ascii=False), *ids))
-        layer = "task"
-    elif scope == "batch" and bid:
-        # 原子写单个键：并发调用（如连续写 ratio/outW/outH）不会互相覆盖
-        DB.x("UPDATE batches SET overrides=json_set(COALESCE(overrides,'{}'), ?, json(?)), "
-             "updated_at=? WHERE id=?",
-             ("$." + k, json.dumps(v, ensure_ascii=False), now(), bid))
-        layer = "batch"
-    else:
-        ov = {}
-        if bid:
-            cur = DB.q("SELECT overrides FROM batches WHERE id=?", (bid,), one=True)
-            ov = json.loads(cur["overrides"]) if cur and cur.get("overrides") else {}
-        if k in ov and bid:
-            ov[k] = v
-            DB.x("UPDATE batches SET overrides=?, updated_at=? WHERE id=?",
-                 (json.dumps(ov, ensure_ascii=False), now(), bid))
-            layer = "batch"
+    with DB.lock, DB.conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if scope == "task" and ids:
+            qs = ",".join("?" * len(ids))
+            c.execute(f"UPDATE tasks SET overrides=json_set(COALESCE(overrides,'{{}}'), {updates}) "
+                      f"WHERE id IN ({qs})", (*json_args, *ids))
+            layer = "task"
         else:
-            DB.set_settings({k: v})
-            layer = "global"
-    effective = v if layer == "task" else core.effective_settings(bid, None).get(k)
-    return {"ok": True, "layer": layer, "effective": effective}
+            row = c.execute("SELECT overrides FROM batches WHERE id=?", (bid,)).fetchone() if bid else None
+            overrides = json.loads(row["overrides"] or "{}") if row else {}
+            # 已经覆盖了任一尺寸字段时，整组写入同一批次，避免影响其他批次的尺寸。
+            overridden_keys = size_keys | {"ratio"} if size_patch else patch.keys()
+            if bid and (scope == "batch" or overrides.keys() & overridden_keys):
+                c.execute(f"UPDATE batches SET overrides=json_set(COALESCE(overrides,'{{}}'), {updates}), "
+                          "updated_at=? WHERE id=?", (*json_args, now(), bid))
+                layer = "batch"
+            else:
+                c.executemany("INSERT INTO settings(key,value) VALUES(?,?) "
+                              "ON CONFLICT(key) DO UPDATE SET value=excluded.value", encoded)
+    effective = patch if layer == "task" else core.effective_settings(bid, None)
+    values = {key: effective.get(key) for key in patch}
+    return {"ok": True, "layer": layer, "effective": values if size_patch else values[k]}
 
 
 @app.post("/api/config/reset")
@@ -2192,7 +2205,7 @@ def import_prompts(r: ImportReq):
     second_pass = r.secondPass if r.secondPass is not None else (True if r.outputEdge else None)
     native_edge = round(r.nativeEdge / 8) * 8 if r.nativeEdge else None
     if r.outputEdge and native_edge and (not second_pass or native_edge >= r.outputEdge):
-        raise HTTPException(422, "固定 2K／4K 输出时，自定义原生尺寸需要开启二采且小于输出长边")
+        raise HTTPException(422, "固定输出长边时，自定义原生尺寸需要开启二采且小于输出长边")
     rows = parse_prompts(r.text)
     for x in rows:
         if r.ratioMode not in ("source", "random"):
@@ -2611,7 +2624,7 @@ def scope(batch: int = 0, ids: str = ""):
     id_list = [int(x) for x in ids.split(",") if x.strip().isdigit()]
     if id_list:
         qs = ",".join("?" * len(id_list))
-        tasks = DB.q(f"SELECT t.id,t.name,t.overrides,t.locked,b.overrides AS batch_overrides "
+        tasks = DB.q(f"SELECT t.id,t.name,t.ratio,t.overrides,t.locked,b.overrides AS batch_overrides "
                      f"FROM tasks t LEFT JOIN batches b ON b.id=t.batch_id WHERE t.id IN ({qs})", tuple(id_list))
     effs = []
     for t in tasks:
@@ -2629,9 +2642,10 @@ def scope(batch: int = 0, ids: str = ""):
     # 尺寸预览统一由后端计算，避免检查和冻结用两套公式给出不同结果
     plan = {}
     try:
-        bw, bh, fw, fh = core.plan_output_size(base, str(base.get("ratio") or "2:3"))
-        fw, fh = core.pass_final_size(base, fw, fh)
-        plan = {"bw": bw, "bh": bh, "fw": fw, "fh": fh}
+        ratio = tasks[0]["ratio"] if tasks else base.get("ratio")
+        bw, bh, stage_w, stage_h = core.plan_output_size(base, ratio or "2:3")
+        fw, fh = core.pass_final_size(base, stage_w, stage_h)
+        plan = {"bw": bw, "bh": bh, "stageW": stage_w, "stageH": stage_h, "fw": fw, "fh": fh}
     except ValueError as exc:
         plan = {"error": str(exc)}
     return {"global": g, "batch": bo,

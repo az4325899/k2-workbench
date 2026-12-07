@@ -85,7 +85,8 @@ def build_workflow(snap: dict, prompt: str, neg: str, seed: int, w: int, h: int,
 
     head = ["8", 0]
     if up > 1:
-        if snap.get("importOutputEdge") or snap.get("importNativeEdge"):
+        manual_size = (int(snap.get("outW") or 0) >= 64 and int(snap.get("outH") or 0) >= 64)
+        if manual_size or snap.get("importOutputEdge") or snap.get("importNativeEdge"):
             g["12"] = {"class_type": "LatentUpscale", "inputs": {
                 "samples": ["7", 0], "upscale_method": "nearest-exact",
                 "width": fw, "height": fh, "crop": "disabled"}}

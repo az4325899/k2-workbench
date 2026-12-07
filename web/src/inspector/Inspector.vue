@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // 属性检查器：模型感知参数控件 / 可搜索采样器 / LoRA 栈 / 三层作用域
 import { computed, onMounted, ref, watch } from 'vue'
+import Icon from '../components/Icon.vue'
 import Seg from '../components/Seg.vue'
 import ParamField from '../components/ParamField.vue'
 import RangeField from '../components/RangeField.vue'
@@ -9,7 +10,7 @@ import LoraStack from './LoraStack.vue'
 import LoraGroups from './LoraGroups.vue'
 import WorkflowPanel from '../components/WorkflowPanel.vue'
 import { S, writeSetting, say, loadScope } from '../stores/useApp'
-import { api } from '../api'
+import { api, type OutputSizePatch } from '../api'
 
 defineProps<{ taskRepair?: boolean }>()
 
@@ -68,7 +69,9 @@ function setScope(v: string) {
     say('在任务中心勾选任务，再打开参数修正')
     return
   }
+  if (v === S.scope) return
   S.scope = v as any
+  S.scopeData = null
   loadScope()
 }
 const put = (k: string, v: any) => writeSetting(k, v)
@@ -174,7 +177,7 @@ function localPlan() {
   const capP = Number(eff('upPassMax') || 4096)
   const finish = (s2w: number, s2h: number, bw: number, bh: number, capped: boolean, manual: boolean) => {
     const [fw, fh] = grow(s2w, s2h)
-    return { fw, fh, bw, bh, up, direct, passes: upPassesNow.value,
+    return { fw, fh, bw, bh, stageW: s2w, stageH: s2h, up, direct, passes: upPassesNow.value,
              mp: (fw * fh) / 1e6, capped, manual, blocked: Math.max(fw, fh) > capP, capP,
              serverError: '' }
   }
@@ -205,6 +208,8 @@ const plan = computed(() => {
       ...local,
       bw: sp.bw ?? local.bw,
       bh: sp.bh ?? local.bh,
+      stageW: sp.stageW ?? local.stageW,
+      stageH: sp.stageH ?? local.stageH,
       fw: sp.fw,
       fh: sp.fh,
       mp: (sp.fw * sp.fh) / 1e6,
@@ -215,10 +220,46 @@ const plan = computed(() => {
   return { ...local, serverError: sp.error || '' }
 })
 
+const sizeW = computed(() => outW.value >= 64 ? outW.value : plan.value.stageW)
+const sizeH = computed(() => outH.value >= 64 ? outH.value : plan.value.stageH)
+const sizeSaving = ref(false)
+const ratioLocked = ref(localStorage.getItem('ks_outputRatioLock') === '1')
+const sizeContext = computed(() => `${S.scope}:${S.batch}:${S.scope === 'task' ? [...S.selTasks].join(',') : ''}`)
+const lockedRatio = ref<number>()
+watch(sizeContext, () => { lockedRatio.value = undefined })
+
+function toggleRatioLock() {
+  ratioLocked.value = !ratioLocked.value
+  localStorage.setItem('ks_outputRatioLock', ratioLocked.value ? '1' : '0')
+  lockedRatio.value = ratioLocked.value ? r8(sizeW.value) / r8(sizeH.value) : undefined
+}
+
+async function saveOutputSize(patch: OutputSizePatch) {
+  if (sizeSaving.value || !S.scopeData) return false
+  const scope = S.scope
+  sizeSaving.value = true
+  try {
+    const r = await api.setOutputSize(patch, { scope, batch: S.batch, ids: [...S.selTasks] })
+    if (!Object.entries(patch).every(([key, value]) => r.effective[key as keyof OutputSizePatch] === value)) {
+      throw new Error('服务端未应用完整尺寸')
+    }
+    if (r.layer === 'global') Object.assign(S.settings, patch)
+    await loadScope()
+    if (r.layer === 'batch' && scope === 'global') say('尺寸已写入当前批次的覆盖参数')
+    return true
+  } catch (e) {
+    say('写入尺寸失败：' + (e as Error).message)
+    return false
+  } finally {
+    sizeSaving.value = false
+  }
+}
+
 async function pickRatio(o: { v: string; w: number; h: number }) {
-  await put('ratio', o.v)
-  await put('outW', o.w)
-  await put('outH', o.h)
+  const context = sizeContext.value
+  if (await saveOutputSize({ outW: o.w, outH: o.h, ratio: o.v }) && ratioLocked.value && context === sizeContext.value) {
+    lockedRatio.value = o.w / o.h
+  }
 }
 const RATIO_PRESETS: [string, number][] = [
   ['1:1', 1], ['4:5', 0.8], ['2:3', 2 / 3], ['3:4', 0.75], ['16:9', 16 / 9], ['9:16', 9 / 16],
@@ -232,18 +273,29 @@ function ratioLabel(w: number, h: number, fallback: string) {
   const g = gcd(Math.round(w), Math.round(h))
   return `${Math.round(w) / g}:${Math.round(h) / g}`
 }
-async function setOut(which: 'w' | 'h', raw: string) {
-  const n = Math.max(0, Math.round(Number(raw) || 0))
-  await put(which === 'w' ? 'outW' : 'outH', n)
-  // 手填尺寸后比例必须跟着实际画幅，否则记录里会出现 2:3 却是 16:9 的图
-  const nw = which === 'w' ? n : outW.value
-  const nh = which === 'h' ? n : outH.value
-  if (nw >= 64 && nh >= 64) {
-    const label = ratioLabel(nw, nh, ratioNow.value)
-    if (label !== ratioNow.value) await put('ratio', label)
+const alignOutput = (n: number) => Math.max(64, Math.min(4096, r8(n)))
+async function setOut(which: 'w' | 'h', input: HTMLInputElement) {
+  const raw = input.valueAsNumber
+  const fromWidth = which === 'w'
+  if (Number.isFinite(raw) && !sizeSaving.value && S.scopeData) {
+    let edited = alignOutput(raw)
+    let other = alignOutput(fromWidth ? sizeH.value : sizeW.value)
+    if (ratioLocked.value) {
+      lockedRatio.value ??= r8(sizeW.value) / r8(sizeH.value)
+      const multiplier = fromWidth ? 1 / lockedRatio.value : lockedRatio.value
+      const target = r8(edited * multiplier)
+      other = alignOutput(target)
+      if (target !== other) edited = alignOutput(other / multiplier)
+    }
+    const w = fromWidth ? edited : other
+    const h = fromWidth ? other : edited
+    await saveOutputSize({ outW: w, outH: h, ratio: ratioLabel(w, h, ratioNow.value) })
   }
+  input.value = String(fromWidth ? sizeW.value : sizeH.value)
 }
-async function clearOut() { await put('outW', 0); await put('outH', 0) }
+async function clearOut() {
+  if (await saveOutputSize({ outW: 0, outH: 0 })) lockedRatio.value = undefined
+}
 
 
 const KNOWN: Record<string, string> = {
@@ -488,15 +540,22 @@ const draftN = computed(() => S.tasks.filter(t => t.status === 'draft').length)
       <div class="pad">
         <div class="ratios">
           <button v-for="o in RATIOS" :key="o.v" :aria-pressed="outW === o.w && outH === o.h"
-                  @click="pickRatio(o)">{{ o.v }}</button>
+                  :disabled="sizeSaving || !S.scopeData" @click="pickRatio(o)">{{ o.v }}</button>
         </div>
         <div class="whrow">
-          <label>宽<input type="number" :value="outW || plan.bw" min="64" max="4096" step="8"
-                          @change="setOut('w', ($event.target as HTMLInputElement).value)"></label>
-          <span class="x">×</span>
-          <label>高<input type="number" :value="outH || plan.bh" min="64" max="4096" step="8"
-                          @change="setOut('h', ($event.target as HTMLInputElement).value)"></label>
-          <button class="ghost tiny" v-if="outW > 0 || outH > 0" title="改回按比例自动计算" @click="clearOut">自动</button>
+          <label>宽<input type="number" :value="sizeW" min="64" max="4096" step="8"
+                          :readonly="sizeSaving || !S.scopeData" @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
+                          @change="setOut('w', $event.target as HTMLInputElement)"></label>
+          <button type="button" class="ratio-lock" aria-label="锁定宽高比" :aria-pressed="ratioLocked"
+                  :title="ratioLocked ? '已锁定宽高比，点击解锁' : '锁定宽高比，修改一边时联动另一边'"
+                  :disabled="sizeSaving || !S.scopeData" @click="toggleRatioLock">
+            <Icon :n="ratioLocked ? 'lock' : 'unlock'" :s="15" />
+          </button>
+          <label>高<input type="number" :value="sizeH" min="64" max="4096" step="8"
+                          :readonly="sizeSaving || !S.scopeData" @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
+                          @change="setOut('h', $event.target as HTMLInputElement)"></label>
+          <button type="button" class="ghost tiny" v-if="outW > 0 || outH > 0" title="改回按比例自动计算"
+                  :disabled="sizeSaving || !S.scopeData" @click="clearOut">自动</button>
         </div>
         <div class="segline">
           <span class="parameter-label">出图方式</span>
@@ -692,7 +751,10 @@ section .grp{padding:var(--sp2) var(--studio-gutter) 0;border-top:0;min-height:v
 .whrow{display:flex;align-items:center;gap:var(--sp2);margin-top:var(--sp2)}
 .whrow label{flex:1;min-width:0;display:flex;align-items:center;gap:var(--sp1);font-size:var(--fs-12);white-space:nowrap}
 .whrow input{flex:1;min-width:0;height:var(--studio-control);font-size:var(--fs-12);text-align:right}
-.whrow .x{color:var(--text-group);font-size:var(--fs-12)}
+.ratio-lock{flex:none;display:grid;place-items:center;width:var(--studio-control);height:var(--studio-control);padding:0;
+  background:var(--bg-input);color:var(--text-secondary);box-shadow:none}
+.ratio-lock:hover{background:var(--bg-hover)}
+.ratio-lock[aria-pressed=true]{background:var(--bg-selected);color:var(--text-primary);border-color:var(--border-selected)}
 .segline{display:grid;grid-template-columns:4em minmax(0,1fr);align-items:center;gap:var(--sp2);
   margin-top:var(--sp2);font-size:var(--fs-12)}
 .parameter-label{color:var(--text-secondary);white-space:nowrap}

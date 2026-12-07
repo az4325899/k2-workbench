@@ -32,7 +32,8 @@ export type RunResult = {
 }
 export type Settings = Record<string, any>
 export type ScopeTask = { id: number; name: string; overrides: Settings; locked: string[]; effective: Settings }
-export type OutputPlan = { bw?: number; bh?: number; fw?: number; fh?: number; error?: string }
+export type OutputPlan = { bw?: number; bh?: number; stageW?: number; stageH?: number; fw?: number; fh?: number; error?: string }
+export type OutputSizePatch = { outW: number; outH: number; ratio?: string }
 export type ScopeView = { global: Settings; batch: Settings; tasks: ScopeTask[]; mixed: string[]; effective: Settings; plan?: OutputPlan }
 export type Stat = {
   mode: 'idle' | 'running' | 'paused' | 'stopping' | 'draining'; total: number; done: number; fail: number
@@ -72,6 +73,12 @@ async function j<T>(p: string, body?: any): Promise<T> {
   return d as T
 }
 
+const outputSizeWrites = new Set<Promise<unknown>>()
+async function afterOutputSize<T>(submit: () => Promise<T>): Promise<T> {
+  await Promise.all(outputSizeWrites)
+  return submit()
+}
+
 export const api = {
   boot: () => j<Boot>('/api/bootstrap'),
   tasks: (batch?: number, compact = false, brief = false) => {
@@ -98,8 +105,8 @@ export const api = {
     j<{ items: any[] }>('/api/combo/save', { name, loras, params, kind }),
   compose: (batch: number, prompt: string, neg: string, count: number, ratio = '', scope = 'batch',
             source: any = null, taskIds: number[] = [], front = false) =>
-    j<{ ok: boolean; tasks: number[]; count: number; frozen?: number; appended?: number; front?: boolean; error?: string; warn?: string }>(
-      '/api/compose', { batch, prompt, neg, count, ratio, scope, source: source || {}, taskIds, front }),
+    afterOutputSize(() => j<{ ok: boolean; tasks: number[]; count: number; frozen?: number; appended?: number; front?: boolean; error?: string; warn?: string }>(
+      '/api/compose', { batch, prompt, neg, count, ratio, scope, source: source || {}, taskIds, front })),
   deleteImages: (ids: number[], mode: 'trash' | 'record' | 'purge' = 'trash') =>
     j<{ deleted: number; trashed: number; purged: number; failed: any[] }>('/api/image/delete', { ids, mode }),
   restoreImages: (ids: number[]) => j<{ restored: number; failed: any[] }>('/api/image/restore', { ids }),
@@ -159,6 +166,12 @@ export const api = {
     j<{ ok: boolean; applied: number }>('/api/lora/presets/apply', { id, scope, batch }),
   setParam: (key: string, value: any, opts: { scope?: string; batch?: number; ids?: number[] } = {}) =>
     j<{ layer: string; effective: any }>('/api/param', { key, value, ...opts }),
+  setOutputSize: (patch: OutputSizePatch, opts: { scope: string; batch: number; ids: number[] }) => {
+    const write = j<{ layer: string; effective: OutputSizePatch }>('/api/param', { patch, ...opts })
+      .finally(() => outputSizeWrites.delete(write))
+    outputSizeWrites.add(write)
+    return write
+  },
   configExport: () => j<any>('/api/config/export'),
   updateCheck: () => j<{
     ok: boolean; current: string; latest?: string; newer?: boolean
@@ -195,7 +208,7 @@ export const api = {
   delBatch: (id: number) => j('/api/batch/delete', { id }),
   settings: (patch: Settings) => j('/api/settings', patch),
   run: (batch: number, ids?: number[], mode: 'append' | 'switch' = 'append') =>
-    j<RunResult>('/api/run', { batch, ids, mode }),
+    afterOutputSize(() => j<RunResult>('/api/run', { batch, ids, mode })),
   matrixCreate: (body: { batch: number; promptId: number | null; prompt?: string; axisX: MatrixAxis; axisY: MatrixAxis }) =>
     j<{ ok: boolean; id: number; cells: MatrixCell[]; count: number; error?: string }>('/api/matrix/run', body),
   matrixLatest: (batch: number) => j<{ items: Matrix | null }>(`/api/matrix/latest?batch=${batch}`),
@@ -217,7 +230,8 @@ export const api = {
     j<{ ok: boolean; cancelled: number[]; failed: { id: number; error: string }[]; stoppedDispatch?: boolean; error?: string }>(
       '/api/tasks/cancel', { ids, batch }),
   deleteTasks: (ids: number[], batch?: number) => j<{ ok: boolean; deleted?: number }>('/api/tasks/delete', { ids, batch }),
-  refreeze: (ids: number[], batch?: number) => j<{ ok: boolean; frozen: number; ids: number[] }>('/api/tasks/refreeze', { ids, batch }),
+  refreeze: (ids: number[], batch?: number) =>
+    afterOutputSize(() => j<{ ok: boolean; frozen: number; ids: number[] }>('/api/tasks/refreeze', { ids, batch })),
   updateTask: (id: number, patch: Record<string, any>) => j('/api/tasks/update', { id, ...patch }),
   openPath: (path: string) => j('/api/open', { path }),
   caps: (force = 0) => j<{ samplers: string[]; schedulers: string[]; samplers_advanced: string[]; schedulers_advanced: string[]; stale: boolean; fetched_at: number }>('/api/capabilities?force=' + force),

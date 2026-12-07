@@ -84,7 +84,9 @@ async function doImport() {
       const schema = await fetch('/openapi.json', { cache: 'no-store' })
       if (!schema.ok) throw new Error('无法确认批量导入设置是否受支持')
       const fields = (await schema.json()).components?.schemas?.ImportReq?.properties
-      if (!fields?.cfg || !fields?.outputEdge || !fields?.negAll) {
+      const outputChoices = fields?.outputEdge?.anyOf?.find((item: { enum?: number[] }) => item.enum)?.enum
+      if (!fields?.cfg || !fields?.outputEdge || !fields?.negAll
+          || (outputEdge.value !== '' && !outputChoices?.includes(outputEdge.value))) {
         say('当前 Studio 后端尚未加载新版导入设置，请重启 Studio 后再导入。')
         return
       }
@@ -139,67 +141,70 @@ async function pickFile(e: Event) {
         <label class="file">选择文件<input type="file" accept=".txt,.md,.csv,.json" @change="pickFile" /></label>
         <button class="ghost" @click="S.drawer = ''"><Icon n="x" /></button>
       </header>
-      <p class="target" aria-live="polite">
-        <template v-if="targetName">导入目标 <strong>{{ targetName }}</strong><span v-if="!targetAvailable">（批次已删除）</span></template>
-        <template v-else>请先选择用于创作的批次，再打开导入。</template>
-      </p>
-      <textarea v-model="text" class="mono" rows="14"
-                placeholder="粘贴 GPT 生成的结构化提示词；支持 001 · 名字 / 正向提示词 / 反向提示词 / 建议比例，也支持 markdown 与中英标签"></textarea>
-      <div class="opts">
-        <div><label class="lbl">统一前缀</label><input v-model="pre" placeholder="masterpiece, very aesthetic" /></div>
-        <div><label class="lbl">统一后缀</label><input v-model="postSuffix" placeholder="best quality" /></div>
-        <div><label class="lbl">查找替换</label>
-          <div class="row"><input v-model="rf" placeholder="原文" /><input v-model="rt" placeholder="替换为" /></div>
-        </div>
-        <div><label class="lbl">每条张数</label><input v-model.number="multi" type="number" min="1" max="8" /></div>
-        <div>
-          <label class="lbl" for="import-cfg">CFG（仅本次导入）</label>
-          <input id="import-cfg" v-model.number="cfg" type="number" min="0" max="20" step="any"
-                 placeholder="留空沿用批次设置" aria-describedby="import-cfg-hint" :aria-invalid="cfgInvalid" />
-          <small id="import-cfg-hint" class="hint cfg-hint">{{ cfgInvalid ? '请输入 0–20 之间的数值' : '主采样 CFG 大于 1.01 时才会使用负面提示词' }}</small>
-        </div>
-        <div>
-          <label class="lbl" for="import-second">二次采样</label>
-          <select id="import-second" v-model="secondPass">
-            <option value="inherit">沿用批次设置</option>
-            <option value="on">二次采样 · 放大后重绘（更慢）</option>
-            <option value="off">单次直出 · 不放大、不重绘</option>
-          </select>
-          <small v-if="secondWarn" class="hint cfg-hint warn" role="alert">{{ secondWarn }}</small>
-        </div>
-        <div>
-          <label class="lbl" for="import-native">原生分辨率 · 首采长边</label>
-          <input id="import-native" v-model.number="nativeEdge" type="number" min="256" max="4096" step="8"
-                 :disabled="directPreset" :placeholder="directPreset ? '首采即最终输出' : '留空自动推导，例如 1280'"
-                 :aria-invalid="!!sizeError" />
-          <small v-if="sizeError" class="hint cfg-hint" role="alert">{{ sizeError }}</small>
-        </div>
-        <div>
-          <label class="lbl" for="import-ratio">画幅比例</label>
-          <select id="import-ratio" v-model="ratioMode">
-            <option value="source">沿用导入条目比例</option>
-            <option value="random">每张独立随机</option>
-            <option v-for="ratio in ratios" :key="ratio" :value="ratio">{{ ratio }}</option>
-          </select>
-        </div>
-        <div>
-          <label class="lbl" for="import-output">最终输出</label>
-          <select id="import-output" v-model="outputEdge">
-            <option value="">沿用现有放大规则</option>
-            <option :value="1024">1K · 长边 1024 px</option>
-            <option :value="2560">2K · 长边 2560 px</option>
-            <option :value="3840">4K · 长边 3840 px</option>
-          </select>
-          <div class="quick">
-            <button type="button" class="ghost tiny" :class="{ on: outputEdge === 1024 && secondPass === 'off' }"
-                    @click="quick1k">1K 快速直出</button>
-            <span class="hint">长边 1024 · 单次采样 · 最快</span>
+      <div class="drawer-body">
+        <p class="target" aria-live="polite">
+          <template v-if="targetName">导入目标 <strong>{{ targetName }}</strong><span v-if="!targetAvailable">（批次已删除）</span></template>
+          <template v-else>请先选择用于创作的批次，再打开导入。</template>
+        </p>
+        <textarea v-model="text" class="mono" rows="14"
+                  placeholder="粘贴 GPT 生成的结构化提示词；支持 001 · 名字 / 正向提示词 / 反向提示词 / 建议比例，也支持 markdown 与中英标签"></textarea>
+        <div class="opts">
+          <div><label class="lbl">统一前缀</label><input v-model="pre" placeholder="masterpiece, very aesthetic" /></div>
+          <div><label class="lbl">统一后缀</label><input v-model="postSuffix" placeholder="best quality" /></div>
+          <div><label class="lbl">查找替换</label>
+            <div class="row"><input v-model="rf" placeholder="原文" /><input v-model="rt" placeholder="替换为" /></div>
           </div>
+          <div><label class="lbl">每条张数</label><input v-model.number="multi" type="number" min="1" max="8" /></div>
+          <div>
+            <label class="lbl" for="import-cfg">CFG（仅本次导入）</label>
+            <input id="import-cfg" v-model.number="cfg" type="number" min="0" max="20" step="any"
+                   placeholder="留空沿用批次设置" aria-describedby="import-cfg-hint" :aria-invalid="cfgInvalid" />
+            <small id="import-cfg-hint" class="hint cfg-hint">{{ cfgInvalid ? '请输入 0–20 之间的数值' : '主采样 CFG 大于 1.01 时才会使用负面提示词' }}</small>
+          </div>
+          <div>
+            <label class="lbl" for="import-second">二次采样</label>
+            <select id="import-second" v-model="secondPass">
+              <option value="inherit">沿用批次设置</option>
+              <option value="on">二次采样 · 放大后重绘（更慢）</option>
+              <option value="off">单次直出 · 不放大、不重绘</option>
+            </select>
+            <small v-if="secondWarn" class="hint cfg-hint warn" role="alert">{{ secondWarn }}</small>
+          </div>
+          <div>
+            <label class="lbl" for="import-native">原生分辨率 · 首采长边</label>
+            <input id="import-native" v-model.number="nativeEdge" type="number" min="256" max="4096" step="8"
+                   :disabled="directPreset" :placeholder="directPreset ? '首采即最终输出' : '留空自动推导，例如 1280'"
+                   :aria-invalid="!!sizeError" />
+            <small v-if="sizeError" class="hint cfg-hint" role="alert">{{ sizeError }}</small>
+          </div>
+          <div>
+            <label class="lbl" for="import-ratio">画幅比例</label>
+            <select id="import-ratio" v-model="ratioMode">
+              <option value="source">沿用导入条目比例</option>
+              <option value="random">每张独立随机</option>
+              <option v-for="ratio in ratios" :key="ratio" :value="ratio">{{ ratio }}</option>
+            </select>
+          </div>
+          <div>
+            <label class="lbl" for="import-output">最终输出</label>
+            <select id="import-output" v-model="outputEdge">
+              <option value="">沿用现有放大规则</option>
+              <option :value="1024">1K · 长边 1024 px</option>
+              <option :value="2560">2K · 长边 2560 px</option>
+              <option :value="3072">3K · 长边 3072 px</option>
+              <option :value="3840">4K · 长边 3840 px</option>
+            </select>
+            <div class="quick">
+              <button type="button" class="ghost tiny" :class="{ on: outputEdge === 1024 && secondPass === 'off' }"
+                      @click="quick1k">1K 快速直出</button>
+              <span class="hint">长边 1024 · 单次采样 · 最快</span>
+            </div>
+          </div>
+          <div style="grid-column:1/-1"><label class="lbl">通用反向提示词</label>
+            <textarea v-model="negAll" rows="2" placeholder="这批里没写反向的条目都用它（留空则用系统默认）"></textarea>
+          </div>
+          <label class="keepdup"><input v-model="keepDup" type="checkbox" /> 保留重复条目（源文件里有相同内容也全部导入）</label>
         </div>
-        <div style="grid-column:1/-1"><label class="lbl">通用反向提示词</label>
-          <textarea v-model="negAll" rows="2" placeholder="这批里没写反向的条目都用它（留空则用系统默认）"></textarea>
-        </div>
-        <label class="keepdup"><input v-model="keepDup" type="checkbox" /> 保留重复条目（源文件里有相同内容也全部导入）</label>
       </div>
       <footer>
         <span class="mono hint">导入自动去重；条目编号支持到 5 位</span>
@@ -215,11 +220,14 @@ async function pickFile(e: Event) {
 .dups{margin-top:8px;padding:8px;background:var(--bg-input);border-radius:var(--r-sm);max-height:140px;overflow:auto}
 .dups .k{font-size:var(--fs-10-5);color:var(--text-group);margin-bottom:4px}
 .dup{font-size:var(--fs-10-5);color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.mask{position:fixed;inset:0;background:rgba(6,6,7,.72);z-index:50;display:flex;align-items:center;justify-content:center}
+.mask{position:fixed;inset:0;background:rgba(6,6,7,.72);z-index:70;display:flex;align-items:center;justify-content:center}
 .drawer{width:min(960px,92vw);max-height:86vh;background:var(--bg-surface);border:1px solid var(--border-default);
-  border-radius:var(--r-lg);display:flex;flex-direction:column;overflow:auto;box-shadow:0 24px 64px #000b,var(--highlight-top)}
-.drawer > *{flex-shrink:0}
-.drawer > textarea{height:clamp(96px,22vh,220px)}
+  border-radius:var(--r-lg);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 24px 64px #000b,var(--highlight-top)}
+.drawer > header,.drawer > footer{flex:none}
+.drawer-body{min-height:0;display:flex;flex-direction:column;overflow:auto}
+.drawer-body > *{flex:none}
+.drawer-body > textarea{height:clamp(96px,22vh,220px)}
+@media (max-height:760px){.drawer-body > textarea{height:110px}}
 header{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--border-subtle)}
 header b{font-size:var(--fs-13)}
 .target{margin:10px 14px 0;font-size:var(--fs-12);color:var(--text-secondary);overflow-wrap:anywhere}

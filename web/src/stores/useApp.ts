@@ -160,8 +160,9 @@ export function pullState(): Promise<boolean> {
 export async function loadScope() {
   const request = ++scopeRequest
   const batch = S.batch
+  const ids = S.scope === 'task' ? [...S.selTasks] : []
   try {
-    const data = await api.scope(batch, [...S.selTasks])
+    const data = await api.scope(batch, ids)
     if (request === scopeRequest && batch === S.batch) S.scopeData = data
   } catch {
     if (request === scopeRequest && batch === S.batch) S.scopeData = null

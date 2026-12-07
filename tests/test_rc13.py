@@ -182,6 +182,52 @@ def test_set_param_writes_effective_layer(env):
     assert json.loads(db.q("SELECT overrides FROM batches WHERE id=?", (bid,), one=True)["overrides"])["sampler"] == "heun"
 
 
+@pytest.mark.parametrize("edge,second_pass,ratio,native_edge,expected", [
+    (1024, False, "2:3", None, (680, 1024)),
+    (3072, False, "2:3", None, (2048, 3072)),
+    (3072, True, "16:9", 1280, (3072, 1728)),
+])
+def test_fixed_import_size_reaches_frozen_workflow(env, edge, second_pass, ratio, native_edge, expected):
+    from fastapi.testclient import TestClient
+
+    db, _ = env
+    db.set_settings({"loraMode": "none", "outW": 1536, "outH": 1536})
+    bid = app_mod.new_batch({"name": "fixed size"})["id"]
+    response = TestClient(app_mod.app).post("/api/import", json={
+        "batch": bid, "text": "001 · test\nPOSITIVE PROMPT\nphoto\n", "outputEdge": edge,
+        "secondPass": second_pass, "ratioMode": ratio, "nativeEdge": native_edge,
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["added"] == 1
+    assert core.freeze_batch(bid)["frozen"] == 1
+    snap = json.loads(db.q("SELECT snapshot FROM tasks WHERE batch_id=?", (bid,), one=True)["snapshot"])
+    assert (snap["fw"], snap["fh"]) == expected
+    graph = snap["workflow"]
+    assert sum(node["class_type"] == "KSampler" for node in graph.values()) == 1 + second_pass
+    if second_pass:
+        assert (snap["bw"], snap["bh"]) == (1280, 720)
+        assert graph["12"]["class_type"] == "LatentUpscale"
+    target = graph["12" if second_pass else "6"]["inputs"]
+    assert (target["width"], target["height"]) == expected
+
+
+def test_size_patch_keeps_the_pair_in_the_same_scope(env):
+    from fastapi.testclient import TestClient
+
+    db, _ = env
+    bid = app_mod.new_batch({"name": "size overrides"})["id"]
+    db.set_settings({"outW": 1536, "outH": 1536})
+    db.x("UPDATE batches SET overrides=? WHERE id=?", (json.dumps({"outH": 1920, "steps": 10}), bid))
+    client = TestClient(app_mod.app)
+    wanted = {"outW": 2560, "outH": 1440, "ratio": "16:9"}
+    response = client.post("/api/param", json={"scope": "global", "batch": bid, "patch": wanted})
+    assert response.json() == {"ok": True, "layer": "batch", "effective": wanted}
+    assert client.post("/api/param", json={"batch": bid, "patch": {"outW": 800}}).status_code == 400
+    result = app_mod.scope(bid)
+    assert (result["global"]["outW"], result["global"]["outH"]) == (1536, 1536)
+    assert result["batch"] == {**wanted, "steps": 10}
+
+
 def test_delete_tasks_guard(env):
     """可删未执行任务；运行中的任务拒绝删除。"""
     from fastapi.testclient import TestClient

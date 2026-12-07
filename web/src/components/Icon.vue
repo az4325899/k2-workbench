@@ -24,6 +24,8 @@ const paths: Record<string, string> = {
   tag: 'M4 4h9l7 7-7 7H4zM8 9h.01',
   library: 'M4 4h5v16H4zM11 4h4v16h-4zM17 6l3 12',
   filter: 'M3 5h18l-7 8v6l-4 2v-8z',
+  lock: 'M5 11h14v10H5zM8 11V7a4 4 0 0 1 8 0v4M12 15v2',
+  unlock: 'M5 11h14v10H5zM8 11V7a4 4 0 0 1 7.5-2M12 15v2',
 }
 defineProps<{ n: string; s?: number }>()
 </script>
