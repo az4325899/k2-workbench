@@ -917,21 +917,27 @@ const ratioOpts = computed(() => {
           <button class="ghost" @click="dismissLocation">关闭定位</button>
         </div>
         <!-- 瀑布流 -->
-        <div v-if="layout === 'masonry'" class="mason" :style="{ columnCount: cols, columnGap: gap + 'px' }">
+        <div v-if="layout === 'masonry'" class="mason" :style="{ columnCount: cols, columnGap: gap + 'px', '--card-gap': gap + 'px' }">
           <figure v-for="im in rows" :key="im.id" :data-gid="im.id" class="card"
                   :class="{ sel: sel.has(im.id), cur: im.id === S.detailId }"
                   @mouseenter="hoverId = im.id" @mouseleave="hoverId = 0" @click="onCardClick(im, $event)"
                   @dblclick="onCardDoubleClick(im, $event)" @contextmenu="openCtx(im, $event)">
             <button class="pick" :class="{ on: sel.has(im.id) }" :aria-pressed="sel.has(im.id)"
-                    title="选择作品（Shift 选择连续区间）" @click.stop="toggleSel(im, $event)" @dblclick.stop>{{ sel.has(im.id) ? '✓' : '' }}</button>
-            <span v-if="im.rating" class="rstars">{{ '★'.repeat(im.rating) }}</span>
-            <img :src="`/api/thumb?id=${im.id}`" :width="im.w || undefined" :height="im.h || undefined" loading="lazy" alt="" :style="{ marginBottom: gap + 'px' }" />
+                    title="选择作品（Shift 选择连续区间）" @click.stop="toggleSel(im, $event)" @dblclick.stop>
+              <Icon v-if="sel.has(im.id)" n="check" :s="16" aria-hidden="true" />
+            </button>
+            <span v-if="im.rating" class="rating-badge mono" role="img" :aria-label="`${im.rating} 星`">
+              <Icon n="star" :s="12" aria-hidden="true" />{{ im.rating }}
+            </span>
+            <img :src="`/api/thumb?id=${im.id}`" :width="im.w || undefined" :height="im.h || undefined" loading="lazy" alt="" />
 
             <div class="ratebar" @click.stop @dblclick.stop>
               <button v-for="n in 5" :key="n" class="ghost st" :class="{ on: (im.rating || 0) >= n }"
-                      :disabled="updating.has(im.id)" :title="`${n} 星`" @click="rate(im, n)">★</button>
-              <button class="ghost st x" :disabled="updating.has(im.id)" title="清除评分" @click="rate(im, 0)">×</button>
-              <button class="ghost st" :class="{ on: im.fav }" :disabled="updating.has(im.id)"
+                      :disabled="updating.has(im.id)" :title="`${n} 星`" :aria-label="`${n} 星`"
+                      :aria-pressed="im.rating === n" @click="rate(im, n)"><Icon n="star" :s="13" aria-hidden="true" /></button>
+              <button class="ghost st x" :disabled="updating.has(im.id)" title="清除评分"
+                      @click="rate(im, 0)"><Icon n="x" :s="12" aria-hidden="true" /></button>
+              <button class="ghost st favorite" :class="{ on: im.fav }" :disabled="updating.has(im.id)"
                       :title="im.fav ? '取消收藏' : '收藏'" :aria-pressed="!!im.fav" @click="fav(im)"><Icon n="heart" :s="13" /></button>
             </div>
           </figure>
@@ -944,20 +950,25 @@ const ratioOpts = computed(() => {
                   @mouseenter="hoverId = im.id" @mouseleave="hoverId = 0" @click="onCardClick(im, $event)"
                   @dblclick="onCardDoubleClick(im, $event)" @contextmenu="openCtx(im, $event)">
             <button class="pick" :class="{ on: sel.has(im.id) }" :aria-pressed="sel.has(im.id)"
-                    title="选择作品（Shift 选择连续区间）" @click.stop="toggleSel(im, $event)" @dblclick.stop>{{ sel.has(im.id) ? '✓' : '' }}</button>
-            <span v-if="im.rating" class="rstars">{{ '★'.repeat(im.rating) }}</span>
+                    title="选择作品（Shift 选择连续区间）" @click.stop="toggleSel(im, $event)" @dblclick.stop>
+              <Icon v-if="sel.has(im.id)" n="check" :s="16" aria-hidden="true" />
+            </button>
+            <span v-if="im.rating" class="rating-badge mono" role="img" :aria-label="`${im.rating} 星`">
+              <Icon n="star" :s="12" aria-hidden="true" />{{ im.rating }}
+            </span>
             <img :src="`/api/thumb?id=${im.id}`" :width="im.w || undefined" :height="im.h || undefined" loading="lazy" alt="" />
             <div class="ov">
               <span class="mono">#{{ String(im.task_id).padStart(3, '0') }}</span>
               <span class="mono dim">{{ im.w }}×{{ im.h }}</span>
-              <div class="grow"></div>
-              <button class="ghost st" :class="{ on: im.fav }" :disabled="updating.has(im.id)"
-                      :title="im.fav ? '取消收藏' : '收藏'" :aria-pressed="!!im.fav" @click.stop="fav(im)" @dblclick.stop><Icon n="heart" :s="13" /></button>
             </div>
             <div class="ratebar" @click.stop @dblclick.stop>
               <button v-for="n in 5" :key="n" class="ghost st" :class="{ on: n <= (im.rating || 0) }"
-                      :disabled="updating.has(im.id)" :title="`${n} 星`" @click="rate(im, n)">★</button>
-              <button class="ghost st x" :disabled="updating.has(im.id)" title="清除评分" @click="rate(im, 0)">×</button>
+                      :disabled="updating.has(im.id)" :title="`${n} 星`" :aria-label="`${n} 星`"
+                      :aria-pressed="im.rating === n" @click="rate(im, n)"><Icon n="star" :s="13" aria-hidden="true" /></button>
+              <button class="ghost st x" :disabled="updating.has(im.id)" title="清除评分"
+                      @click="rate(im, 0)"><Icon n="x" :s="12" aria-hidden="true" /></button>
+              <button class="ghost st favorite" :class="{ on: im.fav }" :disabled="updating.has(im.id)"
+                      :title="im.fav ? '取消收藏' : '收藏'" :aria-pressed="!!im.fav" @click="fav(im)"><Icon n="heart" :s="13" /></button>
             </div>
           </figure>
         </div>
@@ -1170,32 +1181,41 @@ const ratioOpts = computed(() => {
 .gstage{flex:1;min-width:0;padding:14px 16px 28px}
 .grid{display:grid;align-items:start}
 .mason{column-gap:10px}
-.mason .card{break-inside:avoid;margin:0 0 0}
-.card{margin:0;position:relative;cursor:zoom-in;background:var(--bg-surface);
-  box-shadow:inset 0 0 0 1px rgba(255,255,255,.07);transition:box-shadow var(--dur) var(--ease)}
+.mason .card{break-inside:avoid;margin-bottom:var(--card-gap)}
+.card{margin:0;position:relative;isolation:isolate;cursor:zoom-in;background:var(--bg-surface);
+  --photo-chip:#1a1a1d;--photo-text:#f6f4f0;--photo-border:#ffffff3d;--photo-star:#efd19a}
 .card img{width:100%;height:auto;display:block}
 .card.crop img{aspect-ratio:3/4;object-fit:cover}
-.card:hover{box-shadow:inset 0 0 0 1px var(--border-selected)}
-.card.sel{box-shadow:inset 0 0 0 2px var(--accent)}
-.card.cur{outline:1px solid var(--border-selected);outline-offset:-1px}
-.card .pick{position:absolute;left:6px;top:6px;width:16px;height:16px;padding:0;font-size:var(--fs-11);line-height:1;
-  border-radius:3px;background:#000000a0;border:1px solid rgba(255,255,255,.25);color:var(--accent);z-index:2;
-  opacity:0;transition:opacity var(--dur) var(--ease)}
-.card:hover .pick,.pick.on,.pick:focus-visible{opacity:1}
-.card .ov{position:absolute;left:0;right:0;top:0;display:flex;align-items:center;gap:6px;padding:4px 6px;
-  font-size:var(--fs-10);color:#ddd;background:linear-gradient(rgba(0,0,0,.62),transparent);opacity:0;
+.card::after{content:'';position:absolute;inset:0;z-index:1;pointer-events:none;
+  box-shadow:inset 0 0 0 1px #ffffff1a;transition:box-shadow var(--dur) var(--ease)}
+.card:hover::after{box-shadow:inset 0 0 0 1px #ffffff80}
+.card.cur::after{box-shadow:inset 0 0 0 1px #202124,inset 0 0 0 2px #f6f4f0}
+.card.sel::after{box-shadow:inset 0 0 0 1px #202124,inset 0 0 0 4px #f6f4f0,inset 0 0 0 5px #202124}
+.card .pick,.rating-badge{position:absolute;top:7px;z-index:2;display:inline-flex;align-items:center;justify-content:center;
+  min-height:22px;color:var(--photo-text);background:var(--photo-chip);border:1px solid var(--photo-border);
+  border-radius:4px;box-shadow:0 1px 3px #0005}
+.card .pick{left:7px;width:22px;padding:0;opacity:0;transition:opacity var(--dur) var(--ease)}
+.card:hover .pick,.card .pick.on,.card .pick:focus-visible{opacity:1}
+.card .pick:hover{border-color:var(--photo-text)}
+.card .pick.on{background:var(--photo-text);color:var(--photo-chip);border-color:var(--photo-chip)}
+.card .pick.on :deep(svg){stroke-width:2.5}
+.rating-badge{right:7px;gap:4px;padding:0 6px;font-size:var(--fs-11);font-weight:600;line-height:1;pointer-events:none}
+.rating-badge :deep(svg){color:var(--photo-star);fill:currentColor}
+.card .ov{position:absolute;inset:0 0 auto;display:flex;align-items:center;gap:6px;padding:10px 44px 9px 35px;
+  font-size:var(--fs-10);color:var(--photo-text);background:linear-gradient(#000b,transparent);opacity:0;
+  overflow:hidden;white-space:nowrap;pointer-events:none;transition:opacity var(--dur) var(--ease)}
+.card:hover .ov,.card:focus-within .ov{opacity:1}
+.card .ov .dim{color:#ddd}
+.ratebar{position:absolute;left:50%;bottom:6px;z-index:2;display:flex;align-items:center;gap:1px;
+  width:max-content;max-width:calc(100% - 12px);padding:2px;border:1px solid var(--photo-border);border-radius:5px;
+  background:var(--photo-chip);box-shadow:0 1px 3px #0005;transform:translateX(-50%);opacity:0;pointer-events:none;
   transition:opacity var(--dur) var(--ease)}
-.card:hover .ov,.ov:focus-within{opacity:1}
-.card .ov .dim{color:#9aa0aa}
-.card .ov .st{color:#bbb}
-.card .ov .st.on{color:var(--accent)}
-.ratebar{position:absolute;left:0;right:0;bottom:0;display:flex;justify-content:center;gap:0;
-  padding:14px 4px 3px;background:linear-gradient(transparent,rgba(0,0,0,.7));opacity:0;
-  transition:opacity var(--dur) var(--ease)}
-.card:hover .ratebar,.ratebar:focus-within{opacity:1}
-.st{font-size:var(--fs-11);padding:0 1px;color:#9AA0AA;background:transparent;border:0;box-shadow:none;line-height:1}
-.st.on{color:var(--accent)}
-.st.x{font-size:var(--fs-10);color:var(--text-group)}
+.card:hover .ratebar,.ratebar:focus-within{opacity:1;pointer-events:auto}
+.ratebar .st{display:grid;place-items:center;width:22px;height:20px;min-width:0;padding:0;flex:0 1 22px;
+  color:var(--photo-text);background:transparent;border:0;box-shadow:none;border-radius:3px}
+.ratebar .st:hover,.ratebar .st:focus-visible{background:#ffffff24}
+.ratebar .st.on{color:var(--photo-star)}
+.ratebar .st.on :deep(svg){fill:currentColor}
 .morebar,.locatebar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;color:var(--text-secondary);font-size:var(--fs-12)}
 .morebar{justify-content:center;padding:14px}
 .locatebar{margin-bottom:10px}
