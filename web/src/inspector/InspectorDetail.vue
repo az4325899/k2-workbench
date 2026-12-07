@@ -9,6 +9,7 @@ import PromptModal from '../components/PromptModal.vue'
 const props = defineProps<{ embedded?: boolean; reviewFolder?: ReviewFolder }>()
 const emit = defineEmits<{ review: [image: ReviewMark] }>()
 const reviewing = ref(false)
+const savingPreset = ref(false)
 const d = ref<any>(null)
 const showRaw = ref(false)
 const msg = ref('')
@@ -96,20 +97,27 @@ function exportWf() {
   a.href = URL.createObjectURL(blob); a.download = `workflow_${S.detailId}.json`; a.click()
   URL.revokeObjectURL(a.href)
 }
-async function savePreset(kind: 'lora' | 'full' = 'lora') {
+async function savePreset(kind: 'lora' | 'full') {
+  const imageId = d.value?.image?.id
+  if (savingPreset.value || !imageId || imageId !== S.detailId) return
+  const items = loras.value.map(l => ({ name: l.name, weight: l.weight, clipWeight: l.clipWeight ?? 0 }))
+  if (!items.length && kind === 'lora') return say('该作品没有 LoRA 组合')
+  savingPreset.value = true
   try {
-    // 从作品自身快照取真实 LoRA 组合与参数，绝不用全局配置冒充
-    const name = kind === 'full'
-      ? `作品${S.detailId} 完整配置`
-      : `作品${S.detailId} LoRA组合`
-    const real = (loras.value || []).map((l: any) => ({
-      name: l.name, weight: l.weight, clipWeight: l.clipWeight ?? 0,
-    }))
-    if (!real.length && kind === 'lora') return say('该作品没有 LoRA 组合')
-    const params = kind === 'full' ? { ...pr.value } : {}
-    await api.saveCombo(name, real, params, kind)
-    say(kind === 'full' ? '已保存完整生成配置为预设' : '已保存真实 LoRA 组合为预设')
-  } catch (e: any) { say('保存失败：' + e.message) }
+    if (kind === 'lora') {
+      const name = `作品${imageId} LoRA组合`
+      const { items: presets } = await api.loraPresets()
+      const same = presets.some(preset => preset.name === name && preset.items?.length === items.length
+        && items.every((item, i) => preset.items[i].name === item.name
+          && preset.items[i].weight === (item.weight ?? 1) && preset.items[i].clipWeight === item.clipWeight))
+      if (!same) await api.loraPresetSave({ name, items })
+      say(`「${name}」可在「LoRA 挂载管理 → LoRA 组预设」中应用`)
+    } else {
+      await api.saveCombo(`作品${imageId} 完整配置`, items, { ...pr.value }, 'full')
+      say('已保存完整生成配置为预设')
+    }
+  } catch (error) { say('保存失败：' + (error as Error).message) }
+  finally { savingPreset.value = false }
 }
 function editPromptWith(t0: string) {
   const t = prompt('编辑提示词后生成新任务', t0)
@@ -246,8 +254,8 @@ ${p.value.negative || ''}`)
         </div>
         <div class="acts" style="margin-top:6px">
           <button @click="editPrompt">编辑提示词生成</button>
-          <button @click="savePreset('lora')">存为 LoRA 预设</button>
-          <button @click="savePreset('full')">存为完整配置</button>
+          <button :disabled="savingPreset" @click="savePreset('lora')">存为 LoRA 组预设</button>
+          <button :disabled="savingPreset" @click="savePreset('full')">存为完整配置</button>
           <button @click="exportWf">导出工作流</button>
           <button @click="openFile()">打开文件位置</button>
           <button v-if="reviewFolder" @click="openFile(true)">打开原图位置</button>
