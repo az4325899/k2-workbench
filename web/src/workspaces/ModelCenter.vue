@@ -141,7 +141,7 @@ const shownOnline = computed(() => online.value.filter(m => {
   return true
 }))
 
-/* ---------------- 分页 + 下滑自动加载 ---------------- */
+/* ---------------- 手动分页 ---------------- */
 const PAGE = 24
 const page = ref(1)
 const jumpTo = ref<number | string>('')
@@ -154,35 +154,22 @@ const pageList = computed(() => {
   return [...set].sort((a, b) => a - b)
 })
 watch([onlyInstalled, onlyFavOnline], () => { page.value = 1 })
-/** 只在最后一页、且还有下一页游标时自动续拉；拉到新数据后自动跟到新页 */
-async function maybeLoadMore() {
-  if (page.value !== pageCount.value) return
-  if (loading.value || loadingMore.value || moreError.value || !cursor.value) return
-  const before = pageCount.value
-  await search(false)
-  if (pageCount.value > before) {
-    page.value = before + 1
-    scrollListTop()
-  }
-}
-function onListScroll() {
-  const el = onlineList.value
-  if (!el) return
-  if (el.scrollTop + el.clientHeight >= el.scrollHeight - 420) maybeLoadMore()
-}
-function scrollListTop() {
-  nextTick(() => { if (onlineList.value) onlineList.value.scrollTop = 0 })
-}
 async function goPage(n: number) {
   const target = Math.max(1, Math.floor(Number(n) || 1))
-  // 目标页还没加载：顺次补拉，最多补 5 页，避免一次点太远等太久
-  let guard = 0
-  while (pageCount.value < target && cursor.value && !moreError.value && guard < 5) {
+  if (target === page.value || loading.value || loadingMore.value) return
+  const request = onlineRequest
+  const installed = onlyInstalled.value, favorite = onlyFavOnline.value
+  // 目标页尚未加载时，按游标顺次补拉；重新点击「下一页」可重试失败的请求。
+  for (let i = 0; i < 5 && pageCount.value < target && cursor.value; i++) {
     await search(false)
-    guard++
+    if (request !== onlineRequest || tab.value !== 'online'
+        || installed !== onlyInstalled.value || favorite !== onlyFavOnline.value || moreError.value) return
   }
-  page.value = Math.min(target, pageCount.value)
-  scrollListTop()
+  const next = Math.min(target, pageCount.value)
+  if (next === page.value) return
+  page.value = next
+  await nextTick()
+  if (onlineList.value) onlineList.value.scrollTop = 0
 }
 
 function toggleFavOnline(id: number) {
@@ -676,8 +663,7 @@ onUnmounted(() => {
           <button class="ghost" :class="{ on: onlyFavOnline }" @click="onlyFavOnline = !onlyFavOnline">收藏</button>
         </div>
 
-        <div ref="onlineList" class="grid scroll" :class="viewMode" :style="gridStyle"
-             @scroll.passive="onListScroll">
+        <div ref="onlineList" class="grid scroll" :class="viewMode" :style="gridStyle">
           <figure v-for="m in pagedOnline" :key="m.id" class="civcard" @click="openModel(m)"
                   @mouseenter="prefetchModel(m)" @mouseleave="cancelPrefetch">
             <div class="cover">
@@ -705,25 +691,24 @@ onUnmounted(() => {
 
         <div class="pager" role="group" aria-label="翻页">
           <span class="mono dim">{{ shownOnline.length }} 个 · 第 {{ page }}/{{ pageCount }} 页</span>
-          <button class="ghost tiny" :disabled="page <= 1" @click="goPage(page - 1)">上一页</button>
+          <button class="ghost tiny" :disabled="loading || loadingMore || page <= 1" @click="goPage(page - 1)">上一页</button>
           <template v-for="(p, i) in pageList" :key="p">
             <span v-if="i && p - pageList[i - 1] > 1" class="mono dim">…</span>
-            <button class="ghost tiny" :class="{ on: p === page }" @click="goPage(p)">{{ p }}</button>
+            <button class="ghost tiny" :class="{ on: p === page }" :aria-current="p === page ? 'page' : undefined"
+                    :disabled="loading || loadingMore" @click="goPage(p)">{{ p }}</button>
           </template>
-          <button class="ghost tiny" :disabled="page >= pageCount && !cursor" @click="goPage(page + 1)">
-            {{ page >= pageCount && cursor ? (loadingMore ? '加载中…' : '加载更多') : '下一页' }}
-          </button>
+          <button class="ghost tiny" :disabled="loading || loadingMore || (page >= pageCount && !cursor)"
+                  @click="goPage(page + 1)">下一页</button>
           <span class="grow"></span>
           <span v-if="loadingMore" class="mono dim">正在加载更多…</span>
           <span v-else-if="moreError" role="alert" class="mono" style="color:var(--warning)">
             加载失败（{{ moreError }}）
           </span>
-          <span v-else-if="cursor" class="mono dim">下滑自动加载更多</span>
           <label class="mono dim">跳到
-            <input v-model="jumpTo" type="number" min="1" class="jumpin"
+            <input v-model="jumpTo" type="number" min="1" class="jumpin" :disabled="loading || loadingMore"
                    @keydown.enter="goPage(Number(jumpTo)); jumpTo = ''" />
             页
-            <button class="ghost tiny" @click="goPage(Number(jumpTo)); jumpTo = ''">前往</button>
+            <button class="ghost tiny" :disabled="loading || loadingMore" @click="goPage(Number(jumpTo)); jumpTo = ''">前往</button>
           </label>
         </div>
       </div>
