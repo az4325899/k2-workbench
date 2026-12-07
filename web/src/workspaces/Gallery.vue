@@ -96,33 +96,34 @@ let offset = 0
 let timer: number | undefined
 let restoreInitialScroll = true
 let autoTimer: number | undefined
-let lastDone = -1
 let pollTimer: number | undefined
-let seenTotal = -1
-let autoReady = false
-/** 统一的重载入口：停在首屏才自动重载，翻页中只提示 */
+let pendingTotal: number | undefined
+let polling = false
+const autoLoading = ref(false)
 function scheduleAutoReload() {
-  clearTimeout(autoTimer)
+  if (autoTimer !== undefined || pendingTotal === undefined || loading.value || loadingMore.value
+      || autoLoading.value || viewerIdx.value >= 0) return
   autoTimer = window.setTimeout(() => {
-    if (offset <= PAGE) void load()
-    else say('有新作品完成，点「刷新」加载')
+    autoTimer = undefined
+    void refreshLoaded()
   }, 800)
 }
-/** 出图完成时自动刷新列表：调度器统计每几秒更新一次，只在完成数增加时重载 */
-watch(() => Number(S.stat?.done || 0), n => {
-  if (lastDone < 0 || n <= lastDone) { lastDone = n; return }
-  lastDone = n
-  scheduleAutoReload()
-}, { immediate: true })
-/** 双保险：直接查作品总数的轻量轮询，避免统计口径不同步时漏刷新 */
+watch([loading, loadingMore, viewerIdx], scheduleAutoReload)
+watch(() => Number(S.stat?.done || 0), (n, prev) => {
+  if (n > prev) void pollTotal()
+})
+/** 用当前筛选条件探测实际落库数量，避免只跟随工作台当前批次的完成数。 */
 async function pollTotal() {
-  if (document.hidden || loading.value) return
+  if (document.hidden || loading.value || polling || autoLoading.value) return
+  const request = revision
+  polling = true
   try {
     const r = await api.images(f.batch, { ...query(0), limit: 1 })
-    if (!autoReady) { autoReady = true; seenTotal = r.total; return }
-    if (r.total > seenTotal) { seenTotal = r.total; scheduleAutoReload() }
-    else if (r.total < seenTotal) seenTotal = r.total
-  } catch { /* 网络抖动忽略，下轮再试 */ }
+    if (request !== revision) return
+    pendingTotal = r.total !== total.value ? r.total : undefined
+    scheduleAutoReload()
+  } catch { /* 下次轮询会重新核对总数 */ }
+  finally { polling = false }
 }
 onUnmounted(() => clearTimeout(autoTimer))
 onUnmounted(() => window.clearInterval(pollTimer))
@@ -155,6 +156,7 @@ function query(offset: number) {
 function clearSelection() { sel.clear(); lastPick.value = 0 }
 function prepareReload() {
   revision++
+  pendingTotal = undefined
   loading.value = true
   loadingMore.value = false
   loadError.value = ''
@@ -181,12 +183,43 @@ async function appendPage(request: number) {
   focus.value = Math.max(0, rows.value.findIndex(im => im.id === currentId))
 }
 
+/** 按当前排序补齐已经加载的范围，保留选择和滚动容器。 */
+async function refreshLoaded() {
+  if (pendingTotal === undefined || loading.value || loadingMore.value || viewerIdx.value >= 0) return
+  const request = revision
+  const wanted = Math.max(PAGE, offset + Math.max(0, pendingTotal - total.value))
+  pendingTotal = undefined
+  autoLoading.value = true
+  try {
+    const fresh: ImageRow[] = []
+    let result
+    do {
+      const remaining = Math.min(1000, wanted - fresh.length)
+      const next = await api.images(f.batch, { ...query(fresh.length), limit: remaining })
+      if (request !== revision || (result && result.total !== next.total)) return
+      if (viewerIdx.value >= 0) { pendingTotal = next.total; return }
+      result = next
+      fresh.push(...next.items)
+    } while (result.has_more && result.items.length && fresh.length < wanted)
+    const currentId = rows.value[focus.value]?.id ?? locateId.value
+    pageRows.value = fresh
+    total.value = result.total
+    offset = fresh.length
+    hasMore.value = !!result.has_more
+    focus.value = Math.max(0, rows.value.findIndex(im => im.id === currentId))
+  } catch { /* 保留已加载的作品，下次轮询再试 */ }
+  finally {
+    autoLoading.value = false
+    scheduleAutoReload()
+  }
+}
+
 async function load(reset = true) {
   if (reset) {
     clearTimeout(timer)
     prepareReload()
   } else {
-    if (!hasMore.value || loading.value || loadingMore.value) return
+    if (!hasMore.value || loading.value || loadingMore.value || autoLoading.value) return
     loadingMore.value = true
     moreError.value = ''
   }
@@ -223,8 +256,8 @@ watch(() => f.batch, () => {
 }, { flush: 'sync' })
 
 /* 预加载哨兵位于画廊滚动容器内。每批结束后重新观察，覆盖内容不足一屏的情况。 */
-watch([stageEl, moreEl, loading, loadingMore, moreError, viewerIdx], ([stage, target, busy, adding, error, viewer], _, cleanup) => {
-  if (!stage || !target || busy || adding || error || viewer >= 0) return
+watch([stageEl, moreEl, loading, loadingMore, autoLoading, moreError, viewerIdx], ([stage, target, busy, adding, updating, error, viewer], _, cleanup) => {
+  if (!stage || !target || busy || adding || updating || error || viewer >= 0) return
   const observer = new IntersectionObserver(entries => {
     if (entries.some(entry => entry.isIntersecting)) void load(false)
   }, { root: stage, rootMargin: `0px 0px ${PRELOAD_MARGIN}px 0px` })
@@ -669,8 +702,8 @@ function toggleDetail() {
 }
 
 onMounted(() => {
-  void pollTotal()
   pollTimer = window.setInterval(pollTotal, 8000)
+  document.addEventListener('visibilitychange', pollTotal)
   const ro = new ResizeObserver(() => { if (stageEl.value) stageW.value = stageEl.value.clientWidth })
   if (stageEl.value) { stageW.value = stageEl.value.clientWidth; ro.observe(stageEl.value) }
   window.addEventListener('keydown', onKeyDown)
@@ -702,6 +735,7 @@ onUnmounted(() => {
   facetsRevision++
   locateRevision++
   unsubScroll?.()
+  document.removeEventListener('visibilitychange', pollTotal)
   clearTimeout(timer)
 })
 
