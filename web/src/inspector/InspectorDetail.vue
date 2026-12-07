@@ -86,7 +86,7 @@ function toggleFav() {
   return review({ fav: next }, next ? '已收藏作品' : '已取消收藏')
 }
 async function openFile() {
-  try { await api.openPath(d.value?.image?.path); } catch (e: any) { say('打开失败：' + e.message) }
+  try { await api.revealFile(d.value?.image?.path || '') } catch (e: any) { say('打开失败：' + e.message) }
 }
 function exportWf() {
   const blob = new Blob([JSON.stringify(d.value?.workflow || {}, null, 2)], { type: 'application/json' })

@@ -135,6 +135,33 @@ def test_review_backfill_and_retry_preserve_history(env):
     assert liked.read_bytes() == b"edited externally" and Path(first_source).read_bytes() == original
 
 
+def test_open_file_location_opens_folder_and_selects_image(env, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    _, out = env
+    folder = out / "作品 目录,测试"
+    folder.mkdir()
+    image = folder / "原图 01.png"
+    Image.new("RGB", (4, 4)).save(image)
+    opened = []
+    commands = []
+    monkeypatch.setattr(app_mod.os, "startfile", opened.append, raising=False)
+    monkeypatch.setattr(app_mod.subprocess, "Popen", lambda command, **_: commands.append(command))
+    client = TestClient(app_mod.app)
+
+    assert client.post("/api/open", json={"path": str(folder), "selectFile": str(image)}).status_code == 200
+    if os.name == "nt":
+        assert commands[0].endswith(f' /select,"{image.resolve()}"')
+        assert not opened
+    else:
+        assert opened == [str(folder.resolve())]
+    assert client.post("/api/open", json={"path": str(out), "selectFile": str(image)}).status_code == 400
+    assert client.post("/api/open", json={"path": str(folder), "selectFile": str(folder / "missing.png")}).status_code == 200
+    assert opened[-1] == str(folder.resolve())
+    assert client.post("/api/open", json={"path": str(image)}).status_code == 200
+    assert opened[-1] == str(image.resolve())
+
+
 def test_config_export_import_roundtrip(env):
     db, out = env
     db.set_settings({"cfg": 1.4, "steps": 6})

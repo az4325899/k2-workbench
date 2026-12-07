@@ -546,7 +546,7 @@ function copyTaskId(im: ImageRow) {
 }
 async function openFile(im: ImageRow) {
   ctx.value = null
-  try { await api.openPath(im.path); say('已请求打开文件位置') } catch (e: any) { say('打开失败：' + e.message) }
+  try { await api.revealFile(im.path || ''); say('已请求打开所在文件夹') } catch (e: any) { say('打开失败：' + e.message) }
 }
 async function chooseSample(im: ImageRow) {
   ctx.value = null

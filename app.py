@@ -15,6 +15,7 @@ import re
 import random
 import queue
 import stat
+import subprocess
 import tempfile
 import threading
 import time
@@ -3379,6 +3380,18 @@ def save_notes(p: dict):
 @app.post("/api/open")
 def open_path(p: dict):
     path = _safe(p.get("path") or "")
+    if p.get("selectFile"):
+        selected = _safe(p["selectFile"], must_exist=False)
+        if not os.path.isdir(path) or os.path.normcase(os.path.dirname(selected)) != os.path.normcase(path):
+            raise HTTPException(400, "只能定位所打开目录内的文件")
+        if os.name == "nt" and os.path.isfile(selected):
+            explorer = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "explorer.exe")
+            command = f'{subprocess.list2cmdline([explorer])} /select,"{selected}"'
+            try:
+                subprocess.Popen(command, executable=explorer)
+                return ok()
+            except OSError:
+                pass
     os.startfile(path)  # noqa: 本机，仅白名单目录
     return ok()
 

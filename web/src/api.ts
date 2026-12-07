@@ -237,6 +237,11 @@ export const api = {
     afterOutputSize(() => j<{ ok: boolean; frozen: number; ids: number[] }>('/api/tasks/refreeze', { ids, batch })),
   updateTask: (id: number, patch: Record<string, any>) => j('/api/tasks/update', { id, ...patch }),
   openPath: (path: string) => j('/api/open', { path }),
+  revealFile: async (path: string) => {
+    const separator = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'))
+    if (separator < 0 || separator === path.length - 1) throw new Error('作品缺少可定位的文件路径')
+    return j('/api/open', { path: path.slice(0, separator + 1), selectFile: path })
+  },
   caps: (force = 0) => j<{ samplers: string[]; schedulers: string[]; samplers_advanced: string[]; schedulers_advanced: string[]; stale: boolean; fetched_at: number }>('/api/capabilities?force=' + force),
   copyBatch: (id: number) => j<{ id: number; tasks: number }>('/api/batch/copy', { id }),
   archiveBatch: (ids: number[], archived = true) => j('/api/batch/archive', { ids, archived }),
