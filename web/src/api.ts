@@ -34,6 +34,8 @@ export type Settings = Record<string, any>
 export type ScopeTask = { id: number; name: string; overrides: Settings; locked: string[]; effective: Settings }
 export type OutputPlan = { bw?: number; bh?: number; stageW?: number; stageH?: number; fw?: number; fh?: number; error?: string }
 export type OutputSizePatch = { outW: number; outH: number; ratio?: string }
+export type ReviewMark = { id: number; rating: number; fav: number }
+export type ReviewArchive = { root: string; copied: number; removed: number; failed: number; errors: string[] }
 export type ScopeView = { global: Settings; batch: Settings; tasks: ScopeTask[]; mixed: string[]; effective: Settings; plan?: OutputPlan }
 export type Stat = {
   mode: 'idle' | 'running' | 'paused' | 'stopping' | 'draining'; total: number; done: number; fail: number
@@ -100,7 +102,8 @@ export const api = {
     j<{ ok: boolean; task: number; batch: number; target: number }>(
       '/api/image/upscale', { id, target, batch }),
   rateMany: (ids: number[], patch: { rating?: number; fav?: boolean }) =>
-    j<{ count: number }>('/api/images/rate', { ids, ...patch }),
+    j<{ count: number; archive?: ReviewArchive | null }>('/api/images/rate', { ids, ...patch }),
+  reviewFolders: () => j<{ count: number; archive: ReviewArchive }>('/api/images/review-folders', {}),
   saveCombo: (name: string, loras: any[] = [], params: any = {}, kind = 'lora') =>
     j<{ items: any[] }>('/api/combo/save', { name, loras, params, kind }),
   compose: (batch: number, prompt: string, neg: string, count: number, ratio = '', scope = 'batch',
@@ -220,7 +223,7 @@ export const api = {
   stop: (interrupt = false, mode?: 'dispatch' | 'current' | 'pending') =>
     j<{ ok?: boolean; note?: string; error?: string }>('/api/stop', { interrupt, ...(mode ? { mode } : {}) }),
   rate: (id: number, patch: { rating?: number; fav?: boolean }) =>
-    j<{ image: { rating: number; fav: number } }>('/api/image/rate', { id, ...patch }),
+    j<{ image: ReviewMark | null; archive?: ReviewArchive | null }>('/api/image/rate', { id, ...patch }),
   retry: (id: number, batch: number) => j<RunResult>('/api/task/retry', { id, batch }),
   resave: (id: number, batch?: number) => j<{ ok: boolean; saved: number; error?: string }>('/api/task/resave', { id, batch }),
   resaveBatch: (batch: number) => j<{ ok: boolean; saved: number; total: number }>('/api/resave_batch', { batch }),

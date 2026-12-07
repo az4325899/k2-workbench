@@ -74,6 +74,67 @@ def test_bulk_rate_and_sort(env):
     assert [x["id"] for x in r3["items"]] == [b]
 
 
+def test_rating_and_like_archive_original_png(env):
+    from fastapi.testclient import TestClient
+    from PIL.PngImagePlugin import PngInfo
+
+    db, out = env
+    _, _, iid = _seed_image(db, out)
+    source = Path(db.q("SELECT path FROM images WHERE id=?", (iid,), one=True)["path"])
+    meta = PngInfo()
+    meta.add_itxt("workflow", '{"nodes":[{"type":"KSampler"}]}')
+    Image.new("RGB", (64, 64), (12, 34, 56)).save(source, pnginfo=meta)
+    original = source.read_bytes()
+    client = TestClient(app_mod.app)
+    patch = {"id": iid, "rating": 4, "fav": True}
+    res = client.post("/api/image/rate", json=patch).json()
+    root = out / "作品分类"
+    assert res["archive"]["copied"] == 2
+    four, liked = next((root / "4星").glob("*.png")), next((root / "喜欢").glob("*.png"))
+    assert four.read_bytes() == liked.read_bytes() == original
+    assert client.post("/api/image/rate", json=patch).json()["archive"]["copied"] == 0
+    unrelated = four.parent / "manual.png"
+    unrelated.write_bytes(original)
+    result = client.post("/api/images/rate", json={"ids": [iid, iid], "rating": 5}).json()
+    assert (result["count"], result["archive"]["copied"], result["archive"]["removed"]) == (1, 1, 1)
+    assert not four.exists() and liked.exists() and unrelated.read_bytes() == original
+    five = next((root / "5星").glob("*.png"))
+    result = client.post("/api/image/rate", json={"id": iid, "fav": False}).json()
+    assert result["archive"]["removed"] == 1 and not liked.exists()
+    assert five.read_bytes() == original
+    client.post("/api/images/rate", json={"ids": [iid], "rating": 0})
+    assert not five.exists() and source.read_bytes() == original
+
+
+def test_review_backfill_and_retry_preserve_history(env):
+    from fastapi.testclient import TestClient
+
+    db, out = env
+    _, _, first = _seed_image(db, out)
+    _, _, second = _seed_image(db, out)
+    first_source = db.q("SELECT path FROM images WHERE id=?", (first,), one=True)["path"]
+    second_source = db.q("SELECT path FROM images WHERE id=?", (second,), one=True)["path"]
+    db.x("UPDATE images SET rating=2, fav=1 WHERE id=?", (first,))
+    db.x("UPDATE images SET path=? WHERE id=?", (str(out / "missing.png"), second))
+    client = TestClient(app_mod.app)
+    result = client.post("/api/image/rate", json={"id": second, "rating": 2}).json()
+    assert result["image"]["rating"] == 2 and result["archive"]["failed"] == 1
+    db.x("UPDATE images SET path=? WHERE id=?", (second_source, second))
+    root = out / "作品分类"
+    result = client.post("/api/images/review-folders").json()
+    assert result["count"] == 2 and result["archive"]["copied"] == 3 and not result["archive"]["failed"]
+    rated = list((root / "2星").glob("*.png"))
+    assert len(rated) == 2
+    original = Path(first_source).read_bytes()
+    liked = next((root / "喜欢").glob("*.png"))
+    assert liked.read_bytes() == original
+    assert client.post("/api/images/review-folders").json()["archive"]["copied"] == 0
+    liked.write_bytes(b"edited externally")
+    result = client.post("/api/image/rate", json={"id": first, "fav": False}).json()
+    assert result["archive"]["failed"] == 1 and result["image"]["fav"] == 0
+    assert liked.read_bytes() == b"edited externally" and Path(first_source).read_bytes() == original
+
+
 def test_config_export_import_roundtrip(env):
     db, out = env
     db.set_settings({"cfg": 1.4, "steps": 6})

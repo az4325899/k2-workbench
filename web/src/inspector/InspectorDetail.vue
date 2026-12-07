@@ -2,11 +2,13 @@
 // 作品详情：完整提示词 + 实际参数 + 二次创作动作（只读历史，改动生成新任务）
 import { computed, onMounted, ref, watch } from 'vue'
 import Icon from '../components/Icon.vue'
-import { S, say, refresh } from '../stores/useApp'
-import { api } from '../api'
+import { S, say, sayReview, refresh } from '../stores/useApp'
+import { api, type ReviewMark } from '../api'
 import PromptModal from '../components/PromptModal.vue'
 
 const props = defineProps<{ embedded?: boolean }>()
+const emit = defineEmits<{ review: [image: ReviewMark] }>()
+const reviewing = ref(false)
 const d = ref<any>(null)
 const showRaw = ref(false)
 const msg = ref('')
@@ -63,17 +65,25 @@ async function regen(same: boolean) {
     await refresh()
   } catch (e: any) { say('创建失败：' + e.message) }
 }
-async function rate(n: number) {
-  await api.rate(S.detailId, { rating: n })
-  if (d.value) d.value.image.rating = n
-  await refresh()
-  say(`已评为 ${n} 星`)
+async function review(patch: { rating?: number; fav?: boolean }, message: string) {
+  if (reviewing.value || d.value?.image?.id !== S.detailId) return
+  reviewing.value = true
+  try {
+    const { image, archive } = await api.rate(S.detailId, patch)
+    if (!image) throw new Error('作品不存在')
+    if (d.value?.image?.id === image.id) Object.assign(d.value.image, image)
+    emit('review', image)
+    sayReview(message, archive)
+    await refresh()
+  } catch (e: any) { say('更新作品标记失败：' + e.message) }
+  finally { reviewing.value = false }
 }
-async function toggleFav() {
-  const next = !(d.value?.image?.fav)
-  await api.rate(S.detailId, { fav: next })
-  if (d.value) d.value.image.fav = next ? 1 : 0
-  await refresh()
+function rate(n: number) {
+  return review({ rating: n }, n ? `已评为 ${n} 星` : '已清除评分')
+}
+function toggleFav() {
+  const next = !d.value?.image?.fav
+  return review({ fav: next }, next ? '已收藏作品' : '已取消收藏')
 }
 async function openFile() {
   try { await api.openPath(d.value?.image?.path); } catch (e: any) { say('打开失败：' + e.message) }
@@ -132,7 +142,8 @@ ${p.value.negative || ''}`)
       <b class="mono">#{{ S.detailId }}</b>
       <span class="mono dim">{{ d?.image?.w }}×{{ d?.image?.h }} · S:{{ d?.image?.seed }}</span>
       <div class="grow"></div>
-      <button class="ghost tiny" :class="{ on: d?.image?.fav }" title="收藏" @click="toggleFav">
+      <button class="ghost tiny" :class="{ on: d?.image?.fav }" :title="d?.image?.fav ? '取消收藏' : '收藏'"
+              :aria-pressed="!!d?.image?.fav" :disabled="reviewing || !d" @click="toggleFav">
         <Icon n="heart" :s="13" />
       </button>
       <button class="ghost tiny" v-if="!props.embedded" @click="S.inspMode = 'config'">返回配置</button>
@@ -143,8 +154,9 @@ ${p.value.negative || ''}`)
     <template v-if="d">
       <!-- 星级 -->
       <div class="stars">
-        <button v-for="n in 5" :key="n" class="ghost star" :class="{ on: n <= star }" @click="rate(n)">★</button>
-        <button class="ghost tiny" @click="rate(0)">清除</button>
+        <button v-for="n in 5" :key="n" class="ghost star" :class="{ on: n <= star }" :aria-label="`${n} 星`"
+                :disabled="reviewing" @click="rate(n)">★</button>
+        <button class="ghost tiny" :disabled="reviewing" @click="rate(0)">清除</button>
         <span class="mono dim">数字键 1–5 评分，0 清除</span>
       </div>
 

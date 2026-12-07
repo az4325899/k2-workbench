@@ -15,6 +15,8 @@ import re
 import random
 import queue
 import stat
+import tempfile
+import threading
 import time
 from typing import Any, Literal, Optional
 
@@ -1564,19 +1566,134 @@ def image_detail(id: int):
     return detail
 
 
+REVIEW_CATEGORIES = tuple(f"{stars}星" for stars in range(1, 6)) + ("喜欢",)
+REVIEW_LOCK = threading.Lock()
+
+
+def _review_dir(parent, name):
+    path = os.path.join(parent, name)
+    if os.path.normcase(os.path.realpath(path)) != os.path.normcase(path):
+        raise OSError(f"分类目录「{name}」指向其他位置")
+    return path
+
+
+def _review_digest(path):
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def _review_copy(source, target, digest):
+    """先复制到同目录的临时文件，再原子落地，任何情况下都不覆盖已有文件。"""
+    if not os.path.lexists(target):
+        with tempfile.NamedTemporaryFile(prefix=".studio-", suffix=".part", dir=os.path.dirname(target), delete=False) as staged:
+            tmp = staged.name
+        try:
+            shutil.copyfile(source, tmp)
+            if _review_digest(tmp) != digest:
+                raise OSError("复制期间原图已变更，请重新同步")
+            try:
+                if os.name == "nt":         # Windows 的 rename 遇到现有目标会失败
+                    os.rename(tmp, target)
+                else:
+                    os.link(tmp, target)
+                return True
+            except FileExistsError:
+                pass
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    if os.path.islink(target) or not os.path.isfile(target) or _review_digest(target) != digest:
+        raise OSError(f"分类中已有同名文件「{os.path.basename(target)}」，已保留")
+    return False
+
+
+def _sync_review_copies(rows, *, create=False):
+    settings_dir = DB.get_settings().get("outDir") or core.DEFAULTS["outDir"]
+    base = os.path.realpath(settings_dir)
+    root = os.path.join(base, "作品分类")
+    result = {"root": root, "copied": 0, "removed": 0, "failed": 0, "errors": []}
+    try:
+        _review_dir(base, "作品分类")
+        if create:
+            os.makedirs(root, exist_ok=True)
+    except OSError as exc:
+        result.update(failed=max(1, len(rows)), errors=[exc.strerror or str(exc)])
+        return result
+
+    for row in rows:
+        try:
+            rating = int(row["rating"] or 0)
+            wanted = {f"{rating}星"} if 1 <= rating <= 5 else set()
+            if row["fav"]:
+                wanted.add("喜欢")
+            if not wanted and not os.path.isdir(root):
+                continue
+            source = os.path.realpath(row["path"]) if row["path"] else ""
+            if not os.path.isfile(source):
+                raise OSError("原图文件不存在")
+            if os.path.normcase(source).startswith(os.path.normcase(root + os.sep)):
+                raise OSError("原图位于分类目录内")
+            digest = _review_digest(source)
+            stem, ext = os.path.splitext(os.path.basename(source))
+            name = f"作品{row['id']}_{core.safe_name(stem, 60)}_{digest[:16]}{ext}"
+            for category in REVIEW_CATEGORIES:
+                if category not in wanted:
+                    continue
+                folder = _review_dir(root, category)
+                os.makedirs(folder, exist_ok=True)
+                if _review_copy(source, os.path.join(folder, name), digest):
+                    result["copied"] += 1
+            # 只移除工作台按作品 ID 和内容指纹命名、且仍与原图逐字节一致的旧成品副本。
+            for category in REVIEW_CATEGORIES:
+                if category in wanted:
+                    continue
+                target = os.path.join(_review_dir(root, category), name)
+                if not os.path.lexists(target):
+                    continue
+                if os.path.islink(target) or not os.path.isfile(target) or _review_digest(target) != digest:
+                    raise OSError(f"旧分类「{category}」的副本已修改，已保留")
+                os.unlink(target)
+                result["removed"] += 1
+        except OSError as exc:
+            result["failed"] += 1
+            if len(result["errors"]) < 5:
+                result["errors"].append(f"作品 #{row['id']}：{exc.strerror or str(exc)}")
+    return result
+
+
+def _rate_and_sync(ids, rating=None, fav=None):
+    encoded_ids = json.dumps(ids)
+    with REVIEW_LOCK:
+        if rating is None and fav is None:
+            rows = DB.q("SELECT id,path,rating,fav FROM images WHERE id IN (SELECT value FROM json_each(?))",
+                        (encoded_ids,))
+            return rows, None
+        with DB.lock, DB.conn() as c:
+            rows = [dict(row) for row in c.execute(
+                "UPDATE images SET rating=COALESCE(?,rating),fav=COALESCE(?,fav) "
+                "WHERE id IN (SELECT value FROM json_each(?)) RETURNING id,path,rating,fav",
+                (rating, fav, encoded_ids))]
+        return rows, _sync_review_copies(rows)
+
+
 @app.post("/api/images/rate")
 def images_rate(p: dict):
     """批量评分 / 收藏：rating 0–5，fav true/false。"""
     ids = [int(x) for x in (p.get("ids") or [])]
     if not ids:
         raise HTTPException(400, "未选择作品")
-    qs = ",".join("?" * len(ids))
-    if "rating" in p:
-        r = max(0, min(5, int(p["rating"])))
-        DB.x(f"UPDATE images SET rating=? WHERE id IN ({qs})", (r, *ids))
-    if "fav" in p:
-        DB.x(f"UPDATE images SET fav=? WHERE id IN ({qs})", (1 if p["fav"] else 0, *ids))
-    return ok(count=len(ids))
+    rating = max(0, min(5, int(p["rating"]))) if "rating" in p else None
+    fav = bool(p["fav"]) if "fav" in p else None
+    rows, archive = _rate_and_sync(ids, rating, fav)
+    return ok(count=len(rows), archive=archive)
+
+
+@app.post("/api/images/review-folders")
+def review_folders():
+    """把已有评分与喜欢补进分类文件夹，同步可重复执行。"""
+    with REVIEW_LOCK:
+        rows = DB.q("SELECT id,path,rating,fav FROM images WHERE rating BETWEEN 1 AND 5 OR fav=1 ORDER BY id")
+        return ok(count=len(rows), archive=_sync_review_copies(rows, create=True))
 
 
 @app.post("/api/image/reuse")
@@ -2946,11 +3063,9 @@ def confirm_recovery(r: ConfirmRecoveryReq):
 # ------------------------------------------------------------------ 作品
 @app.post("/api/image/rate")
 def rate(r: RateReq):
-    if r.rating is not None:
-        DB.x("UPDATE images SET rating=? WHERE id=?", (r.rating, r.id))
-    if r.fav is not None:
-        DB.x("UPDATE images SET fav=? WHERE id=?", (1 if r.fav else 0, r.id))
-    return ok(image=DB.q("SELECT id,rating,fav FROM images WHERE id=?", (r.id,), one=True))
+    rows, archive = _rate_and_sync([r.id], r.rating, r.fav)
+    image = {key: rows[0][key] for key in ("id", "rating", "fav")} if rows else None
+    return ok(image=image, archive=archive)
 
 
 def _gcd(a: int, b: int) -> int:

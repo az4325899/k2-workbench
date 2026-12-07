@@ -1,5 +1,5 @@
 import { reactive } from 'vue'
-import { api, type Batch, type ImageRow, type ScopeView, type Settings, type Stat, type Task } from '../api'
+import { api, type Batch, type ImageRow, type ReviewArchive, type ScopeView, type Settings, type Stat, type Task } from '../api'
 
 const LAST_WS = localStorage.getItem('ks_lastWs')
 const WS_LIST = ['work', 'gallery', 'lora', 'library', 'matrix', 'queue']
@@ -74,6 +74,16 @@ export function sayAction(msg: string, action: string, fn: () => void) {
   toastTimer = window.setTimeout(() => { toast.show = false }, 8000)
 }
 export function dismissToast() { toast.show = false }
+
+export function sayReview(message: string, archive?: ReviewArchive | null) {
+  if (archive?.failed) {
+    say(`${message}，${archive.failed} 项分类同步失败。${archive.errors[0] || ''}`)
+  } else if (archive?.copied) {
+    say(`${message}，已复制 ${archive.copied} 份原图`)
+  } else {
+    say(message)
+  }
+}
 
 export async function boot() {
   S.bootError = ''

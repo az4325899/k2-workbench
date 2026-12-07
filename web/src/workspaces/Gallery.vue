@@ -6,8 +6,8 @@ import Icon from '../components/Icon.vue'
 import Viewer from './Viewer.vue'
 import InspectorDetail from '../inspector/InspectorDetail.vue'
 import ProjectPanel from './ProjectPanel.vue'
-import { S, say, sayAction } from '../stores/useApp'
-import { api, type ImageRow } from '../api'
+import { S, say, sayAction, sayReview } from '../stores/useApp'
+import { api, type ImageRow, type ReviewMark } from '../api'
 import { useDialogFocus } from '../stores/useDialog'
 
 type Layout = 'auto' | 'big' | 'masonry' | 'single'
@@ -329,17 +329,20 @@ function onCardClick(im: ImageRow, e: MouseEvent) {
 }
 const updating = reactive(new Set<number>())
 const detailVersion = ref(0)
+function applyReview(image: ReviewMark) {
+  const current = pageRows.value.find(x => x.id === image.id)
+  if (current) Object.assign(current, image)
+  if (located.value?.id === image.id) Object.assign(located.value, image)
+}
 async function updateRating(im: ImageRow, patch: { rating?: number; fav?: boolean }, success: string, error: string) {
   if (updating.has(im.id)) return
   updating.add(im.id)
   try {
-    const { image } = await api.rate(im.id, patch)
+    const { image, archive } = await api.rate(im.id, patch)
     if (!image) throw new Error('作品不存在')
-    const current = pageRows.value.find(x => x.id === im.id)
-    if (current) Object.assign(current, image)
-    if (located.value?.id === im.id) Object.assign(located.value, image)
+    applyReview(image)
     if (S.detailId === im.id && detailVisible.value) detailVersion.value++
-    say(success)
+    sayReview(success, archive)
   } catch (e: any) {
     say(`${error}：${e.message || '未知错误'}`)
   } finally {
@@ -360,23 +363,39 @@ const selRating = computed(() => {
 })
 const selFavAll = computed(() => sel.size > 0 && [...sel].every(id => !!rows.value.find(r => r.id === id)?.fav))
 
-async function bulkRate(n: number) {
-  if (!sel.size) return
-  const n0 = sel.size
+async function bulkReview(patch: { rating?: number; fav?: boolean }, message: (count: number) => string) {
+  const ids = new Set(sel)
+  if (!ids.size || [...ids].some(id => updating.has(id))) return
+  ids.forEach(id => updating.add(id))
   try {
-    await api.rateMany([...sel], { rating: n })
-    rows.value.forEach(r => { if (sel.has(r.id)) r.rating = n })
-    say(n ? `已把 ${n0} 张评为 ${n} 星` : `已清除 ${n0} 张的星级`)
-  } catch (e: any) { say('评分失败：' + e.message) }
+    const { count, archive } = await api.rateMany([...ids], patch)
+    for (const image of rows.value) {
+      if (!ids.has(image.id)) continue
+      if (patch.rating !== undefined) image.rating = patch.rating
+      if (patch.fav !== undefined) image.fav = Number(patch.fav)
+    }
+    if (ids.has(S.detailId) && detailVisible.value) detailVersion.value++
+    sayReview(message(count), archive)
+  } catch (e: any) { say('更新作品标记失败：' + e.message) }
+  finally { ids.forEach(id => updating.delete(id)) }
 }
-async function bulkFav() {
-  if (!sel.size) return
-  const n0 = sel.size
+function bulkRate(n: number) {
+  return bulkReview({ rating: n }, count => n ? `已把 ${count} 张评为 ${n} 星` : `已清除 ${count} 张的星级`)
+}
+function bulkFav() {
+  return bulkReview({ fav: true }, count => `已收藏 ${count} 张`)
+}
+const reviewOpening = ref(false)
+async function openReviewFolders() {
+  if (reviewOpening.value) return
+  reviewOpening.value = true
   try {
-    await api.rateMany([...sel], { fav: true })
-    rows.value.forEach(r => { if (sel.has(r.id)) r.fav = 1 })
-    say(`已收藏 ${n0} 张`)
-  } catch (e: any) { say('收藏失败：' + e.message) }
+    const { count, archive } = await api.reviewFolders()
+    if (archive.failed) sayReview(`已检查 ${count} 张作品`, archive)
+    await api.openPath(archive.root)
+    if (!archive.failed) sayReview('已打开作品分类文件夹', archive)
+  } catch (e: any) { say('打开分类文件夹失败：' + e.message) }
+  finally { reviewOpening.value = false }
 }
 /** 把选中作品实际挂载过的 LoRA 合并去重，存成一组预设 */
 async function saveSelLoraGroup() {
@@ -835,6 +854,8 @@ const ratioOpts = computed(() => {
       <button class="ghost chipbtn" :disabled="!activeFilters" title="清除全部筛选" @click="clearFilters">
         清除<span v-if="activeFilters" class="mono"> {{ activeFilters }}</span>
       </button>
+      <button class="ghost chipbtn" :disabled="reviewOpening" title="同步已有星级和喜欢的原图，再打开分类目录"
+              @click="openReviewFolders"><Icon n="folder" :s="14" /> {{ reviewOpening ? '同步中…' : '分类文件夹' }}</button>
       <button class="chipbtn" :disabled="loading" @click="load(true)">{{ loading ? '读取中…' : '刷新' }}</button>
     </div>
 
@@ -958,7 +979,7 @@ const ratioOpts = computed(() => {
 
       <aside v-if="detailVisible && S.detailId" class="gdetail" :style="{ width: detailW + 'px' }" @pointerdown.self>
         <div class="dresizer" title="拖动调整详情宽度" @pointerdown="addDetailWidth"></div>
-        <InspectorDetail :key="`${S.detailId}:${detailVersion}`" embedded />
+        <InspectorDetail :key="`${S.detailId}:${detailVersion}`" embedded @review="applyReview" />
       </aside>
       </div>
     </div>
