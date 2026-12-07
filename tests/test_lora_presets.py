@@ -62,6 +62,42 @@ def test_preset_from_image_snapshot(env):
     assert [(x["name"], x["weight"]) for x in r["preset"]["items"]] == [("c.safetensors", 0.5)]
 
 
+def test_import_expands_each_prompt_per_lora_preset(env, monkeypatch):
+    client, db, bid = env
+    presets = [{"id": i, "name": f"组{i}",
+                "items": [{"name": f"{i}.safetensors", "weight": 0.635, "clipWeight": -0.12}]}
+               for i in range(1, 4)]
+    db.set_settings({"loraPresets": presets, "loraMode": "none"})
+    monkeypatch.setattr(core, "lora_lib", lambda: [f"{i}.safetensors" for i in range(1, 4)])
+    monkeypatch.setattr(core, "notes", lambda: {})
+    text = "\n===\n".join(f"{i:03d} · 例图 {i}\nPOSITIVE PROMPT\ncoastal village {i}" for i in range(1, 21))
+    body = {"batch": bid, "text": text, "secondPass": False, "loraPresetIds": [1, 2, 3, 3],
+            "ratioMode": "random", "outputEdge": 1024}
+    preview = client.post("/api/import", json={**body, "dryRun": True}).json()
+    assert (preview["total"], preview["wouldAdd"]) == (20, 60)
+    assert not db.q("SELECT id FROM tasks WHERE batch_id=?", (bid,))
+    assert client.post("/api/import", json=body).json()["added"] == 60
+    db.set_settings({"loraPresets": []})
+    assert core.freeze_batch(bid)["frozen"] == 60
+    tasks = db.q("SELECT * FROM tasks WHERE batch_id=? ORDER BY idx", (bid,))
+    for i in range(0, 60, 3):
+        trio = tasks[i:i + 3]
+        assert len({(task["prompt"], task["seed"], task["ratio"]) for task in trio}) == 1
+        for task, preset in zip(trio, presets):
+            snap = json.loads(task["snapshot"])
+            assert snap["loras"] == preset["items"]
+            assert snap["importLoraPresetName"] == preset["name"]
+            loader = next(n for n in snap["workflow"].values() if n["class_type"] == "LoraLoader")
+            assert loader["inputs"]["strength_model"] == 0.635
+            assert loader["inputs"]["strength_clip"] == -0.12
+    db.set_settings({"loraPresets": presets})
+    assert client.post("/api/import", json=body).json()["added"] == 0
+    assert client.post("/api/import", json={**body, "onDuplicate": "keep", "dryRun": True}).json()["wouldAdd"] == 60
+    assert client.post("/api/import", json={**body, "loraPresetIds": [4]}).status_code == 422
+    with pytest.raises(ValueError, match="1.safetensors"):
+        core.freeze_plan(tasks[0], core.effective_settings(bid, tasks[0]), [], {})
+
+
 def test_preset_rejects_empty(env):
     client, _, _ = env
     r = client.post("/api/lora/presets", json={"name": "空组", "items": []})

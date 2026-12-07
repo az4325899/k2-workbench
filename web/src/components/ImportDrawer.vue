@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import Icon from './Icon.vue'
 import { S, refresh, say, sayAction, openBatchTasks } from '../stores/useApp'
 import { api } from '../api'
@@ -19,6 +19,13 @@ const postSuffix = ref('')
 const rf = ref('')
 const rt = ref('')
 const multi = ref(1)
+const multiInvalid = computed(() => !Number.isInteger(multi.value) || multi.value < 1 || multi.value > 8)
+const loraPresets = ref<{ id: number; name: string; items: unknown[] }[]>([])
+const presetIds = ref<number[]>([])
+const presetError = ref('')
+const presetLoading = ref(true)
+const variantsPerPrompt = computed(() => Math.max(1, presetIds.value.length) * multi.value)
+const preview = ref<{ signature: string; prompts: number; tasks: number }>()
 const cfg = ref<number | ''>('')
 const cfgInvalid = computed(() => cfg.value !== '' && (!Number.isFinite(cfg.value) || cfg.value < 0 || cfg.value > 20))
 const secondPass = ref<'inherit' | 'on' | 'off'>('inherit')
@@ -56,42 +63,61 @@ const busy = ref(false)
 const last = ref<{ added: number; duplicate: number; total: number; mismatch: boolean } | null>(null)
 const duplicates = ref<any[]>([])
 
-async function postImport(text: string, extra: Record<string, any>) {
+async function loadPresets() {
+  presetLoading.value = true
+  presetError.value = ''
+  try { loraPresets.value = (await api.loraPresets()).items }
+  catch { presetError.value = '无法读取 LoRA 组预设' }
+  finally { presetLoading.value = false }
+}
+onMounted(loadPresets)
+
+function importBody() {
+  return {
+    batch: targetId, text: text.value,
+    prefix: pre.value, suffix: postSuffix.value, replaceFrom: rf.value, replaceTo: rt.value,
+    multiplicity: multi.value, loraPresetIds: [...presetIds.value],
+    negAll: negAll.value, onDuplicate: keepDup.value ? 'keep' : 'skip',
+    ...(cfg.value !== '' ? { cfg: cfg.value } : {}),
+    secondPass: secondPass.value === 'inherit' ? null : secondPass.value === 'on',
+    nativeEdge: nativeEdge.value === '' || directPreset.value ? null : nativeEdge.value,
+    outputEdge: outputEdge.value === '' ? null : outputEdge.value,
+    ratioMode: ratioMode.value,
+  }
+}
+const currentPreview = computed(() => preview.value?.signature === JSON.stringify(importBody()) ? preview.value : undefined)
+
+async function postImport(body: ReturnType<typeof importBody>, extra: Record<string, boolean> = {}) {
   const r = await fetch('/api/import', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      batch: targetId, text,
-      prefix: pre.value, suffix: postSuffix.value, replaceFrom: rf.value, replaceTo: rt.value,
-      multiplicity: multi.value, negAll: negAll.value, onDuplicate: keepDup.value ? 'keep' : 'skip',
-      ...(cfg.value !== '' ? { cfg: cfg.value } : {}),
-      secondPass: secondPass.value === 'inherit' ? null : secondPass.value === 'on',
-      nativeEdge: nativeEdge.value === '' || directPreset.value ? null : nativeEdge.value,
-      outputEdge: outputEdge.value === '' ? null : outputEdge.value,
-      ratioMode: ratioMode.value,
-      ...extra,
-    }),
+    body: JSON.stringify({ ...body, ...extra }),
   })
   return { status: r.status, body: await r.json().catch(() => ({})) }
 }
 
-async function doImport() {
-  if (busy.value || !targetAvailable.value || cfgInvalid.value || sizeError.value) return
-  if (!text.value.trim()) { say('先粘贴提示词'); return }
+async function doImport(dryRun = false) {
+  if (busy.value || !targetAvailable.value || cfgInvalid.value || multiInvalid.value || sizeError.value) return
+  const body = importBody()
+  if (!body.text.trim()) { say('先粘贴提示词'); return }
   busy.value = true
   try {
-    if (cfg.value !== '' || secondPass.value !== 'inherit' || nativeEdge.value !== ''
-        || outputEdge.value !== '' || ratioMode.value !== 'source' || negAll.value.trim()) {
+    if (body.cfg !== undefined || body.secondPass !== null || body.nativeEdge !== null
+        || body.outputEdge !== null || body.ratioMode !== 'source' || body.negAll.trim() || body.loraPresetIds.length) {
       const schema = await fetch('/openapi.json', { cache: 'no-store' })
       if (!schema.ok) throw new Error('无法确认批量导入设置是否受支持')
       const fields = (await schema.json()).components?.schemas?.ImportReq?.properties
       const outputChoices = fields?.outputEdge?.anyOf?.find((item: { enum?: number[] }) => item.enum)?.enum
+      if (body.loraPresetIds.length && !fields?.loraPresetIds) {
+        say('当前 Studio 后端尚未加载 LoRA 多组导入，重启后可用。')
+        return
+      }
       if (!fields?.cfg || !fields?.outputEdge || !fields?.negAll
-          || (outputEdge.value !== '' && !outputChoices?.includes(outputEdge.value))) {
+          || (body.outputEdge !== null && !outputChoices?.includes(body.outputEdge))) {
         say('当前 Studio 后端尚未加载新版导入设置，请重启 Studio 后再导入。')
         return
       }
     }
-    let res = await postImport(text.value, {})
+    let res = await postImport(body, { dryRun })
     if (res.status === 409 && res.body?.needConfirm) {
       const b = res.body
       const preview = (b.preview || []).slice(0, 5).map((x: any) => '· ' + x.name).join(' , ')
@@ -99,13 +125,17 @@ async function doImport() {
         + ` 预览：${preview}  —  仍然导入？`
       const okGo = confirm(msg)
       if (!okGo) { busy.value = false; return }
-      res = await postImport(text.value, { confirmMismatch: true })
+      res = await postImport(body, { confirmMismatch: true })
     }
     if (res.status !== 200) {
       say('导入失败，' + (res.body?.error || res.body?.detail || res.status))
       return
     }
     const r = res.body
+    if (dryRun) {
+      preview.value = { signature: JSON.stringify(body), prompts: r.total, tasks: r.wouldAdd }
+      return
+    }
     last.value = r
     const dup = r.duplicate || 0
     duplicates.value = r.duplicates || []
@@ -154,7 +184,22 @@ async function pickFile(e: Event) {
           <div><label class="lbl">查找替换</label>
             <div class="row"><input v-model="rf" placeholder="原文" /><input v-model="rt" placeholder="替换为" /></div>
           </div>
-          <div><label class="lbl">每条张数</label><input v-model.number="multi" type="number" min="1" max="8" /></div>
+          <div><label class="lbl" for="import-multiplicity">{{ presetIds.length ? '每组张数' : '每条张数' }}</label>
+            <input id="import-multiplicity" v-model.number="multi" type="number" min="1" max="8" :aria-invalid="multiInvalid" />
+          </div>
+          <fieldset class="preset-field">
+            <legend>LoRA 组预设</legend>
+            <span v-if="presetLoading" class="hint">正在读取预设…</span>
+            <span v-else-if="presetError" class="hint">{{ presetError }} <button type="button" class="ghost tiny" @click="loadPresets">重试</button></span>
+            <span v-else-if="!loraPresets.length" class="hint">暂无组预设，沿用批次 LoRA 设置</span>
+            <div v-else class="preset-options">
+              <label v-for="preset in loraPresets" :key="preset.id" class="preset-option">
+                <input v-model="presetIds" type="checkbox" :value="preset.id" :disabled="busy" />
+                <span>{{ preset.name }}</span><small class="hint">{{ preset.items.length }} 个</small>
+              </label>
+            </div>
+            <small v-if="loraPresets.length" class="hint">{{ presetIds.length ? `已选 ${presetIds.length} 组 · 每条提示词 ${variantsPerPrompt} 张` : '可多选，每条提示词套用所选的每一组；未选时沿用批次 LoRA 设置' }}</small>
+          </fieldset>
           <div>
             <label class="lbl" for="import-cfg">CFG（仅本次导入）</label>
             <input id="import-cfg" v-model.number="cfg" type="number" min="0" max="20" step="any"
@@ -207,10 +252,13 @@ async function pickFile(e: Event) {
         </div>
       </div>
       <footer>
-        <span class="mono hint">导入自动去重；条目编号支持到 5 位</span>
+        <span v-if="currentPreview" class="mono" role="status">{{ currentPreview.prompts }} 条提示词 · 新增 {{ currentPreview.tasks }} 张</span>
         <div class="grow"></div>
         <button class="ghost" @click="S.drawer = ''">取消</button>
-        <button class="primary" :disabled="busy || !targetAvailable || cfgInvalid || !!sizeError" @click="doImport">{{ busy ? '导入中…' : '确认导入' }}</button>
+        <button class="ghost" :disabled="busy || !targetAvailable || !text.trim() || cfgInvalid || multiInvalid || !!sizeError"
+                @click="doImport(true)">预览张数</button>
+        <button class="primary" :disabled="busy || !targetAvailable || cfgInvalid || multiInvalid || !!sizeError"
+                @click="doImport()">{{ busy ? '处理中…' : '确认导入' }}</button>
       </footer>
     </div>
   </div>
@@ -236,6 +284,13 @@ header b{font-size:var(--fs-13)}
 .file input{display:none}
 textarea{margin:12px 14px;width:auto;resize:vertical;line-height:1.5;font-size:var(--fs-12)}
 .opts{display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:0 14px 12px}
+.preset-field{grid-column:1/-1;min-width:0;margin:0;padding:7px 10px 9px;border:1px solid var(--border-default);border-radius:var(--r-sm)}
+.preset-field legend{padding:0 4px;color:var(--text-secondary);font-size:var(--fs-12)}
+.preset-options{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,215px),1fr));gap:2px 12px;
+  max-height:104px;overflow:auto;margin-bottom:4px}
+.preset-option{display:flex;align-items:center;gap:7px;min-width:0;min-height:24px;font-size:var(--fs-12);cursor:pointer}
+.preset-option span{overflow-wrap:anywhere}
+.preset-option small{flex:none}
 footer{display:flex;align-items:center;gap:10px;padding:10px 14px;border-top:1px solid var(--border-subtle)}
 .hint{color:var(--text-group);font-size:var(--fs-11)}
 .cfg-hint{display:block;margin-top:4px}

@@ -1211,6 +1211,15 @@ def freeze_plan(row: dict, eff: dict, lib: list, nt: dict) -> tuple[dict, str]:
         raise ValueError("；".join(verr))
     seed = int(row.get("seed") or 0) or (int(time.time() * 1000) % 2_000_000_000)
     loras = resolve_loras(eff, seed, int(row.get("idx") or 0), lib, nt)
+    if eff.get("importLoraPresetId") and eff.get("loraMode") == "fixed":
+        requested = [item for item in eff.get("loraFixed") or [] if item.get("on") is not False]
+        active = {item["name"] for item in loras}
+        blocked = [item["name"] for item in requested if item["name"] not in active or item["name"] not in lib]
+        if not requested or blocked:
+            detail = "、".join(blocked) if blocked else "组内没有启用的 LoRA"
+            raise ValueError(f"LoRA 组「{eff.get('importLoraPresetName', '')}」不可用：{detail}（缺失或已禁用）")
+        loras = [{"name": item["name"], "weight": float(item.get("weight", 1)),
+                  "clipWeight": float(item.get("clipWeight") or 0)} for item in requested]
     ratio = row.get("ratio") or "2:3"
     init_image = str(eff.get("initImage") or "")
     if init_image:

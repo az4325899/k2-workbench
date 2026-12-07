@@ -64,6 +64,7 @@ class ImportReq(BaseModel):
     replaceFrom: str = ""
     replaceTo: str = ""
     multiplicity: int = Field(1, ge=1, le=8)
+    loraPresetIds: list[int] = Field(default_factory=list, max_length=60)
     negAll: str = ""
     cfg: float | None = Field(None, ge=0, le=20)
     secondPass: bool | None = None
@@ -2373,45 +2374,60 @@ def import_prompts(r: ImportReq):
             q = q.replace(r.replaceFrom, r.replaceTo)
         x["prompt"] = q
 
-    # 完整去重键：正向 + 反向 + 比例（不再截断 200 字符）
-    def key_of(x):
-        raw = json.dumps([x["prompt"].strip(), (x["neg"] or "").strip(), x["ratio"] or ""], ensure_ascii=False)
-        return hashlib.sha1(raw.encode("utf-8")).hexdigest()
-
-    exist = {}
-    for t in DB.q("SELECT id, prompt, neg, ratio FROM tasks WHERE batch_id=?", (r.batch,)):
-        exist[key_of({"prompt": t["prompt"] or "", "neg": t["neg"] or "", "ratio": t["ratio"] or ""})] = t["id"]
-
-    dup_rows, new_rows = [], []
-    for x in rows:
-        k = key_of(x)
-        if k in exist:
-            dup_rows.append({"name": x["name"], "task": exist[k], "prompt": x["prompt"][:80]})
-        else:
-            exist[k] = None
-            new_rows.append(x)
+    def key_of(prompt, neg, ratio, preset_id):
+        return ((prompt or "").strip(), (neg or "").strip(), ratio or "", preset_id)
 
     segs = len(re.findall(r"(?m)^[=]{3,}$", r.text)) + 1 if r.text.strip() else 0
     mismatch = bool(rows) and segs != len(rows) and segs > 1
-    base = {"total": len(rows), "segments": segs, "mismatch": mismatch,
-            "duplicate": len(dup_rows), "duplicates": dup_rows[:20],
-            "preview": [{"name": x["name"], "ratio": x["ratio"], "prompt": x["prompt"][:80]} for x in rows[:20]]}
-
-    # 仅预览：不写库
-    if getattr(r, "dryRun", False):
-        return {"ok": True, **base, "wouldAdd": len(new_rows)}
-
-    if mismatch and not getattr(r, "confirmMismatch", False):
-        return JSONResponse(status_code=409, content={
-            "error": "解析条数与分隔符数量不一致，请确认后再导入",
-            "needConfirm": True, **base})
-
-    if r.onDuplicate == "keep":
-        new_rows = rows
+    selected = list(dict.fromkeys(r.loraPresetIds))
     with DB.lock, DB.conn() as c:
-        c.execute("BEGIN IMMEDIATE")
+        if not r.dryRun:
+            c.execute("BEGIN IMMEDIATE")
         if not c.execute("SELECT 1 FROM batches WHERE id=?", (r.batch,)).fetchone():
             raise HTTPException(404, "导入目标批次不存在，请重新选择")
+        presets = []
+        if selected:
+            stored = c.execute("SELECT value FROM settings WHERE key='loraPresets'").fetchone()
+            available = {p["id"]: p for p in json.loads(stored["value"]) or []} if stored else {}
+            for pid in selected:
+                preset = available.get(pid)
+                if not preset or not preset.get("items"):
+                    raise HTTPException(422, f"LoRA 组 #{pid} 已删除或为空，请重新选择")
+                presets.append(preset)
+
+        exist = {}
+        for t in c.execute("SELECT id,prompt,neg,ratio,overrides FROM tasks WHERE batch_id=?", (r.batch,)):
+            try:
+                override = json.loads(t["overrides"] or "{}") or {}
+            except ValueError:
+                override = {}
+            key = key_of(t["prompt"], t["neg"], override.get("importLoraRatio", t["ratio"]),
+                         override.get("importLoraPresetId"))
+            exist[key] = t["id"]
+
+        dup_rows, variants = [], []
+        for x in rows:
+            available_for_row = []
+            for preset in presets or [None]:
+                ratio_key = ("random" if r.ratioMode == "random" else x["ratio"] or "2:3") if preset else x["ratio"]
+                key = key_of(x["prompt"], x["neg"], ratio_key, preset["id"] if preset else None)
+                if key in exist:
+                    dup_rows.append({"name": x["name"], "task": exist[key], "prompt": x["prompt"][:80]})
+                    if r.onDuplicate != "keep":
+                        continue
+                exist.setdefault(key, None)
+                available_for_row.append((preset, ratio_key))
+            variants.append((x, available_for_row))
+
+        base = {"total": len(rows), "segments": segs, "mismatch": mismatch,
+                "duplicate": len(dup_rows), "duplicates": dup_rows[:20],
+                "preview": [{"name": x["name"], "ratio": x["ratio"], "prompt": x["prompt"][:80]} for x in rows[:20]]}
+        if r.dryRun:
+            return {"ok": True, **base, "wouldAdd": sum(len(groups) for _, groups in variants) * r.multiplicity}
+        if mismatch and not r.confirmMismatch:
+            return JSONResponse(status_code=409, content={
+                "error": "解析条数与分隔符数量不一致，请确认后再导入",
+                "needConfirm": True, **base})
         idx0 = c.execute("SELECT COALESCE(MAX(idx),-1) FROM tasks WHERE batch_id=?", (r.batch,)).fetchone()[0] + 1
         batch_rows = []
         params = {}
@@ -2426,16 +2442,25 @@ def import_prompts(r: ImportReq):
             params["importNativeEdge"] = native_edge
         if r.outputEdge:
             params["importOutputEdge"] = r.outputEdge
-        overrides = json.dumps(params) if params else None
         ratios = [name for name, _ in core.RATIO_PRESETS]
-        for x in new_rows:
+        for x, groups in variants:
+            if not groups:
+                continue
             for m in range(r.multiplicity):
-                nm = x["name"] if m == 0 else f'{x["name"]}_{m + 1}'
+                name = x["name"] if m == 0 else f'{x["name"]}_{m + 1}'
                 ratio = random.choice(ratios) if r.ratioMode == "random" else x["ratio"] or "2:3"
-                batch_rows.append((r.batch, idx0 + len(batch_rows), nm, x["prompt"], x["neg"],
-                                   ratio, now(), overrides))
-        c.executemany("INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,status,created_at,overrides)"
-                      " VALUES(?,?,?,?,?,?, 'pending', ?,?)", batch_rows)
+                seed = random.randrange(1, 2_000_000_000) if presets else None
+                for preset, ratio_key in groups:
+                    task_name = f'{preset["name"]} · {name}' if preset else name
+                    overrides = dict(params)
+                    if preset:
+                        overrides.update(loraMode="fixed", loraFixed=[{**item, "on": True} for item in preset["items"]],
+                                         importLoraPresetId=preset["id"], importLoraPresetName=preset["name"],
+                                         importLoraRatio=ratio_key)
+                    batch_rows.append((r.batch, idx0 + len(batch_rows), task_name, x["prompt"], x["neg"], ratio,
+                                       seed, now(), json.dumps(overrides, ensure_ascii=False) if overrides else None))
+        c.executemany("INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,seed,status,created_at,overrides)"
+                      " VALUES(?,?,?,?,?,?,?, 'pending', ?,?)", batch_rows)
         if r.negAll.strip():
             c.execute("UPDATE batches SET overrides=json_set(COALESCE(overrides,'{}'),'$.universalNeg',json(?))"
                       " WHERE id=?", (json.dumps(r.negAll.strip(), ensure_ascii=False), r.batch))
