@@ -2,11 +2,11 @@
 // 作品详情：完整提示词 + 实际参数 + 二次创作动作（只读历史，改动生成新任务）
 import { computed, onMounted, ref, watch } from 'vue'
 import Icon from '../components/Icon.vue'
-import { S, say, sayReview, refresh } from '../stores/useApp'
-import { api, type ReviewMark } from '../api'
+import { S, say, sayReview, refresh, revealWork } from '../stores/useApp'
+import { api, type ReviewFolder, type ReviewMark } from '../api'
 import PromptModal from '../components/PromptModal.vue'
 
-const props = defineProps<{ embedded?: boolean }>()
+const props = defineProps<{ embedded?: boolean; reviewFolder?: ReviewFolder }>()
 const emit = defineEmits<{ review: [image: ReviewMark] }>()
 const reviewing = ref(false)
 const d = ref<any>(null)
@@ -85,8 +85,10 @@ function toggleFav() {
   const next = !d.value?.image?.fav
   return review({ fav: next }, next ? '已收藏作品' : '已取消收藏')
 }
-async function openFile() {
-  try { await api.revealFile(d.value?.image?.path || '') } catch (e: any) { say('打开失败：' + e.message) }
+async function openFile(original = false) {
+  if (!d.value?.image) return
+  try { await revealWork(d.value.image, original ? undefined : props.reviewFolder) }
+  catch (e: any) { say('打开失败：' + e.message) }
 }
 function exportWf() {
   const blob = new Blob([JSON.stringify(d.value?.workflow || {}, null, 2)], { type: 'application/json' })
@@ -247,7 +249,8 @@ ${p.value.negative || ''}`)
           <button @click="savePreset('lora')">存为 LoRA 预设</button>
           <button @click="savePreset('full')">存为完整配置</button>
           <button @click="exportWf">导出工作流</button>
-          <button @click="openFile">打开文件位置</button>
+          <button @click="openFile()">打开文件位置</button>
+          <button v-if="reviewFolder" @click="openFile(true)">打开原图位置</button>
         </div>
       </section>
     </template>

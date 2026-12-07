@@ -135,6 +135,29 @@ def test_review_backfill_and_retry_preserve_history(env):
     assert liked.read_bytes() == b"edited externally" and Path(first_source).read_bytes() == original
 
 
+def test_review_location_targets_the_marked_copy(env, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    db, out = env
+    _, _, iid = _seed_image(db, out)
+    source = Path(db.q("SELECT path FROM images WHERE id=?", (iid,), one=True)["path"])
+    db.x("UPDATE images SET rating=5,fav=1 WHERE id=?", (iid,))
+    opens = []
+    monkeypatch.setattr(app_mod, "open_path", lambda body: opens.append(body) or app_mod.ok())
+    client = TestClient(app_mod.app)
+    for group, category in [("rating", "5星"), ("fav", "喜欢"), ("rating", "5星")]:
+        response = client.post("/api/images/review-location", json={"id": iid, "group": group})
+        assert response.status_code == 200
+        assert Path(opens[-1]["path"]) == out / "作品分类" / category
+        copy = Path(opens[-1]["selectFile"])
+        assert copy.parent == Path(opens[-1]["path"]) and copy != source
+        assert copy.read_bytes() == source.read_bytes()
+    assert opens[0] == opens[2]
+    db.x("UPDATE images SET fav=0 WHERE id=?", (iid,))
+    assert client.post("/api/images/review-location", json={"id": iid, "group": "fav"}).status_code == 409
+    assert len(opens) == 3
+
+
 def test_open_file_location_opens_folder_and_selects_image(env, monkeypatch):
     from fastapi.testclient import TestClient
 

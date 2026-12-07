@@ -1,5 +1,5 @@
 import { reactive } from 'vue'
-import { api, type Batch, type ImageRow, type ReviewArchive, type ScopeView, type Settings, type Stat, type Task } from '../api'
+import { api, ApiError, type Batch, type ImageRow, type ReviewArchive, type ReviewFolder, type ReviewMark, type ScopeView, type Settings, type Stat, type Task } from '../api'
 
 const LAST_WS = localStorage.getItem('ks_lastWs')
 const WS_LIST = ['work', 'gallery', 'lora', 'library', 'matrix', 'queue']
@@ -82,6 +82,21 @@ export function sayReview(message: string, archive?: ReviewArchive | null) {
     say(`${message}，已复制 ${archive.copied} 份原图`)
   } else {
     say(message)
+  }
+}
+
+export async function revealWork(image: ReviewMark & { path?: string }, group?: ReviewFolder) {
+  if (!group) return api.revealFile(image.path || '')
+  try {
+    await api.revealReviewFile(image.id, group)
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.status !== 404) throw error
+    // 旧后端正在生成时，可先打开已经归档的分类目录。
+    const output = String(S.settings.outDir || '').replace(/[\\/]+$/, '')
+    const category = group === 'rating' && Number.isInteger(image.rating) && image.rating >= 1 && image.rating <= 5
+      ? `${image.rating}星` : group === 'fav' && image.fav ? '喜欢' : ''
+    if (!output || !category) throw error
+    await api.openPath(`${output}/作品分类/${category}`)
   }
 }
 

@@ -6,8 +6,8 @@ import Icon from '../components/Icon.vue'
 import Viewer from './Viewer.vue'
 import InspectorDetail from '../inspector/InspectorDetail.vue'
 import ProjectPanel from './ProjectPanel.vue'
-import { S, say, sayAction, sayReview } from '../stores/useApp'
-import { api, type ImageRow, type ReviewMark } from '../api'
+import { S, say, sayAction, sayReview, revealWork } from '../stores/useApp'
+import { api, type ImageRow, type ReviewFolder, type ReviewMark } from '../api'
 import { useDialogFocus } from '../stores/useDialog'
 
 type Layout = 'auto' | 'big' | 'masonry' | 'single'
@@ -544,9 +544,11 @@ function copyTaskId(im: ImageRow) {
   navigator.clipboard.writeText(String(im.task_id)).then(() => say('已复制任务号 ' + im.task_id)).catch(() => {})
   ctx.value = null
 }
-async function openFile(im: ImageRow) {
+const reviewFolder = computed<ReviewFolder | undefined>(() => f.rating ? 'rating' : f.fav ? 'fav' : undefined)
+async function openFile(im: ImageRow, original = false) {
   ctx.value = null
-  try { await api.revealFile(im.path || ''); say('已请求打开所在文件夹') } catch (e: any) { say('打开失败：' + e.message) }
+  try { await revealWork(im, original ? undefined : reviewFolder.value) }
+  catch (e: any) { say('打开失败：' + e.message) }
 }
 async function chooseSample(im: ImageRow) {
   ctx.value = null
@@ -979,7 +981,7 @@ const ratioOpts = computed(() => {
 
       <aside v-if="detailVisible && S.detailId" class="gdetail" :style="{ width: detailW + 'px' }" @pointerdown.self>
         <div class="dresizer" title="拖动调整详情宽度" @pointerdown="addDetailWidth"></div>
-        <InspectorDetail :key="`${S.detailId}:${detailVersion}`" embedded @review="applyReview" />
+        <InspectorDetail :key="`${S.detailId}:${detailVersion}`" embedded :review-folder="reviewFolder" @review="applyReview" />
       </aside>
       </div>
     </div>
@@ -987,6 +989,7 @@ const ratioOpts = computed(() => {
     <div v-if="ctx" class="ctxmenu" :style="{ left: ctx.x + 'px', top: ctx.y + 'px' }" @click.stop>
       <button @click="copyTaskId(ctx.im)">复制任务号</button>
       <button @click="openFile(ctx.im)">打开文件位置</button>
+      <button v-if="reviewFolder" @click="openFile(ctx.im, true)">打开原图位置</button>
       <button @click="chooseSample(ctx.im)">设为 LoRA 样图…</button>
       <button @click="clearSelection(); sel.add(ctx.im.id); reuseOpen = true; ctx = null">复用配置…</button>
       <button @click="askDelete([ctx.im.id]); ctx = null">移到回收站</button>

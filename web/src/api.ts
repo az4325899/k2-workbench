@@ -35,6 +35,7 @@ export type ScopeTask = { id: number; name: string; overrides: Settings; locked:
 export type OutputPlan = { bw?: number; bh?: number; stageW?: number; stageH?: number; fw?: number; fh?: number; error?: string }
 export type OutputSizePatch = { outW: number; outH: number; ratio?: string }
 export type ReviewMark = { id: number; rating: number; fav: number }
+export type ReviewFolder = 'rating' | 'fav'
 export type ReviewArchive = { root: string; copied: number; removed: number; failed: number; errors: string[] }
 export type ScopeView = { global: Settings; batch: Settings; tasks: ScopeTask[]; mixed: string[]; effective: Settings; plan?: OutputPlan }
 export type Stat = {
@@ -50,7 +51,7 @@ export type Boot = {
   combos: any[]
 }
 
-class ApiError extends Error {
+export class ApiError extends Error {
   readonly status: number
 
   constructor(status: number, message: string) {
@@ -104,6 +105,7 @@ export const api = {
   rateMany: (ids: number[], patch: { rating?: number; fav?: boolean }) =>
     j<{ count: number; archive?: ReviewArchive | null }>('/api/images/rate', { ids, ...patch }),
   reviewFolders: () => j<{ count: number; archive: ReviewArchive }>('/api/images/review-folders', {}),
+  revealReviewFile: (id: number, group: ReviewFolder) => j('/api/images/review-location', { id, group }),
   saveCombo: (name: string, loras: any[] = [], params: any = {}, kind = 'lora') =>
     j<{ items: any[] }>('/api/combo/save', { name, loras, params, kind }),
   compose: (batch: number, prompt: string, neg: string, count: number, ratio = '', scope = 'batch',

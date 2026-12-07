@@ -1608,13 +1608,28 @@ def _review_copy(source, target, digest):
     return False
 
 
-def _sync_review_copies(rows, *, create=False):
+def _review_root():
     settings_dir = DB.get_settings().get("outDir") or core.DEFAULTS["outDir"]
-    base = os.path.realpath(settings_dir)
-    root = os.path.join(base, "作品分类")
+    return os.path.join(os.path.realpath(settings_dir), "作品分类")
+
+
+def _review_source(row, root):
+    source = os.path.realpath(row["path"]) if row["path"] else ""
+    if not os.path.isfile(source):
+        raise OSError("原图文件不存在")
+    if os.path.normcase(source).startswith(os.path.normcase(root + os.sep)):
+        raise OSError("原图位于分类目录内")
+    digest = _review_digest(source)
+    stem, ext = os.path.splitext(os.path.basename(source))
+    name = f"作品{row['id']}_{core.safe_name(stem, 60)}_{digest[:16]}{ext}"
+    return source, name, digest
+
+
+def _sync_review_copies(rows, *, create=False):
+    root = _review_root()
     result = {"root": root, "copied": 0, "removed": 0, "failed": 0, "errors": []}
     try:
-        _review_dir(base, "作品分类")
+        _review_dir(os.path.dirname(root), os.path.basename(root))
         if create:
             os.makedirs(root, exist_ok=True)
     except OSError as exc:
@@ -1629,14 +1644,7 @@ def _sync_review_copies(rows, *, create=False):
                 wanted.add("喜欢")
             if not wanted and not os.path.isdir(root):
                 continue
-            source = os.path.realpath(row["path"]) if row["path"] else ""
-            if not os.path.isfile(source):
-                raise OSError("原图文件不存在")
-            if os.path.normcase(source).startswith(os.path.normcase(root + os.sep)):
-                raise OSError("原图位于分类目录内")
-            digest = _review_digest(source)
-            stem, ext = os.path.splitext(os.path.basename(source))
-            name = f"作品{row['id']}_{core.safe_name(stem, 60)}_{digest[:16]}{ext}"
+            source, name, digest = _review_source(row, root)
             for category in REVIEW_CATEGORIES:
                 if category not in wanted:
                     continue
@@ -1695,6 +1703,38 @@ def review_folders():
     with REVIEW_LOCK:
         rows = DB.q("SELECT id,path,rating,fav FROM images WHERE rating BETWEEN 1 AND 5 OR fav=1 ORDER BY id")
         return ok(count=len(rows), archive=_sync_review_copies(rows, create=True))
+
+
+class ReviewLocationReq(BaseModel):
+    id: int
+    group: Literal["rating", "fav"]
+
+
+@app.post("/api/images/review-location")
+def review_location(r: ReviewLocationReq):
+    """定位作品当前所属分类中的原尺寸副本；旧标记缺副本时只补这一张。"""
+    with REVIEW_LOCK:
+        row = DB.q("SELECT id,path,rating,fav FROM images WHERE id=?", (r.id,), one=True)
+        if not row:
+            raise HTTPException(409, "作品已不存在")
+        rating = int(row["rating"] or 0)
+        if r.group == "rating" and 1 <= rating <= 5:
+            category = f"{rating}星"
+        elif r.group == "fav" and row["fav"]:
+            category = "喜欢"
+        else:
+            raise HTTPException(409, "作品已不在这个分类，请刷新画廊")
+        root = _review_root()
+        try:
+            _review_dir(os.path.dirname(root), os.path.basename(root))
+            source, name, digest = _review_source(row, root)
+            folder = _review_dir(root, category)
+            os.makedirs(folder, exist_ok=True)
+            target = os.path.join(folder, name)
+            _review_copy(source, target, digest)
+        except OSError as exc:
+            raise HTTPException(409, f"分类副本无法定位：{exc.strerror or exc}") from exc
+    return open_path({"path": folder, "selectFile": target})
 
 
 @app.post("/api/image/reuse")
