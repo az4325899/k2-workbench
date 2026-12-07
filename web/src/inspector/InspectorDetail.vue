@@ -107,11 +107,12 @@ async function savePreset(kind: 'lora' | 'full') {
     if (kind === 'lora') {
       const name = `作品${imageId} LoRA组合`
       const { items: presets } = await api.loraPresets()
-      const same = presets.some(preset => preset.name === name && preset.items?.length === items.length
-        && items.every((item, i) => preset.items[i].name === item.name
-          && preset.items[i].weight === (item.weight ?? 1) && preset.items[i].clipWeight === item.clipWeight))
-      if (!same) await api.loraPresetSave({ name, items })
-      say(`「${name}」可在「LoRA 挂载管理 → LoRA 组预设」中应用`)
+      const same = presets.find(preset => (preset.imageId === imageId || preset.name === name)
+        && preset.items?.length === items.length
+        && items.every((item, i) => preset.items[i]!.name === item.name
+          && preset.items[i]!.weight === (item.weight ?? 1) && preset.items[i]!.clipWeight === item.clipWeight))
+      if (!same) await api.loraPresetSave({ name, items, imageId })
+      say(`「${same?.name || name}」可在「LoRA 挂载管理 → 预设组」中应用`)
     } else {
       await api.saveCombo(`作品${imageId} 完整配置`, items, { ...pr.value }, 'full')
       say('已保存完整生成配置为预设')

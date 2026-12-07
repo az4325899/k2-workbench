@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import Icon from './Icon.vue'
-import { api } from '../api'
+import { api, ApiError, type LoraPreset } from '../api'
 import { S, toggleLoraMount, loadScope, type LoraMount } from '../stores/useApp'
 
 const emit = defineEmits<{ close: [] }>()
@@ -13,9 +13,22 @@ const search = ref<HTMLInputElement>()
 const grid = ref<HTMLElement>()
 const kw = ref('')
 const cat = ref('全部')
-const presets = ref<any[]>([])
-const presetId = ref('')
+const presetCategory = '预设组'
+const inPresets = computed(() => cat.value === presetCategory)
+const presets = ref<LoraPreset[]>([])
 const presetBusy = ref(false)
+const presetsLoading = ref(false)
+const presetsError = ref('')
+const editingPreset = ref<number>()
+const presetName = ref('')
+const coverId = (preset: LoraPreset) => preset.imageId || Number(/^作品(\d+) LoRA组合$/.exec(preset.name)?.[1] || 0)
+const presetShows = computed(() => {
+  const query = kw.value.trim().toLowerCase().split(/\s+/)
+  return presets.value.filter(preset => {
+    const keywords = [preset.name, ...preset.items.map(item => item.name)].join(' ').toLowerCase()
+    return query.every(term => keywords.includes(term))
+  })
+})
 const previousWeights = new Map<string, LoraMount>()
 const effective = computed(() => {
   const view = S.scopeData
@@ -48,7 +61,7 @@ const catalog = computed(() => [...new Set([...S.lib, ...mounted.value])].map(na
   const keywords = [title, name, effect, note.trigger, note.tags].filter(Boolean).join(' ').toLowerCase()
   return { name, title, img, effect, keywords, category: catOf(name) }
 }))
-const cats = computed(() => ['全部', ...new Set(catalog.value.map(item => item.category))])
+const cats = computed(() => ['全部', ...new Set(catalog.value.map(item => item.category)), presetCategory])
 const list = computed(() => {
   const terms = kw.value.trim().toLowerCase().split(/\s+/)
   return catalog.value.filter(item => (cat.value === '全部' || item.category === cat.value)
@@ -104,16 +117,19 @@ async function toggle(name: string, event: Event) {
 
 /* ---------------- LoRA 组预设 ---------------- */
 async function loadPresets() {
-  try { presets.value = (await api.loraPresets()).items || [] } catch { /* 读不到就保持空列表 */ }
+  presetsLoading.value = true
+  presetsError.value = ''
+  try { presets.value = (await api.loraPresets()).items || [] }
+  catch (error) { presetsError.value = `读取预设组失败：${(error as Error).message}` }
+  finally { presetsLoading.value = false }
 }
 
-async function applyPreset() {
-  const preset = presets.value.find(x => String(x.id) === presetId.value)
-  if (!preset || saving.value || presetBusy.value) return
+async function applyPreset(preset: LoraPreset) {
+  if (saving.value || presetBusy.value) return
   presetBusy.value = true
   saveError.value = ''
   try {
-    const items = (preset.items || []).map((x: any) => ({ ...x, on: true }))
+    const items = preset.items.map(x => ({ ...x, on: true }))
     if (!items.length) throw new Error('这组里没有 LoRA')
     if (ids.length) {
       await api.setParam('loraFixed', items, { scope: 'task', batch, ids })
@@ -137,23 +153,38 @@ async function savePreset() {
   presetBusy.value = true
   saveError.value = ''
   try {
-    const r = await api.loraPresetSave({ name, items })
-    presets.value = [...presets.value, r.preset]
-    presetId.value = String(r.preset.id)
+    await api.loraPresetSave({ name, items })
+    await loadPresets()
+    kw.value = ''
   } catch (error) {
     saveError.value = `存组失败：${(error as Error).message}`
   } finally { presetBusy.value = false }
 }
 
-async function removePreset() {
-  const preset = presets.value.find(x => String(x.id) === presetId.value)
-  if (!preset) return
-  if (!window.confirm(`删除 LoRA 组「${preset.name}」？只删预设，不影响已挂载的任务。`)) return
+async function renamePreset(preset: LoraPreset) {
+  const name = presetName.value.trim()
+  if (presetBusy.value || !name) return
+  if (name === preset.name) { editingPreset.value = undefined; return }
+  presetBusy.value = true
+  saveError.value = ''
+  try {
+    const { preset: renamed } = await api.loraPresetRename(preset.id, name)
+    presets.value = presets.value.map(item => item.id === renamed.id ? renamed : item)
+    editingPreset.value = undefined
+  } catch (error) {
+    const message = error instanceof ApiError && error.status === 404 && error.message === 'Not Found'
+      ? '当前 Studio 后端尚未加载改名功能，重启后可用' : (error as Error).message
+    saveError.value = `改名失败：${message}`
+  } finally { presetBusy.value = false }
+}
+
+async function removePreset(preset: LoraPreset) {
+  if (presetBusy.value || !window.confirm(`删除 LoRA 组「${preset.name}」？只删预设，不影响已挂载的任务。`)) return
   presetBusy.value = true
   try {
     await api.loraPresetRemove(preset.id)
     presets.value = presets.value.filter(x => x.id !== preset.id)
-    presetId.value = ''
+    if (editingPreset.value === preset.id) editingPreset.value = undefined
   } catch (error) {
     saveError.value = `删除失败：${(error as Error).message}`
   } finally { presetBusy.value = false }
@@ -166,30 +197,49 @@ async function removePreset() {
     <section class="picker-content">
       <header>
         <b id="lora-picker-title">LoRA 挂载管理</b>
-        <span class="count">{{ target }} · {{ list.length }} 个结果</span>
+        <span class="count">{{ target }} · {{ inPresets ? `${presetShows.length} 组` : `${list.length} 个结果` }}</span>
         <div class="grow"></div>
         <button class="ghost close" aria-label="关闭快选" :disabled="saving" @click="close"><Icon n="x" /></button>
       </header>
       <div class="tools">
-        <input ref="search" v-model="kw" type="search" aria-label="搜索 LoRA" placeholder="搜索名称 / 效果 / 触发词" />
-      </div>
-      <div class="presets">
-        <select v-model="presetId" aria-label="LoRA 组预设" style="flex:1;min-width:0">
-          <option value="">LoRA 组预设…</option>
-          <option v-for="p in presets" :key="p.id" :value="String(p.id)">{{ p.name }} · {{ p.items.length }} 个</option>
-        </select>
-        <button class="ghost" :disabled="!presetId || presetBusy" @click="applyPreset">应用组</button>
-        <button class="ghost" :disabled="presetBusy || saving" @click="savePreset">存为组</button>
-        <button class="ghost" :disabled="!presetId || presetBusy" @click="removePreset">删除</button>
+        <input ref="search" v-model="kw" type="search" :aria-label="inPresets ? '搜索预设组' : '搜索 LoRA'"
+               :placeholder="inPresets ? '搜索组名 / LoRA 名称' : '搜索名称 / 效果 / 触发词'" />
       </div>
       <div class="cats" aria-label="LoRA 分类">
         <button v-for="c in cats" :key="c" class="ghost" :class="{ on: cat === c }" :aria-pressed="cat === c"
                 @click="cat = c">{{ c }}</button>
       </div>
-      <div v-if="catalogError" class="notice" role="status">
-        <span>{{ catalogError }}</span><button class="ghost" @click="refreshCatalog">重试</button>
+      <div v-if="inPresets ? presetsError : catalogError" class="notice" role="status">
+        <span>{{ inPresets ? presetsError : catalogError }}</span>
+        <button class="ghost" @click="inPresets ? loadPresets() : refreshCatalog()">重试</button>
       </div>
-      <div ref="grid" class="grid scroll" :aria-busy="saving">
+      <div v-if="inPresets" ref="grid" class="grid scroll" :aria-busy="presetsLoading || presetBusy">
+        <article v-for="preset in presetShows" :key="preset.id" class="card preset-card" :aria-label="preset.name">
+          <span class="preview">
+            <img v-if="coverId(preset) && !broken.has(String(coverId(preset)))" :src="`/api/thumb?id=${coverId(preset)}`"
+                 alt="来源作品样图" loading="lazy" @error="broken.add(String(coverId(preset)))" />
+            <span v-else class="placeholder"><Icon n="layers" :s="24" />{{ coverId(preset) ? '样图不可用' : '无作品样图' }}</span>
+          </span>
+          <div class="card-copy">
+            <form v-if="editingPreset === preset.id" class="rename" @submit.prevent="renamePreset(preset)">
+              <input v-model="presetName" aria-label="组名" maxlength="120" required />
+              <button type="submit" class="ghost" :disabled="presetBusy || !presetName.trim()">保存</button>
+              <button type="button" class="ghost" :disabled="presetBusy" @click="editingPreset = undefined">取消</button>
+            </form>
+            <strong v-else class="t" :title="preset.name">{{ preset.name }}</strong>
+            <span class="effect" :title="preset.items.map(item => item.name).join('\n')">{{ preset.items.length }} 个 LoRA</span>
+            <div class="preset-actions">
+              <button class="ghost" :disabled="saving || presetBusy || !preset.items.length" @click="applyPreset(preset)">应用组</button>
+              <button class="ghost" :disabled="presetBusy" @click="editingPreset = preset.id; presetName = preset.name">改名</button>
+              <button class="ghost" :disabled="presetBusy" @click="removePreset(preset)">删除</button>
+            </div>
+          </div>
+        </article>
+        <div v-if="!presetShows.length && !presetsError" class="none" role="status">
+          {{ presetsLoading ? '正在读取预设组…' : presets.length ? '没有匹配的预设组' : '暂无预设组' }}
+        </div>
+      </div>
+      <div v-else ref="grid" class="grid scroll" :aria-busy="saving">
         <label v-for="item in list" :key="item.name" class="card" :class="{ on: mounted.has(item.name) }"
                :title="[`${item.title} · ${item.name}`, item.effect].filter(Boolean).join('\n')">
           <input class="mount-check" type="checkbox" :checked="mounted.has(item.name)" :aria-label="item.title"
@@ -211,8 +261,9 @@ async function removePreset() {
       <div v-if="saveError" class="notice" role="alert">{{ saveError }}</div>
       <footer>
         <span class="count" aria-live="polite">{{ saving ? '保存中…' : `已挂载 ${mounted.size} 个` }}</span>
-        <span class="hint">{{ effective.loraMode === 'fixed' ? '勾选或取消后立即保存' : '勾选后切换为固定挂载' }}</span>
+        <span v-if="!inPresets" class="hint">{{ effective.loraMode === 'fixed' ? '勾选或取消后立即保存' : '勾选后切换为固定挂载' }}</span>
         <div class="grow"></div>
+        <button v-if="inPresets" class="ghost" :disabled="presetBusy || saving" @click="savePreset">将当前挂载存为组</button>
         <button :disabled="saving" @click="close">完成</button>
       </footer>
     </section>
@@ -233,8 +284,11 @@ footer{border-top:1px solid var(--border-subtle)}
 .count{color:var(--text-secondary);font-size:var(--fs-12)}
 .tools{padding:8px 12px}
 .tools input{width:100%}
-.presets{display:flex;align-items:center;gap:6px;padding:0 12px 8px}
-.presets button{white-space:nowrap;font-size:var(--fs-11-5)}
+.preset-card{display:grid;min-width:0;grid-template-rows:auto 1fr;background:var(--bg-elevated);
+  border:1px solid var(--border-subtle);border-radius:var(--r-sm);overflow:hidden}
+.preset-actions,.rename{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+.preset-actions button,.rename button{padding:4px 7px;font-size:var(--fs-11-5)}
+.rename input{flex:1 1 110px;min-width:0;font-size:var(--fs-12)}
 .cats{display:flex;flex-wrap:wrap;gap:4px;padding:0 12px 8px}
 .cats button{font-size:var(--fs-11-5);padding:3px 8px}
 .cats button.on{background:var(--bg-selected);color:var(--text-primary);box-shadow:0 0 0 1px var(--border-selected) inset}

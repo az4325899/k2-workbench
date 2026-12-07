@@ -401,6 +401,7 @@ async function openReviewFolders() {
 async function saveSelLoraGroup() {
   if (!sel.size) return
   const unique = new Map<string, any>()
+  let imageId: number | undefined
   for (const id of sel) {
     const row = rows.value.find(r => r.id === id)
     let list: any[] = []
@@ -408,6 +409,7 @@ async function saveSelLoraGroup() {
     for (const item of list) {
       const name = String(item?.name || '')
       if (!name || unique.has(name)) continue
+      imageId ??= id
       unique.set(name, {
         name,
         weight: Number(item.weight ?? 1),
@@ -421,8 +423,8 @@ async function saveSelLoraGroup() {
   const name = window.prompt(`把 ${sel.size} 张作品的 ${items.length} 个 LoRA 存为一组`, `作品 LoRA 组 ${stamp}`)?.trim()
   if (!name) return
   try {
-    const r = await api.loraPresetSave({ name, items })
-    say(`已存为「${r.preset.name}」：${items.length} 个 LoRA，下次在挂载管理里选它`)
+    const r = await api.loraPresetSave({ name, items, imageId })
+    say(`已存为「${r.preset.name}」，可在「LoRA 挂载管理 → 预设组」中应用`)
   } catch (e: any) { say('存组失败：' + e.message) }
 }
 

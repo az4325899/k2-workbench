@@ -1027,6 +1027,19 @@ def _base_of(name: str, meta: dict) -> str:
     return "unknown"
 
 
+def _read_lora_presets(connection):
+    row = connection.execute("SELECT value FROM settings WHERE key='loraPresets'").fetchone()
+    if row is None:
+        return []
+    return json.loads(row["value"]) or []
+
+
+def _write_lora_presets(connection, presets):
+    connection.execute("INSERT INTO settings(key,value) VALUES('loraPresets',?) "
+                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                       (json.dumps(presets, ensure_ascii=False),))
+
+
 @app.get("/api/lora/presets")
 def lora_presets_list():
     return {"items": DB.get_settings().get("loraPresets") or []}
@@ -1036,13 +1049,14 @@ def lora_presets_list():
 def lora_presets_save(p: dict):
     """存一组 LoRA：可直接给 items，也可从某张作品/任务的实际挂载里提取。"""
     items = p.get("items")
+    image_id = int(p.get("imageId") or 0)
+    image = DB.q("SELECT snapshot, loras FROM images WHERE id=?", (image_id,), one=True) if image_id else None
+    if image_id and image is None:
+        raise HTTPException(404, "来源作品不存在")
     if not items:
-        image_id = int(p.get("imageId") or 0)
         task_id = int(p.get("taskId") or 0)
-        row = None
-        if image_id:
-            row = DB.q("SELECT snapshot, loras FROM images WHERE id=?", (image_id,), one=True)
-        elif task_id:
+        row = image
+        if not image_id and task_id:
             row = DB.q("SELECT snapshot FROM tasks WHERE id=?", (task_id,), one=True)
         if row:
             try:
@@ -1066,18 +1080,46 @@ def lora_presets_save(p: dict):
     if not clean:
         raise HTTPException(400, "这组里没有可用的 LoRA")
     name = str(p.get("name") or "").strip() or time.strftime("LoRA 组 %m-%d %H:%M")
-    presets = list(DB.get_settings().get("loraPresets") or [])
-    entry = {"id": int(time.time() * 1000), "name": name, "items": clean, "created_at": now()}
-    presets.append(entry)
-    DB.set_settings({"loraPresets": presets[-60:]})
+    with DB.lock, DB.conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        presets = _read_lora_presets(c)
+        pid = max(time.time_ns() // 1_000_000, max((int(x["id"]) for x in presets), default=0) + 1)
+        entry = {"id": pid, "name": name, "items": clean, "created_at": now()}
+        if image_id:
+            entry["imageId"] = image_id
+        presets.append(entry)
+        _write_lora_presets(c, presets[-60:])
     return {"ok": True, "preset": entry}
+
+
+@app.post("/api/lora/presets/rename")
+def lora_presets_rename(p: dict):
+    pid = int(p.get("id") or 0)
+    name = str(p.get("name") or "").strip()
+    if not 1 <= len(name) <= 120:
+        raise HTTPException(422, "组名须为 1–120 个字符")
+    with DB.lock, DB.conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        presets = _read_lora_presets(c)
+        entry = next((x for x in presets if int(x.get("id") or 0) == pid), None)
+        if entry is None:
+            raise HTTPException(404, "找不到这个 LoRA 组")
+        if not entry.get("imageId"):
+            source = re.fullmatch(r"作品(\d+) LoRA组合", entry.get("name") or "")
+            if source:
+                entry["imageId"] = int(source[1])
+        entry["name"] = name
+        _write_lora_presets(c, presets)
+    return ok(preset=entry)
 
 
 @app.post("/api/lora/presets/remove")
 def lora_presets_remove(p: dict):
     pid = int(p.get("id") or 0)
-    presets = [x for x in (DB.get_settings().get("loraPresets") or []) if int(x.get("id") or 0) != pid]
-    DB.set_settings({"loraPresets": presets})
+    with DB.lock, DB.conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        presets = [x for x in _read_lora_presets(c) if int(x.get("id") or 0) != pid]
+        _write_lora_presets(c, presets)
     return {"ok": True, "removed": pid}
 
 
@@ -2387,8 +2429,7 @@ def import_prompts(r: ImportReq):
             raise HTTPException(404, "导入目标批次不存在，请重新选择")
         presets = []
         if selected:
-            stored = c.execute("SELECT value FROM settings WHERE key='loraPresets'").fetchone()
-            available = {p["id"]: p for p in json.loads(stored["value"]) or []} if stored else {}
+            available = {p["id"]: p for p in _read_lora_presets(c)}
             for pid in selected:
                 preset = available.get(pid)
                 if not preset or not preset.get("items"):

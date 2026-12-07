@@ -58,8 +58,19 @@ def test_preset_from_image_snapshot(env):
           "p", _snap([{"name": "c.safetensors", "weight": 0.5, "clipWeight": 0.1}]), 1))
     image_id = db.q("SELECT id FROM images ORDER BY id DESC LIMIT 1", one=True)["id"]
     r = client.post("/api/lora/presets", json={"imageId": image_id, "name": "作品组"}).json()
-    assert r["ok"]
+    assert r["ok"] and r["preset"]["imageId"] == image_id
     assert [(x["name"], x["weight"]) for x in r["preset"]["items"]] == [("c.safetensors", 0.5)]
+
+
+def test_rename_preserves_preset_identity_weights_and_legacy_cover(env):
+    client, db, _ = env
+    items = [{"name": "a.safetensors", "weight": 0.65, "clipWeight": -0.15}]
+    db.set_settings({"loraPresets": [{"id": 5, "name": "作品1136 LoRA组合", "items": items}]})
+    assert client.post("/api/lora/presets/rename", json={"id": 5, "name": " "}).status_code == 422
+    assert client.post("/api/lora/presets/rename", json={"id": 9, "name": "无效"}).status_code == 404
+    r = client.post("/api/lora/presets/rename", json={"id": 5, "name": " 夜景 "}).json()
+    assert r["preset"] == {"id": 5, "name": "夜景", "items": items, "imageId": 1136}
+    assert client.get("/api/lora/presets").json()["items"] == [r["preset"]]
 
 
 def test_import_expands_each_prompt_per_lora_preset(env, monkeypatch):
