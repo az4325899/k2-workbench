@@ -29,11 +29,17 @@ const actionError = ref('')
 const result = ref('')
 const matrix = ref<Matrix | null>(null)
 const statusByTask = ref<Record<number, string>>({})
-const cellSize = ref(160)
+const savedCell = Number(localStorage.getItem('ks_mx_cell') || 0)
+const cellSize = ref(savedCell ? Math.min(320, Math.max(110, savedCell)) : 160)
+watch(cellSize, value => localStorage.setItem('ks_mx_cell', String(value)))
 const imgRows = ref<ImageRow[]>([])
 const imgMap = computed(() => Object.fromEntries(imgRows.value.map(img => [img.task_id, img.id])))
 const viewing = ref(-1)
 const viewingImages = ref<ImageRow[]>([])
+const selected = ref<{ x: number; y: number } | null>(null)
+const reuseBusy = ref(false)
+const selectedTask = computed(() => selected.value ? cellOf(selected.value.x, selected.value.y)?.task : undefined)
+const selectedImage = computed(() => selectedTask.value ? imgMap.value[selectedTask.value] : undefined)
 const activeStatuses = new Set(['submitting', 'submitted', 'running', 'saving'])
 let version = 0
 let stateRequest = 0
@@ -71,6 +77,7 @@ async function restore() {
   statusByTask.value = {}
   imgRows.value = []
   viewing.value = -1
+  selected.value = null
   promptId.value = null
   busy.value = false
   stateLoading.value = false
@@ -205,6 +212,39 @@ function retryCell(id?: number) {
   })
 }
 
+function selectCell(x: number, y: number) {
+  selected.value = { x, y }
+}
+function openSelected() {
+  openCell(selectedTask.value)
+}
+/** 把该格真实快照写回当前批次，再交给工作台确认提示词；不直接创建任务 */
+async function reuseSelected() {
+  const imageId = selectedImage.value
+  const task = selectedTask.value
+  if (!imageId || reuseBusy.value) return say('该单元格还没有成图')
+  if (!S.batch) return say('先选择批次')
+  reuseBusy.value = true
+  try {
+    const [detail, r] = await Promise.all([
+      api.imageDetail(imageId),
+      api.reuse(imageId, 'batch', S.batch, ['params', 'loras', 'prompt']),
+    ])
+    S.scope = 'batch'
+    S.handoff = {
+      prompt: detail?.prompts?.raw || detail?.prompts?.final || r.prompt || '',
+      neg: detail?.prompts?.negative || r.negative || '',
+      seed: r.seed ?? null,
+      label: `矩阵 #${task} · 参数`,
+    }
+    S.ws = 'work'
+    say('已把该格参数写回本批次；回工作台确认提示词后生成')
+  } catch (e: any) {
+    say('复用矩阵参数失败：' + e.message)
+  } finally {
+    reuseBusy.value = false
+  }
+}
 function openCell(taskId?: number) {
   if (!taskId) return
   const idx = imgRows.value.findIndex(x => x.task_id === taskId)
@@ -298,6 +338,17 @@ function refreshMatrix() {
       </div>
     </div>
 
+    <div v-if="selected" class="picked">
+      <span class="mono">选中 #{{ selectedTask || '—' }}</span>
+      <span class="dim">{{ statusText[st(selectedTask)] }}</span>
+      <div class="grow"></div>
+      <span class="dim">{{ selectedImage ? '可回工作台继续调试' : '该格还没有成图' }}</span>
+      <button class="ghost tiny" :disabled="!selectedImage" @click="openSelected">看大图</button>
+      <button class="primary tiny" :disabled="!selectedImage || reuseBusy" @click="reuseSelected">
+        {{ reuseBusy ? '读取中…' : '用此格参数回工作台' }}
+      </button>
+    </div>
+
     <div class="gridwrap scroll" :aria-busy="restoring || stateLoading">
       <div v-if="!S.batch" class="empty">请选择批次</div>
       <div v-else-if="restoring || (stateLoading && !Object.keys(statusByTask).length)" class="empty" role="status">正在读取矩阵…</div>
@@ -312,17 +363,18 @@ function refreshMatrix() {
           <tr v-for="(vy, yi) in matrix.axisY.values" :key="'y' + yi">
             <th class="axis mono">{{ vy }}</th>
             <td v-for="(_, xi) in matrix.axisX.values" :key="xi">
-              <div class="cell" :class="st(cellOf(xi, yi)?.task)" tabindex="0"
-                   :data-x="xi" :data-y="yi"
+              <div class="cell" :class="[st(cellOf(xi, yi)?.task), { on: selected?.x === xi && selected?.y === yi }]"
+                   tabindex="0" :data-x="xi" :data-y="yi"
                    :style="{ width: cellSize + 'px', height: cellSize + 'px' }"
+                   @click="selectCell(xi, yi)"
                    @dblclick="openCell(cellOf(xi, yi)?.task)"
                    @keydown.self="onCellKey(xi, yi, $event)"
-                   :title="'双击查看大图 · #' + (cellOf(xi, yi)?.task || '')">
+                   :title="'单击选中 · 双击查看大图 · #' + (cellOf(xi, yi)?.task || '')">
                 <img v-if="imgMap[cellOf(xi, yi)?.task || 0]" :src="`/api/thumb?id=${imgMap[cellOf(xi, yi)?.task || 0]}`" alt="矩阵单元格成图" />
                 <div v-else class="ph mono">{{ loadError && !Object.keys(statusByTask).length ? '状态未读取' : statusText[st(cellOf(xi, yi)?.task)] }}</div>
                 <span class="lb mono">#{{ cellOf(xi, yi)?.task }}</span>
                 <button v-if="['failed', 'interrupted', 'save_failed'].includes(st(cellOf(xi, yi)?.task))"
-                        class="retry mono" :disabled="busy || !!loadError" @dblclick.stop @click="retryCell(cellOf(xi, yi)?.task)">
+                        class="retry mono" :disabled="busy || !!loadError" @dblclick.stop @click.stop="retryCell(cellOf(xi, yi)?.task)">
                   {{ st(cellOf(xi, yi)?.task) === 'save_failed' ? '补存' : '重试' }}
                 </button>
               </div>
@@ -347,6 +399,12 @@ function refreshMatrix() {
   border-bottom:1px solid var(--border-subtle)}
 .notice{margin:0;padding:6px 12px;color:var(--text-secondary)}
 .notice.bad{color:var(--danger)}
+.picked{display:flex;align-items:center;gap:10px;padding:6px 12px;background:var(--bg-surface);
+  border-bottom:1px solid var(--border-subtle);font-size:var(--fs-11-5);white-space:nowrap}
+.picked .dim,.picked .grow{color:var(--text-group)}
+.picked .grow{flex:1}
+.picked .tiny{height:24px;padding:0 8px}
+.cell.on{box-shadow:inset 0 0 0 2px var(--border-selected)}
 .form{display:grid;grid-template-columns:220px 220px minmax(0,1fr);gap:12px;padding:12px;
   border-bottom:1px solid var(--border-subtle)}
 .col{display:flex;flex-direction:column;gap:6px}

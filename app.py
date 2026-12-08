@@ -77,6 +77,7 @@ class ImportReq(BaseModel):
     ratioMode: Literal["source", "random", "1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "16:9", "9:16"] = "source"
     dryRun: bool = False
     confirmMismatch: bool = False
+    start: bool = False                # 导入后立即派发这批新任务
     onDuplicate: str = "skip"          # skip | keep
 
 
@@ -1813,16 +1814,26 @@ def image_reuse(p: dict):
     snap = json.loads(raw)
     keys = ["unet", "clip", "clipType", "vae", "steps", "cfg", "sampler", "scheduler", "denoise",
             "up", "upSteps", "upDen", "upCfg", "upSampler", "upScheduler", "upMax",
-            "pxScale", "ratio", "seed"]
+            "upPasses", "upPassFactor", "upPassDenoise", "upPassSteps", "upPassMax",
+            "pxScale", "ratio", "outW", "outH", "injectTrigger", "sharpen", "seed"]
     patch = {k: snap[k] for k in keys if k in snap} if "params" in parts else {}
+    if "params" in parts:
+        # 快照里前后缀是 prefix/suffix；目标批次若挂着导入组或续采样源图，必须让位
+        patch["pre"] = snap.get("prefix", snap.get("pre", "")) or ""
+        patch["post"] = snap.get("suffix", snap.get("post", "")) or ""
+        patch["injectTrigger"] = bool(snap.get("injectTrigger") or snap.get("injectedTriggers"))
+        patch.update(importLoraPresetId=0, importLoraPresetName="", initImage="", srcW=0, srcH=0)
     # LoRA：优先用实际抽取结果（snap['loras']），退回 loraFixed
     actual = snap.get("loras") or snap.get("loraFixed") or []
-    if actual and "loras" in parts:
-        patch["loraMode"] = "fixed"
+    if "loras" in parts:
+        patch["loraMode"] = "fixed" if actual else "none"
         patch["loraFixed"] = actual
-    # 触发词：复用时带原始提示词（不含已注入的触发词），否则会二次注入
+        patch["loraExclude"] = snap.get("loraExclude") or []
+        patch["loraDisabled"] = snap.get("loraDisabled") or []
+    # 触发词：复用时带原始提示词（不含已注入的触发词），否则会二次注入；只回传不落库
     if snap.get("rawPrompt") and "prompt" in parts:
         patch["_rawPrompt"] = snap["rawPrompt"]
+    stored = {k: v for k, v in patch.items() if not k.startswith("_")}
     layer = "global"
     if scope == "batch":
         if not target_batch:
@@ -1833,18 +1844,17 @@ def image_reuse(p: dict):
         if not row:
             raise HTTPException(404, "目标批次已删除，请选择其他批次")
         data = json.loads(row["overrides"]) if row.get("overrides") else {}
-        data.update(patch)
+        data.update(stored)
         DB.x("UPDATE batches SET overrides=?, updated_at=? WHERE id=?",
              (json.dumps(data, ensure_ascii=False), now(), target_batch))
         layer = "batch"
     else:
-        cur = DB.get_settings()
-        merged = dict(cur)
-        merged.update(patch)
-        DB.set_settings(patch)
+        DB.set_settings(stored)
         layer = "global"
     return ok(applied=patch, layer=layer, batch=target_batch, parts=parts,
-              prompt=(snap.get("rawPrompt") or ""), seed=snap.get("seed"))
+              prompt=(snap.get("rawPrompt") or im.get("prompt") or ""),
+              negative=(snap.get("rawNegative") or im.get("neg") or ""),
+              seed=snap.get("seed"))
 
 
 @app.post("/api/image/upscale")
@@ -2512,13 +2522,21 @@ def import_prompts(r: ImportReq):
                                          importLoraRatio=ratio_key)
                     batch_rows.append((r.batch, idx0 + len(batch_rows), task_name, x["prompt"], x["neg"], ratio,
                                        seed, now(), json.dumps(overrides, ensure_ascii=False) if overrides else None))
-        c.executemany("INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,seed,status,created_at,overrides)"
-                      " VALUES(?,?,?,?,?,?,?, 'pending', ?,?)", batch_rows)
+        # 逐条插入以拿到真实任务 ID，供「导入并立即开始」只派发这一批
+        ids = []
+        for row in batch_rows:
+            cur = c.execute("INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,seed,status,created_at,overrides)"
+                            " VALUES(?,?,?,?,?,?,?, 'pending', ?,?)", row)
+            ids.append(cur.lastrowid)
         if r.negAll.strip():
             c.execute("UPDATE batches SET overrides=json_set(COALESCE(overrides,'{}'),'$.universalNeg',json(?))"
                       " WHERE id=?", (json.dumps(r.negAll.strip(), ensure_ascii=False), r.batch))
         c.execute("UPDATE batches SET updated_at=? WHERE id=?", (now(), r.batch))
-    return {"ok": True, **base, "added": len(batch_rows), "skippedDuplicate": 0 if r.onDuplicate == "keep" else len(dup_rows)}
+    out = {"ok": True, "imported": True, **base, "added": len(batch_rows), "tasks": ids,
+           "skippedDuplicate": 0 if r.onDuplicate == "keep" else len(dup_rows)}
+    if r.start and ids:
+        out.update(SCH.run_batch(r.batch, ids))
+    return out
 
 
 @app.post("/api/batches")

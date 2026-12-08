@@ -210,7 +210,7 @@ export const api = {
         ratios: { v: string; n: number }[]; tags: { v: string; n: number }[] }>(
       `/api/gallery/facets?batch=${batch}&scope=${scope}`),
   reuse: (id: number, scope: 'batch' | 'global' = 'batch', batch?: number, parts?: string[]) =>
-    j<{ applied: Settings; layer: string; batch: number; prompt?: string; seed?: number }>(
+    j<{ applied: Settings; layer: string; batch: number; prompt?: string; negative?: string; seed?: number }>(
       '/api/image/reuse', { id, scope, batch, parts }),
   summary: (batch: number) =>
     j<{ counts: Record<string, number>; total: number; issues: Task[] }>(`/api/stats/summary?batch=${batch}`),

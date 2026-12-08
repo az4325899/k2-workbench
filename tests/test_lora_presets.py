@@ -109,6 +109,29 @@ def test_import_expands_each_prompt_per_lora_preset(env, monkeypatch):
         core.freeze_plan(tasks[0], core.effective_settings(bid, tasks[0]), [], {})
 
 
+def test_import_returns_ids_and_can_start(env, monkeypatch):
+    """P1：解析预览的字段齐全；「加入并开始」只派发本次新任务。"""
+    client, db, bid = env
+    called = {}
+
+    def fake_run(batch, ids, kind="batch"):
+        called.update(batch=batch, ids=list(ids), kind=kind)
+        return {"ok": True, "frozen": len(ids)}
+
+    monkeypatch.setattr(app_mod.SCH, "run_batch", fake_run)
+    text = "001 · 海边\nPOSITIVE PROMPT\ncoastal village at dusk\n===\n002 · 室内\nPOSITIVE PROMPT\nquiet room"
+    preview = client.post("/api/import", json={"batch": bid, "text": text, "dryRun": True}).json()
+    assert preview["total"] == 2 and preview["wouldAdd"] == 2
+    assert preview["preview"][0]["name"] == "海边"
+    assert preview["segments"] == 2 and preview["duplicate"] == 0
+    assert not db.q("SELECT id FROM tasks WHERE batch_id=?", (bid,))
+
+    r = client.post("/api/import", json={"batch": bid, "text": text, "start": True}).json()
+    assert r["imported"] and r["added"] == 2 and len(r["tasks"]) == 2
+    assert called["batch"] == bid and called["ids"] == r["tasks"]
+    assert len(db.q("SELECT id FROM tasks WHERE batch_id=?", (bid,))) == 2
+
+
 def test_preset_rejects_empty(env):
     client, _, _ = env
     r = client.post("/api/lora/presets", json={"name": "空组", "items": []})
