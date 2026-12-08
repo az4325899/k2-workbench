@@ -327,6 +327,54 @@ def test_fixed_import_size_reaches_frozen_workflow(env, edge, second_pass, ratio
     assert (target["width"], target["height"]) == expected
 
 
+def test_favorite_refine_uses_original_graph_and_seed_without_duplicate_tasks(env, monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+
+    db, out = env
+    monkeypatch.setattr(core, "COMFY_ROOT", str(tmp_path / "comfy"))
+    bid, _, iid = _seed_image(db, out)
+    _, _, bad_id = _seed_image(db, out)
+    path = Path(db.q("SELECT path FROM images WHERE id=?", (iid,), one=True)["path"])
+    Image.new("RGB", (960, 1440), (15, 50, 80)).save(path)
+    original = path.read_bytes()
+    loras = [{"name": "A.safetensors", "weight": 0.61, "clipWeight": -0.15}]
+    snap = {"unet": "original.safetensors", "clip": "text.safetensors", "vae": "image.safetensors",
+            "loras": loras, "ratio": "2:3", "cfg": 2.25, "steps": 8, "denoise": 1.0,
+            "sampler": "er_sde", "scheduler": "simple", "finalPrompt": "cinematic sea", "negative": "blur"}
+    snap["workflow"] = core.build_workflow(snap, "cinematic sea", "blur", 0, 960, 1440, 960, 1440, loras, "old")
+    db.x("UPDATE images SET fav=1,seed=0,w=960,h=1440,snapshot=? WHERE id=?", (json.dumps(snap), iid))
+    db.x("UPDATE images SET fav=1 WHERE id=?", (bad_id,))
+    client = TestClient(app_mod.app)
+    request = {"batch": bid, "ids": [iid, iid, bad_id], "edge": 2160}
+    result = client.post("/api/images/refine-favorites", json=request).json()
+    assert len(result["tasks"]) == 1 and [item["id"] for item in result["skipped"]] == [bad_id]
+    tid = result["tasks"][0]
+    row = db.q("SELECT * FROM tasks WHERE id=?", (tid,), one=True)
+    assert (row["seed"], row["ratio"], row["w"], row["h"], row["status"]) == (0, "2:3", 1440, 2160, "pending")
+    refined = json.loads(row["snapshot"])
+    assert refined["loras"] == loras and refined["finalPrompt"] == snap["finalPrompt"]
+    old, graph = snap["workflow"], refined["workflow"]
+    for key in ("1", "2", "3", "4", "5", "30"):
+        assert graph[key] == old[key]
+    assert not any(node["class_type"] == "EmptyLatentImage" for node in graph.values())
+    samp = [node["inputs"] for node in graph.values() if node["class_type"] == "KSampler"]
+    assert len(samp) == 1
+    assert samp[0] == {**old["7"]["inputs"], "latent_image": samp[0]["latent_image"], "steps": 16, "denoise": 0.25}
+    load = next(node["inputs"]["image"] for node in graph.values() if node["class_type"] == "LoadImage")
+    assert (tmp_path / "comfy" / "input" / load).read_bytes() == original == path.read_bytes()
+    assert client.post("/api/images/refine-favorites", json=request).json()["existing"] == [tid]
+    ultra = client.post("/api/images/refine-favorites", json={**request, "edge": 3840}).json()
+    assert len(ultra["tasks"]) == 1 and ultra["tasks"][0] != tid
+    task_4k = db.q("SELECT seed,ratio,w,h,snapshot FROM tasks WHERE id=?", (ultra["tasks"][0],), one=True)
+    assert (task_4k["seed"], task_4k["ratio"], task_4k["w"], task_4k["h"]) == (0, "2:3", 2560, 3840)
+    graph_4k = json.loads(task_4k["snapshot"])["workflow"]
+    scaler = next(node["inputs"] for node in graph_4k.values() if node["class_type"] == "ImageScale")
+    assert (scaler["width"], scaler["height"]) == (2560, 3840)
+    assert client.post("/api/tasks/refreeze", json={"ids": [tid]}).status_code == 409
+    assert core.freeze_batch(bid, [tid]) == {"frozen": 0, "skipped": 1}
+    assert db.q("SELECT snapshot FROM tasks WHERE id=?", (tid,), one=True)["snapshot"] == row["snapshot"]
+
+
 def test_size_patch_keeps_the_pair_in_the_same_scope(env):
     from fastapi.testclient import TestClient
 

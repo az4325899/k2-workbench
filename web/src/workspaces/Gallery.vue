@@ -6,8 +6,8 @@ import Icon from '../components/Icon.vue'
 import Viewer from './Viewer.vue'
 import InspectorDetail from '../inspector/InspectorDetail.vue'
 import ProjectPanel from './ProjectPanel.vue'
-import { S, say, sayAction, sayReview, revealWork } from '../stores/useApp'
-import { api, type ImageRow, type ReviewFolder, type ReviewMark } from '../api'
+import { S, say, sayAction, sayReview, revealWork, openBatchTasks } from '../stores/useApp'
+import { api, ApiError, type ImageRow, type ReviewFolder, type ReviewMark } from '../api'
 import { useDialogFocus } from '../stores/useDialog'
 
 type Layout = 'auto' | 'big' | 'masonry' | 'single'
@@ -443,6 +443,59 @@ const sheetBox = ref<{ cols: number } | null>(null)
 const bulkBusy = ref<'' | 'regen' | 'sheet'>('')
 /** 画廊可能停在「全部批次」上，取当前可写入的目标批次 */
 const targetBatch = computed(() => S.batch || f.batch || 0)
+const refineBox = ref<{ ids: number[]; batch: number; edge: number }>()
+const refineBusy = ref(false)
+const selectingFavorites = ref(false)
+const refineResult = ref<Awaited<ReturnType<typeof api.refineFavorites>>>()
+const refineError = ref('')
+const refineBatches = computed(() => S.batches.filter(batch => !batch.archived))
+const selectedFavorites = computed(() => rows.value.filter(im => im.fav && sel.has(im.id)).map(im => im.id))
+
+async function askRefine(allFavorites = false) {
+  if (selectingFavorites.value) return
+  let ids = selectedFavorites.value
+  if (allFavorites) {
+    selectingFavorites.value = true
+    const request = revision
+    const batch = f.batch
+    const filters = { ...query(0), fav: 1, limit: 200 }
+    const favorites = new Set<number>()
+    try {
+      let offset = 0
+      while (request === revision) {
+        const page = await api.images(batch, { ...filters, offset })
+        if (request !== revision) return
+        for (const item of page.items) favorites.add(item.id)
+        if (!page.items.length || !page.has_more) break
+        offset += page.items.length
+      }
+      if (request !== revision) return
+      ids = [...favorites]
+    } catch (error) {
+      return say('读取收藏失败：' + (error as Error).message)
+    } finally { selectingFavorites.value = false }
+  }
+  if (!ids.length) return say('没有选中的收藏作品')
+  const batch = [f.batch, S.batch].find(id => refineBatches.value.some(b => b.id === id)) || refineBatches.value[0]?.id || 0
+  if (!batch) return say('请先创建一个可用的目标批次')
+  refineError.value = ''
+  refineResult.value = undefined
+  refineBox.value = { ids, batch, edge: 2160 }
+}
+
+async function doRefine() {
+  const box = refineBox.value
+  if (!box || refineBusy.value || refineResult.value) return
+  refineBusy.value = true
+  refineError.value = ''
+  try {
+    refineResult.value = await api.refineFavorites(box.ids, box.batch, box.edge)
+    if (refineResult.value.tasks.length) say(`已创建 ${refineResult.value.tasks.length} 个精修任务`)
+  } catch (error) {
+    refineError.value = error instanceof ApiError && error.status === 404 && error.message === 'Not Found'
+      ? '重启 Studio 加载新版后端后可用' : (error as Error).message
+  } finally { refineBusy.value = false }
+}
 
 function askRegen() {
   if (!sel.size) return say('先选择作品')
@@ -588,6 +641,10 @@ const reuseOpen = ref(false)
 const samplePanel = ref<HTMLElement>()
 const reusePanel = ref<HTMLElement>()
 const regenPanel = ref<HTMLElement>()
+const refinePanel = ref<HTMLElement>()
+useDialogFocus(computed(() => !!refineBox.value), refinePanel, () => {
+  if (!refineBusy.value) refineBox.value = undefined
+})
 const sheetPanel = ref<HTMLElement>()
 const deletePanel = ref<HTMLElement>()
 useDialogFocus(computed(() => !!sample.value), samplePanel, () => { sample.value = null })
@@ -779,7 +836,7 @@ const moreCount = computed(() => [f.name, f.lora, f.ratio, f.source, f.tag, f.da
 const activeFilters = computed(() => [f.q, f.name, f.lora, f.unet, f.rating, f.fav, f.ratio, f.source, f.tag, f.days]
   .filter(Boolean).length)
 const shortName = (v: string) => (v || '').replace(/\.(safetensors|gguf|ckpt)$/i, '')
-const SRC_LBL: Record<string, string> = { manual: '手动输入', tags: '标签抽卡', ai: 'AI 生成', gallery: '画廊复用' }
+const SRC_LBL: Record<string, string> = { manual: '手动输入', tags: '标签抽卡', ai: 'AI 生成', gallery: '画廊复用', refine: '收藏精修' }
 const sourceOpts = computed(() => {
   const seen = new Set(facets.value.sources.map(x => x.v))
   const fixed = Object.keys(SRC_LBL).map(v => ({ v, t: SRC_LBL[v], n: facets.value.sources.find(x => x.v === v)?.n || 0 }))
@@ -870,6 +927,8 @@ const ratioOpts = computed(() => {
       </button>
       <button class="ghost chipbtn" :disabled="reviewOpening" title="同步已有星级和喜欢的原图，再打开分类目录"
               @click="openReviewFolders"><Icon n="folder" :s="14" /> {{ reviewOpening ? '同步中…' : '分类文件夹' }}</button>
+      <button v-if="f.fav" class="chipbtn" :disabled="loading || selectingFavorites || !total"
+              @click="askRefine(true)">{{ selectingFavorites ? '读取收藏…' : '精修当前筛选的收藏' }}</button>
       <button class="chipbtn" :disabled="loading" @click="load(true)">{{ loading ? '读取中…' : '刷新' }}</button>
     </div>
 
@@ -901,6 +960,7 @@ const ratioOpts = computed(() => {
       <button class="ghost tiny" :class="{ on: selRating === 0 }" title="清除星级" @click="bulkRate(0)">☆0</button>
       <button class="ghost tiny" :class="{ on: selFavAll }" title="收藏选中" @click="bulkFav">♥</button>
       <span class="sepv"></span>
+      <button v-if="selectedFavorites.length" class="tiny" @click="askRefine()">精修选中收藏 ({{ selectedFavorites.length }})</button>
       <button class="tiny" @click="exportSel">导出原图</button>
       <button class="tiny" title="用选中作品的快照批量新建待生成任务（每张多个变体）" @click="askRegen">批量再生成</button>
       <button class="tiny" title="把选中作品（或整批）拼成一张对照图" @click="askSheet">联系表</button>
@@ -1050,6 +1110,40 @@ const ratioOpts = computed(() => {
           <button @click="reuse(['prompt', 'loras', 'params'], 'new')">新 Seed 再生成</button>
         </div>
         <div class="acts"><button class="ghost" @click="reuseOpen = false">取消</button></div>
+      </div>
+    </div>
+
+    <div v-if="refineBox" class="mask" @click.self="!refineBusy && (refineBox = undefined)">
+      <div ref="refinePanel" class="dlg" role="dialog" aria-modal="true" aria-labelledby="refine-title" tabindex="-1">
+        <h4 id="refine-title">批量精修 {{ refineBox.ids.length }} 张收藏</h4>
+        <p>按原图低强度重绘，保留画幅、种子、提示词、模型和 LoRA。每张创建一个独立任务。</p>
+        <label class="opt refine-field"><span>目标批次</span>
+          <select v-model.number="refineBox.batch" :disabled="refineBusy || !!refineResult">
+            <option v-for="batch in refineBatches" :key="batch.id" :value="batch.id">{{ batch.name }}</option>
+          </select>
+        </label>
+        <label class="opt refine-field"><span>精修长边</span>
+          <select v-model.number="refineBox.edge" :disabled="refineBusy || !!refineResult">
+            <option :value="1920">1920 px</option>
+            <option :value="2160">2160 px（默认）</option>
+            <option :value="2560">2560 px</option>
+            <option :value="3840">4K · 长边 3840 px</option>
+          </select>
+        </label>
+        <p class="mono">尺寸按原图画幅等比放大，已超过档位的作品按原尺寸精修。</p>
+        <p v-if="refineError" role="alert" class="warn">{{ refineError }}</p>
+        <template v-if="refineResult">
+          <p role="status">已创建 {{ refineResult.tasks.length }} 个 · 已存在 {{ refineResult.existing.length }} 个 · 跳过 {{ refineResult.skipped.length }} 张</p>
+          <ul v-if="refineResult.skipped.length" class="refine-skipped scroll">
+            <li v-for="item in refineResult.skipped" :key="item.id">作品 #{{ item.id }} · {{ item.reason }}</li>
+          </ul>
+        </template>
+        <div class="acts">
+          <button class="ghost" :disabled="refineBusy" @click="refineBox = undefined">{{ refineResult ? '关闭' : '取消' }}</button>
+          <button v-if="!refineResult" class="primary" :disabled="refineBusy" @click="doRefine">{{ refineBusy ? '创建中…' : '创建精修任务' }}</button>
+          <button v-else-if="refineResult.tasks.length || refineResult.existing.length" class="primary"
+                  @click="openBatchTasks(refineBox.batch, 'pending'); refineBox = undefined">去任务中心</button>
+        </div>
       </div>
     </div>
 
@@ -1252,6 +1346,10 @@ const ratioOpts = computed(() => {
   border-radius:var(--r-lg);padding:14px;display:flex;flex-direction:column;gap:8px}
 .dlg h4{margin:0;font-size:var(--fs-13)}
 .dlg p{margin:0;font-size:var(--fs-11-5);color:var(--text-secondary)}
+.refine-field{display:grid;grid-template-columns:5em minmax(0,1fr)}
+.refine-field span{white-space:nowrap}
+.refine-field select{width:100%;min-width:0}
+.refine-skipped{max-height:120px;overflow:auto;margin:0;padding-left:20px;color:var(--text-secondary);font-size:var(--fs-12)}
 .reuse{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
 .reuse button{font-size:var(--fs-11-5);padding:4px 9px}
 .regenform{display:flex;flex-direction:column;gap:7px;margin:2px 0}

@@ -121,6 +121,56 @@ def build_workflow(snap: dict, prompt: str, neg: str, seed: int, w: int, h: int,
     g["9"]["inputs"]["images"] = head
     return g
 
+def build_refine_workflow(source: dict, image: str, seed: int, width: int, height: int,
+                          steps: int, denoise: float, prefix: str) -> dict:
+    """复用作品工作流实际的模型、LoRA 与条件链，仅替换采样起点和精修参数。"""
+    sampler = next((node["inputs"] for node in source.values() if node.get("class_type") == "KSampler"), None)
+    decoder = next((node["inputs"] for node in source.values()
+                    if node.get("class_type") in ("VAEDecode", "VAEDecodeTiled")), None)
+    if not sampler or not decoder or not {"model", "positive", "negative"} <= sampler.keys() or "vae" not in decoder:
+        raise ValueError("原作品缺少可复用的采样或 VAE 节点")
+    graph = {}
+
+    def keep(value):
+        if not (isinstance(value, list) and len(value) == 2 and isinstance(value[0], str)
+                and isinstance(value[1], int) and value[0] in source):
+            return
+        node_id = value[0]
+        if node_id in graph:
+            return
+        node = source[node_id]
+        graph[node_id] = node
+        for item in node.get("inputs", {}).values():
+            keep(item)
+
+    vae = decoder["vae"]
+    for link in (sampler["model"], sampler["positive"], sampler["negative"], vae):
+        keep(link)
+    if any(not isinstance(link, list) or not link or link[0] not in graph
+           for link in (sampler["model"], sampler["positive"], sampler["negative"], vae)):
+        raise ValueError("原作品的模型或提示词条件链不完整")
+
+    def add(node, inputs):
+        key = str(len(graph) + 1000)
+        while key in graph:
+            key = str(int(key) + 1)
+        graph[key] = {"class_type": node, "inputs": inputs}
+        return [key, 0]
+
+    sample_w, sample_h = (max(8, round(n / 8) * 8) for n in (width, height))
+    scale = {"upscale_method": "bicubic", "crop": "disabled"}
+    tile = {"tile_size": 512, "overlap": 64, "temporal_size": 64, "temporal_overlap": 8}
+    pixels = add("LoadImage", {"image": image})
+    pixels = add("ImageScale", {**scale, "image": pixels, "width": sample_w, "height": sample_h})
+    latent = add("VAEEncodeTiled", {**tile, "pixels": pixels, "vae": vae})
+    latent = add("KSampler", {**sampler, "latent_image": latent, "seed": seed, "steps": steps, "denoise": denoise})
+    pixels = add("VAEDecodeTiled", {**tile, "samples": latent, "vae": vae})
+    if (sample_w, sample_h) != (width, height):
+        pixels = add("ImageScale", {**scale, "image": pixels, "width": width, "height": height})
+    add("SaveImage", {"images": pixels, "filename_prefix": prefix})
+    return graph
+
+
 MIN_UP_STEPS = 4        # 二阶段最少步数：1–3 步会把 LatentUpscale 的伪影固化（实测网格纹）
 
 def validate_upscale(s: dict) -> list[str]:

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import math
 import shutil
 import json
 import os
@@ -27,8 +28,11 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from PIL import Image
+
 import core
 import meta_reader
+from workflow_builder import build_refine_workflow
 from core import DB, SCH, notes, lora_lib, parse_prompts, now, jload, LORA_NOTES, SAMPLES
 
 app = FastAPI(title="Krea Studio", version="2.1.3")
@@ -106,6 +110,12 @@ class BatchRegenReq(BaseModel):
     variants: int = Field(2, ge=1, le=8)      # 每张图生成几个变体
     seedMode: str = "new"                     # same | new
     loraJitter: bool = False                  # 变体间是否扰动 LoRA 权重
+
+
+class RefineFavoritesReq(BaseModel):
+    ids: list[int] = Field(min_length=1)
+    batch: int = Field(gt=0)
+    edge: Literal[1920, 2160, 2560, 3840] = 2160
 
 
 class ExportReq(BaseModel):
@@ -2762,6 +2772,8 @@ def _refreeze_tasks(rows: list[dict]):
             previous = json.loads(row.get("snapshot") or "{}")
         except ValueError:
             previous = {}
+        if isinstance(previous, dict) and previous.get("refine"):
+            raise HTTPException(409, f"任务 #{row['id']} 使用原作品快照，请从作品画廊重新创建精修任务")
         if isinstance(previous, dict) and previous.get("matrix"):
             eff.update(previous)
             eff.update(json.loads(row.get("overrides") or "{}"))
@@ -3291,6 +3303,97 @@ def regen_batch(r: BatchRegenReq):
             "error": skipped[0].get("reason") or "没有可复用的作品",
             "created": [], "skipped": skipped})
     return ok(tasks=created, count=len(created), skipped=skipped)
+
+
+def _favorite_refine_plan(im: dict, edge: int, roots: list[str]):
+    snapshot = json.loads(im.get("snapshot") or "{}")
+    source = snapshot.get("workflow") if isinstance(snapshot, dict) else None
+    if not isinstance(source, dict) or not source or any(not snapshot.get(k) for k in ("unet", "clip", "vae")):
+        raise ValueError("缺少完整的原始生成快照")
+    seed = im.get("seed")
+    if seed is None:
+        seed = snapshot.get("seed")
+    if type(seed) is not int or seed < 0:
+        raise ValueError("缺少有效的原始种子")
+    path = _safe(im["path"], roots=roots)
+    with Image.open(path) as original:
+        width, height = original.size
+        extension = {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp"}.get(original.format)
+    if not extension or min(width, height) < 64 or max(width, height) > 4096:
+        raise ValueError("源图格式或尺寸超出精修范围")
+    if (im.get("w"), im.get("h")) != (width, height):
+        raise ValueError("源文件尺寸与作品记录不一致")
+    common = math.gcd(width, height)
+    unit_w, unit_h = width // common, height // common
+    scale = max(common, edge // max(unit_w, unit_h))
+    fw, fh = unit_w * scale, unit_h * scale
+    digest = _review_digest(path)
+    stage = f"studio_refine/{digest}{extension}"
+    name = f"精修 · 作品{im['id']} · {im.get('name') or ''}"[:100]
+    steps, denoise = 16, 0.25
+    graph = build_refine_workflow(source, stage, seed, fw, fh, steps, denoise,
+                                  f"studio/refine_{im['id']}_{max(fw, fh)}")
+    cfg_hash = core.sha(json.dumps([im["id"], graph], sort_keys=True))
+    ratio = snapshot.get("ratio") or im.get("ratio") or f"{unit_w}:{unit_h}"
+    refine = {"sourceImageId": im["id"], "sha256": digest, "sourceSteps": snapshot.get("steps"),
+              "steps": steps, "denoise": denoise}
+    snapshot.update(seed=seed, bw=width, bh=height, fw=fw, fh=fh, stage2w=fw, stage2h=fh,
+                    outW=fw, outH=fh, ratio=ratio, workflow=graph, frozen_at=now(),
+                    derived_from_image=im["id"], steps=steps, denoise=denoise,
+                    up=1, upMode="direct", upPasses=1, refine=refine)
+    return snapshot, cfg_hash, name, path, stage, digest
+
+
+@app.post("/api/images/refine-favorites")
+def refine_favorites(r: RefineFavoritesReq):
+    if not DB.q("SELECT 1 FROM batches WHERE id=? AND COALESCE(archived,0)=0", (r.batch,), one=True):
+        raise HTTPException(404, "目标批次不存在或已归档")
+    ids = list(dict.fromkeys(r.ids))
+    images = {row["id"]: row for row in DB.q(
+        "SELECT i.*,t.name FROM images i LEFT JOIN tasks t ON t.id=i.task_id "
+        "WHERE i.id IN (SELECT value FROM json_each(?))", (json.dumps(ids),))}
+    roots = _allowed_file_roots()
+    comfy_input = os.path.realpath(os.path.join(core.COMFY_ROOT, "input"))
+    candidates, skipped, created, existing = [], [], [], []
+    for iid in ids:
+        im = images.get(iid)
+        if not im or not im.get("fav"):
+            skipped.append({"id": iid, "reason": "作品不存在或未收藏"})
+            continue
+        try:
+            snap, key, name, source, stage, digest = _favorite_refine_plan(im, r.edge, roots)
+            folder = _review_dir(comfy_input, "studio_refine")
+            os.makedirs(folder, exist_ok=True)
+            _review_copy(source, os.path.join(comfy_input, stage), digest)
+            candidates.append((iid, snap, key, name))
+        except HTTPException as e:
+            skipped.append({"id": iid, "reason": str(e.detail)})
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            skipped.append({"id": iid, "reason": str(e)})
+    with DB.lock, DB.conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if not c.execute("SELECT 1 FROM batches WHERE id=? AND COALESCE(archived,0)=0", (r.batch,)).fetchone():
+            raise HTTPException(404, "目标批次不存在或已归档")
+        idx = c.execute("SELECT COALESCE(MAX(idx),-1)+1 FROM tasks WHERE batch_id=?", (r.batch,)).fetchone()[0]
+        for iid, snap, key, name in candidates:
+            if not c.execute("SELECT 1 FROM images WHERE id=? AND fav=1", (iid,)).fetchone():
+                skipped.append({"id": iid, "reason": "作品已取消收藏或删除"})
+                continue
+            found = c.execute("SELECT id FROM tasks WHERE batch_id=? AND cfg_hash=? AND status<>'cancelled' LIMIT 1",
+                              (r.batch, key)).fetchone()
+            if found:
+                existing.append(found["id"])
+                continue
+            source_info = {"origin": "refine", **snap["refine"]}
+            created.append(c.execute(
+                "INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,seed,w,h,status,snapshot,cfg_hash,creation_source,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,'pending',?,?,?,?)",
+                (r.batch, idx + len(created), name, snap.get("rawPrompt", snap.get("finalPrompt", "")),
+                 snap.get("rawNegative", snap.get("negative", "")), snap["ratio"], snap["seed"], snap["fw"], snap["fh"],
+                 json.dumps(snap, ensure_ascii=False), key, json.dumps(source_info), now())).lastrowid)
+    if created:
+        SCH.broadcast({"type": "state"})
+    return ok(tasks=created, existing=existing, skipped=skipped)
 
 
 def _safe_roots():
