@@ -236,7 +236,13 @@ git checkout -- web/src
 
 ## 9. 本地提交记录
 
-本轮改动在分支 `refactor/p0-workbench`，**未推送 GitHub 主分支**（按项目约定需先审查）。提交见下节 `git log`。
+本轮改动在分支 `refactor/p0-workbench`，**未推送 GitHub**（按约定先审查再合并）。
+
+- 提交：`e55a8a6` — `Refactor workbench into three-pane canvas layout (P0)`
+- 基于：`54305a5`（`main` / `v2.1.4`）
+- 变更：22 files changed, 1489 insertions(+), 826 deletions(-)
+
+生产工作台（`127.0.0.1:8788`）在批次 46 全部完成后（pending 0 / running 0）重启一次，加载了本轮后端：`/api/openapi.json` 已能读到 `ComposeReq.seed` 与 `negDisabled`，界面 200 张缩略图与主图正常、无控制台错误。若需回退，执行第 8 节并重启即可。
 
 截图见 `docs/p0-refactor/`：
 
