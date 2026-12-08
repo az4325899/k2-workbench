@@ -121,7 +121,7 @@ function startDrag(e: PointerEvent) {
 </script>
 
 <template>
-  <div class="shell" :class="[S.ws, { 'task-inspector': S.ws === 'queue' && S.scope === 'task' && S.selTasks.size }]">
+  <div class="shell" :class="[S.ws, { 'task-inspector': S.ws === 'queue' && S.scope === 'task' && S.selTasks.size, zen: S.zen }]">
     <TopBar @import="S.drawer = 'import'" />
     <NavRail />
     <main v-if="!S.ready" class="startup" aria-live="polite">
@@ -138,7 +138,7 @@ function startDrag(e: PointerEvent) {
     <ModelCenter v-else-if="S.ws === 'lora'" />
     <QueueWorkspace v-else-if="S.ws === 'queue'" />
     <MatrixWorkspace v-else-if="S.ws === 'matrix'" />
-    <template v-if="S.ready && S.ws === 'work'">
+    <template v-if="S.ready && S.ws === 'work' && !S.zen">
       <div class="rz rz-r" @pointerdown="startDrag"></div>
       <InspectorDetail v-if="S.inspMode === 'detail' && S.detailId" />
       <Inspector v-else />
@@ -165,6 +165,7 @@ function startDrag(e: PointerEvent) {
   grid-template-rows:44px minmax(0,1fr) 30px}
 .shell.lora,.shell.queue,.shell.matrix,.shell.gallery,.shell.library{grid-template-columns:var(--nav-w,176px) minmax(0,1fr)}
 .shell.queue.task-inspector{grid-template-columns:var(--nav-w,176px) minmax(0,1fr) min(340px,30vw)}
+.shell.zen{grid-template-columns:var(--nav-w,176px) minmax(0,1fr)}
 .toast{position:fixed;right:16px;bottom:42px;z-index:120;display:flex;align-items:center;gap:10px;
   max-width:min(560px,72vw);padding:8px 10px 8px 12px;background:var(--bg-elevated);
   border:1px solid var(--border-default);border-left:2px solid var(--accent);border-radius:6px;

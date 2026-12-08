@@ -20,8 +20,9 @@ const stepTxt = computed(() => (props.total ? `STEP ${String(props.step).padStar
 
     <img v-if="preview" class="pv" :src="preview" alt="" />
     <div v-else class="idle"></div>
+    <span v-if="preview" class="pvtag mono">采样预览 · 非最终解码</span>
 
-    <div class="hud">
+    <div class="hud" :class="{ onpreview: !!preview }">
       <span class="mono">{{ stepTxt }}</span>
       <span v-if="label" class="mono sub">{{ label }}</span>
     </div>
@@ -33,8 +34,10 @@ const stepTxt = computed(() => (props.total ? `STEP ${String(props.step).padStar
 .finder{position:relative;width:100%;background:var(--bg-canvas);overflow:hidden;
   box-shadow:inset 0 0 0 1px var(--border-subtle)}
 .idle{position:absolute;inset:0;background:var(--bg-canvas)}
-.pv{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;
-  filter:saturate(.95) contrast(1.04) brightness(1.06);animation:fade .28s var(--ease)}
+.pv{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;
+  animation:fade .28s var(--ease)}
+.pvtag{position:absolute;right:6px;top:6px;padding:0 5px;border-radius:3px;
+  background:rgba(0,0,0,.55);color:#d9dade;font-size:var(--fs-9-5);letter-spacing:.02em}
 @keyframes fade{from{opacity:0}to{opacity:1}}
 .c{position:absolute;width:10px;height:10px;border:1px solid var(--border-selected)}
 .tl{left:8px;top:8px;border-right:0;border-bottom:0}
@@ -45,6 +48,8 @@ const stepTxt = computed(() => (props.total ? `STEP ${String(props.step).padStar
   gap:4px;color:var(--text-primary)}
 .hud .mono{font-size:var(--fs-11-5);letter-spacing:.14em;color:var(--text-primary)}
 .hud .sub{font-size:var(--fs-10);color:var(--text-group);letter-spacing:.06em}
+.hud.onpreview{align-items:flex-start;justify-content:flex-end;padding:0 10px 10px}
+.hud.onpreview .mono,.hud.onpreview .sub{color:#ECEDEF;text-shadow:0 1px 3px rgba(0,0,0,.9)}
 .thread{position:absolute;left:0;right:0;bottom:0;height:2px;background:var(--border-subtle)}
 .thread i{display:block;height:100%;background:var(--accent);transition:width 200ms var(--ease)}
 </style>

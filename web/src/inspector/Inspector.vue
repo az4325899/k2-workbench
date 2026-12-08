@@ -9,7 +9,8 @@ import SearchSelect from '../components/SearchSelect.vue'
 import LoraStack from './LoraStack.vue'
 import LoraGroups from './LoraGroups.vue'
 import WorkflowPanel from '../components/WorkflowPanel.vue'
-import { S, writeSetting, say, loadScope } from '../stores/useApp'
+import { S, say, loadScope } from '../stores/useApp'
+import { D, paramWrite, primaryAction, queueMode, saveParam, submit } from '../stores/useDraft'
 import { api, type OutputSizePatch } from '../api'
 
 defineProps<{ taskRepair?: boolean }>()
@@ -74,12 +75,45 @@ function setScope(v: string) {
   S.scopeData = null
   loadScope()
 }
-const put = (k: string, v: any) => writeSetting(k, v)
 
 async function followUp(k: string) {
   await api.unlock([...S.selTasks], [k])
   await loadScope()
   say(`「${k}」已恢复跟随上级`)
+}
+
+/* ---------------- 参数来源与写入口径 ---------------- */
+/** 全=继承全局；批=本批次覆盖；锁=单任务锁定 */
+function layerOf(k: string): 'global' | 'batch' | 'task' {
+  if (S.scope === 'task' && isLocked(k)) return 'task'
+  if (S.scopeData?.batch && (S.scopeData.batch as any)[k] !== undefined) return 'batch'
+  return 'global'
+}
+/** 恢复继承：任务层解锁；批次层删除覆盖 */
+async function restoreInherit(k: string) {
+  try {
+    if (S.scope === 'task' && S.selTasks.size) await api.unlock([...S.selTasks], [k])
+    else if (S.batch) await api.batchOverrides(S.batch, { [k]: null } as any)
+    await loadScope()
+    say(`「${k}」已恢复继承${S.scope === 'task' ? '上级' : '全局'}`)
+  } catch (e: any) { say('恢复继承失败：' + e.message) }
+}
+
+/** 全局作用域下不改批次覆盖值：明确说明，而不是悄悄写批次层 */
+async function put(k: string, v: any) {
+  if (S.scope === 'global' && layerOf(k) === 'batch') {
+    say(`「${k}」当前由本批次覆盖（显示的值来自批次）。要改这个批次请切到「批次」作用域；改全局默认不影响它`)
+    return
+  }
+  await saveParam(k, v)
+}
+
+async function runPending() {
+  if (!S.batch) return
+  try {
+    const r = await api.run(S.batch)
+    say(r.ok ? '已开始派发待生成任务' : '无法开始：' + r.error)
+  } catch (e: any) { say('运行失败：' + e.message) }
 }
 
 /* ---------------- 模型感知参数配置 ---------------- */
@@ -314,17 +348,6 @@ const isOverridden = (k: string) => {
   if (S.scope === 'batch') return !!(d.batch as any)?.[k]
   return false
 }
-async function unlock(k: string) {
-  if (S.scope !== 'task' || !S.selTasks.size) {
-    say('切到「任务」作用域并勾选任务后，才能恢复继承')
-    return
-  }
-  try {
-    await api.unlock([...S.selTasks], [k])
-    await loadScope()
-    say(`已恢复 ${k} 的继承`)
-  } catch (e: any) { say('恢复失败：' + e.message) }
-}
 const loraModeView = computed(() => {
   const m = String(eff('loraMode') || 'none')
   return m === 'custom_pool' ? 'random' : m   // 旧数据兼容：自选池已并入随机
@@ -367,6 +390,13 @@ const squeezed = computed(() => {
 })
 
 const loraGroups = computed(() => (eff('loraGroups') || []) as any[])
+function focusModel() {
+  modelOpen.value = true
+  scrollTo('.sec-model')
+}
+function scrollTo(sel: string) {
+  document.querySelector(`.insp ${sel}`)?.scrollIntoView({ block: 'start' })
+}
 function onPoolChange(v: string) {
   put('loraPool', v)
   // 首次切到分组时给一张空卡片，避免用户面对空白不知道从哪下手
@@ -375,7 +405,26 @@ function onPoolChange(v: string) {
   }
 }
 const est = computed(() => S.tasks.filter(t => t.status === 'pending').length)
-const draftN = computed(() => S.tasks.filter(t => t.status === 'draft').length)
+
+/* ---------------- 参数概览：高频项常驻可见 ---------------- */
+const shortModel = (v: string) => String(v || '').split(/[\\/]/).pop()?.replace(/\.(safetensors|gguf|ckpt)$/i, '') || '未设置'
+const readout = computed(() => ({
+  model: shortModel(String(eff('unet') || '')),
+  steps: Number(eff('steps') ?? 0),
+  cfg: Number(eff('cfg') ?? 0),
+  sampler: `${String(eff('sampler') || '—')} · ${String(eff('scheduler') || '—')}`,
+  ratio: ratioNow.value,
+  size: `${plan.value.fw} × ${plan.value.fh}`,
+  lora: loraSummary.value,
+  seed: D.seedMode === 'fixed' ? `固定 ${D.seed}` : '每张随机',
+}))
+const passFlow = computed(() => {
+  const p = plan.value
+  if (p.direct) return `单阶段直出 ${p.fw} × ${p.fh} · 一次采样`
+  const parts = [`首次 ${p.bw} × ${p.bh}`, `放大 ×${p.up}`, `二次 ${p.stageW} × ${p.stageH}`]
+  if (p.fw !== p.stageW || p.fh !== p.stageH) parts.push(`最终 ${p.fw} × ${p.fh}`)
+  return parts.join(' → ')
+})
 </script>
 
 <template>
@@ -389,16 +438,30 @@ const draftN = computed(() => S.tasks.filter(t => t.status === 'draft').length)
       <Seg v-if="!taskRepair" class="scopeseg" :model-value="S.scope" :options="scopeOpts" @update:model-value="setScope" />
     </div>
     <div class="scopehint mono">
-      {{ S.scope === 'global' ? '作用于所有批次 · 默认值'
-        : S.scope === 'batch' ? '仅覆盖当前批次 · 未改字段跟随全局'
-        : `锁定 ${S.selTasks.size} 个任务 · 未改字段跟随批次` }}
+      {{ S.scope === 'global' ? '全局默认值 · 作用于所有批次的新任务'
+        : S.scope === 'batch' ? '参数作用于本批次的新生成任务 · 未覆盖项跟随全局'
+        : `锁定 ${S.selTasks.size} 个任务 · 未覆盖项跟随批次` }}
       <span v-if="S.scopeData?.mixed?.length" class="mixed"> · 混合 {{ S.scopeData.mixed.length }} 项</span>
+      <span class="legend" title="全＝继承全局；批＝本批次覆盖；锁＝单任务锁定">全 / 批 / 锁 = 来源</span>
     </div>
 
-    <div class="tabbar">
-      <Seg class="tabseg" :model-value="paramTab"
-           :options="[{ v: 'lora', t: 'LoRA 挂载' }, { v: 'post', t: '后处理' }, { v: 'out', t: '输出' }]"
-           @update:model-value="openCard" />
+    <div class="readoutbar" role="status" aria-label="当前生效参数概览">
+      <button class="ro" title="当前底模" @click="focusModel">
+        <span>模型</span><b>{{ readout.model }}</b>
+      </button>
+      <div class="ro"><span>Steps</span><b>{{ readout.steps }}</b></div>
+      <div class="ro"><span>CFG</span><b>{{ readout.cfg }}</b></div>
+      <div class="ro"><span>采样</span><b>{{ readout.sampler }}</b></div>
+      <button class="ro" title="查看输出尺寸" @click="scrollTo('.sec-size')"><span>比例</span><b>{{ readout.ratio }}</b></button>
+      <button class="ro" title="查看输出尺寸" @click="scrollTo('.sec-size')"><span>最终</span><b>{{ readout.size }}</b></button>
+      <button class="ro" title="查看 LoRA 挂载" @click="scrollTo('.sec-lora')"><span>LoRA</span><b>{{ readout.lora }}</b></button>
+      <button class="ro" title="查看采样与种子" @click="scrollTo('.sec-sampling')"><span>Seed</span><b>{{ readout.seed }}</b></button>
+    </div>
+
+    <div class="tabbar" role="group" aria-label="其他配置">
+      <button class="ghost tiny" @click="openCard('post')">后处理</button>
+      <button class="ghost tiny" @click="openCard('out')">输出目录</button>
+      <button class="ghost tiny" @click="openCard('lora')">随机/分组规则</button>
     </div>
 
     <Teleport to="body">
@@ -414,20 +477,10 @@ const draftN = computed(() => S.tasks.filter(t => t.status === 'draft').length)
     <section v-if="paramTab === 'lora'">
       <div class="tab-sum"><span class="gsum mono">{{ loraSummary }}</span></div>
       <div class="pad">
-        <Seg :model-value="loraModeView"
-             :options="[{ v: 'none', t: '无' }, { v: 'fixed', t: '固定' }, { v: 'random', t: '随机' }]"
-             @update:model-value="(v: string) => put('loraMode', v)" />
-
-        <div v-if="legacyPool" class="hint" style="margin-top:6px;color:var(--warning)">
-          「自选池」已移除。该批次仍在用自选清单（{{ legacyPicks.length }} 个），
-          <button class="ghost tiny" style="margin-left:2px" @click="migrateLegacyPool">转为固定列表</button>
-        </div>
-        <div v-if="eff('loraMode') === 'fixed'" style="margin-top:8px">
-          <LoraStack :list="(eff('loraFixed') || []) as any[]"
-                     @commit="(v: any[]) => put('loraFixed', v)" @add="S.picker = true" />
-        </div>
-
-        <div v-else-if="['random', 'custom_pool'].includes(String(eff('loraMode')))" style="margin-top:8px">
+        <p v-if="!['random', 'custom_pool'].includes(String(eff('loraMode')))" class="hint" style="margin:0">
+          当前不是随机模式。把上方「随机抽取」打开后，这里配置候选池、分组和权重区间。
+        </p>
+        <div v-else-if="['random', 'custom_pool'].includes(String(eff('loraMode')))">
           <div class="field">
             <label class="lbl">候选池</label>
             <select :value="eff('loraPool')" @change="onPoolChange(($event.target as HTMLSelectElement).value)">
@@ -450,10 +503,10 @@ const draftN = computed(() => S.tasks.filter(t => t.status === 'draft').length)
           <div v-if="eff('loraPool') !== 'groups'" class="two" style="margin-top:6px">
             <ParamField :model-value="eff('loraMin')" :cfg="{ min: 0, max: 6, step: 1, precision: 0, def: 1 }"
                         label="每图最少" @update:model-value="(v: number) => put('loraMin', v)"
-                      :overridden="isOverridden('loraMin')" @unlock="unlock('loraMin')" />
+                      :overridden="isOverridden('loraMin')" :layer="layerOf('loraMin')" @unlock="restoreInherit('loraMin')" />
             <ParamField :model-value="eff('loraMax')" :cfg="{ min: 0, max: 6, step: 1, precision: 0, def: 2 }"
                         label="最多" @update:model-value="(v: number) => put('loraMax', v)"
-                      :overridden="isOverridden('loraMax')" @unlock="unlock('loraMax')" />
+                      :overridden="isOverridden('loraMax')" :layer="layerOf('loraMax')" @unlock="restoreInherit('loraMax')" />
           </div>
           <div style="margin-top:8px">
             <RangeField :min="0.05" :max="1.5" :step="0.01" label="随机权重区间"
@@ -466,12 +519,11 @@ const draftN = computed(() => S.tasks.filter(t => t.status === 'draft').length)
             <ParamField :model-value="Number(eff('loraWSumMax') ?? 1.8)"
                         :cfg="{ min: 0.4, max: 4, step: 0.1, precision: 1, def: 1.8 }"
                         label="合计权重上限" @update:model-value="(v: number) => put('loraWSumMax', v)"
-                      :overridden="isOverridden('loraWSumMax')" @unlock="unlock('loraWSumMax')" />
+                      :overridden="isOverridden('loraWSumMax')" :layer="layerOf('loraWSumMax')" @unlock="restoreInherit('loraWSumMax')" />
           </div>
           <div class="hint" v-if="squeezed" style="margin-top:6px;color:var(--warning)">
             最多 {{ eff('loraMax') }} 个 × 单重上限 {{ eff('loraWMax') }} 超过合计上限，抽到的权重会被等比压扁
           </div>
-          <button style="margin-top:8px;width:100%" @click="S.picker = true">挑选并切换为固定挂载</button>
         </div>
       </div>
     </section>
@@ -481,7 +533,7 @@ const draftN = computed(() => S.tasks.filter(t => t.status === 'draft').length)
         <ParamField :model-value="Number(eff('sharpen') ?? 30)"
                     :cfg="sharpenCfg"
                     label="锐化" unit="%" @update:model-value="(v: number) => put('sharpen', v)"
-                      :overridden="isOverridden('sharpen')" @unlock="unlock('sharpen')" />
+                      :overridden="isOverridden('sharpen')" :layer="layerOf('sharpen')" @unlock="restoreInherit('sharpen')" />
         <div class="hint" style="margin-top:4px">保存时对成图做 UnsharpMask 后处理，0 = 关闭</div>
       </div>
     </section>
@@ -498,7 +550,61 @@ const draftN = computed(() => S.tasks.filter(t => t.status === 'draft').length)
         </div>
       </div>
     </Teleport>
-    <section>
+    <section class="sec-sampling">
+      <div class="grp">采样与种子</div>
+      <div class="pad">
+        <ParamField :model-value="eff('steps')" :cfg="cfgOf('steps')" label="步数"
+                    @update:model-value="(v: number) => put('steps', v)"
+                      :overridden="isOverridden('steps')" :layer="layerOf('steps')" @unlock="restoreInherit('steps')" />
+        <div class="two" style="margin-top:8px">
+          <ParamField :model-value="eff('cfg')" :cfg="cfgOf('cfg')" label="CFG"
+                      @update:model-value="(v: number) => put('cfg', v)"
+                      :overridden="isOverridden('cfg')" :layer="layerOf('cfg')" @unlock="restoreInherit('cfg')" />
+          <ParamField :model-value="eff('denoise')" :cfg="cfgOf('denoise')" label="denoise"
+                      @update:model-value="(v: number) => put('denoise', v)"
+                      :overridden="isOverridden('denoise')" :layer="layerOf('denoise')" @unlock="restoreInherit('denoise')" />
+        </div>
+        <div v-if="Number(eff('cfg') ?? 1) <= 1.01" class="hint cfg-off" role="status">
+          当前 CFG = {{ Number(eff('cfg') ?? 1) }}：负面提示词不参与采样，写多写少都不影响这张图。要让它生效，把 CFG 调到 1.05 以上。
+        </div>
+        <div class="seedrow">
+          <span class="parameter-label">Seed</span>
+          <Seg aria-label="Seed 模式" :model-value="D.seedMode"
+               :options="[{ v: 'random', t: '每张随机' }, { v: 'fixed', t: '固定' }]"
+               @update:model-value="(v: string) => (D.seedMode = v as 'random' | 'fixed')" />
+          <input v-if="D.seedMode === 'fixed'" v-model.number="D.seed" class="mono seedin" type="number"
+                 min="0" step="1" aria-label="固定 Seed" placeholder="Seed" />
+          <span v-else class="hint seedhint">任务冻结时分配</span>
+        </div>
+        <div class="seedrow" style="margin-top:6px" v-if="D.seedMode === 'fixed'">
+          <span class="parameter-label"></span>
+          <span class="hint">固定 Seed：本批新任务都用这个种子，结果可精确复现。</span>
+        </div>
+        <div class="seedrow" style="margin-top:6px">
+          <span class="parameter-label">快速预设</span>
+          <div class="presetrow">
+            <button class="ghost tiny" title="Steps 12 · CFG 1.7（候选生产预设）"
+                    @click="put('steps', 12); put('cfg', 1.7)">12 步 · CFG 1.7</button>
+            <button class="ghost tiny" title="Steps 8 · CFG 1.6（快速出图）"
+                    @click="put('steps', 8); put('cfg', 1.6)">8 步 · CFG 1.6</button>
+          </div>
+        </div>
+        <div style="margin-top:8px">
+          <SearchSelect :model-value="eff('sampler')" :options="samplers" :stale="S.caps.stale"
+                        ckey="sampler" label="采样器" @update:model-value="(v: string) => put('sampler', v)" />
+        </div>
+        <div style="margin-top:8px">
+          <SearchSelect :model-value="eff('scheduler')" :options="schedulers" :stale="S.caps.stale"
+                        ckey="scheduler" label="调度器" @update:model-value="(v: string) => put('scheduler', v)" />
+        </div>
+        <div class="row" style="margin-top:6px">
+          <button class="ghost tiny" @click="refreshCaps">刷新能力</button>
+          <span class="hint mono">{{ samplers.length }} / {{ schedulers.length }}</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="sec-model">
       <div class="grp">模型与工作流</div>
       <div class="pad">
         <div class="field">
@@ -529,7 +635,39 @@ const draftN = computed(() => S.tasks.filter(t => t.status === 'draft').length)
       </div>
     </section>
 
-    <section>
+    <section class="sec-lora">
+      <div class="grp">
+        <span>LoRA 挂载</span>
+        <span class="gsum mono">{{ loraSummary }}</span>
+      </div>
+      <div class="pad">
+        <Seg aria-label="LoRA 策略" :model-value="loraModeView"
+             :options="[{ v: 'none', t: '不使用' }, { v: 'fixed', t: '固定挂载' }, { v: 'random', t: '随机抽取' }]"
+             @update:model-value="(v: string) => put('loraMode', v)" />
+        <div v-if="legacyPool" class="hint" style="margin-top:6px;color:var(--warning)">
+          「自选池」已并入固定列表（{{ legacyPicks.length }} 个），
+          <button class="ghost tiny" style="margin-left:2px" @click="migrateLegacyPool">转为固定列表</button>
+        </div>
+        <div v-if="eff('loraMode') === 'fixed'" style="margin-top:8px">
+          <LoraStack :list="(eff('loraFixed') || []) as any[]"
+                     @commit="(v: any[]) => put('loraFixed', v)" @add="S.picker = true" />
+        </div>
+        <div v-else-if="['random', 'custom_pool'].includes(String(eff('loraMode')))" style="margin-top:8px">
+          <p class="hint" style="margin:0 0 6px">
+            每张图按规则抽取，当前：<b>{{ loraSummary }}</b>
+            <template v-if="String(eff('loraPool')) === 'groups'"> · 组间不串池</template>
+            <template v-else> · 权重 {{ Number(eff('loraWMin') ?? 0.45).toFixed(2) }}–{{ Number(eff('loraWMax') ?? 0.6).toFixed(2) }}，合计上限 {{ Number(eff('loraWSumMax') ?? 1.8) }}</template>
+          </p>
+          <div class="row">
+            <button class="ghost tiny" @click="openCard('lora')">候选池与分组规则</button>
+            <button class="ghost tiny" @click="S.picker = true">挑选并切换为固定</button>
+          </div>
+        </div>
+        <p v-else class="hint" style="margin:6px 0 0">不使用 LoRA：本批次新任务不挂载任何 LoRA。</p>
+      </div>
+    </section>
+
+    <section class="sec-size">
       <div class="grp size-heading">
         <span>输出尺寸</span>
         <output class="mono size-value" :class="{ blocked: plan.blocked }" aria-label="预计最终尺寸"
@@ -577,8 +715,7 @@ const draftN = computed(() => S.tasks.filter(t => t.status === 'draft').length)
         </div>
         <div class="hint" v-else style="margin-top:6px">单阶段直出：按输出尺寸采样一次，不插二段放大。</div>
         <div class="hint mono size-meta">
-          <span v-if="plan.bw !== plan.fw || plan.bh !== plan.fh">首采 {{ plan.bw }} × {{ plan.bh }} · </span>
-          {{ ratioLabel(plan.fw, plan.fh, ratioNow) }} · {{ plan.mp.toFixed(2) }} MP
+          {{ passFlow }}
         </div>
         <div class="hint" style="margin-top:6px">
           {{ plan.direct
@@ -602,38 +739,38 @@ const draftN = computed(() => S.tasks.filter(t => t.status === 'draft').length)
                             :cfg="{ min: 1.05, max: 2, step: 0.05, precision: 2, common: [1.2, 1.6], def: 1.35 }"
                             label="每轮倍数" unit="×"
                             @update:model-value="(v: number) => put('upPassFactor', v)"
-                            :overridden="isOverridden('upPassFactor')" @unlock="unlock('upPassFactor')" />
+                            :overridden="isOverridden('upPassFactor')" :layer="layerOf('upPassFactor')" @unlock="restoreInherit('upPassFactor')" />
                 <ParamField :model-value="eff('upPassDenoise') ?? 0.3"
                             :cfg="{ min: 0.05, max: 0.9, step: 0.01, precision: 2, common: [0.2, 0.4], def: 0.3 }"
                             label="追加 denoise"
                             @update:model-value="(v: number) => put('upPassDenoise', v)"
-                            :overridden="isOverridden('upPassDenoise')" @unlock="unlock('upPassDenoise')" />
+                            :overridden="isOverridden('upPassDenoise')" :layer="layerOf('upPassDenoise')" @unlock="restoreInherit('upPassDenoise')" />
               </div>
               <div style="margin-top:6px">
                 <ParamField :model-value="eff('upPassSteps') ?? 8"
                             :cfg="{ min: 4, max: 30, step: 1, precision: 0, common: [6, 12], def: 8 }"
                             label="追加步数"
                             @update:model-value="(v: number) => put('upPassSteps', v)"
-                            :overridden="isOverridden('upPassSteps')" @unlock="unlock('upPassSteps')" />
+                            :overridden="isOverridden('upPassSteps')" :layer="layerOf('upPassSteps')" @unlock="restoreInherit('upPassSteps')" />
               </div>
             </template>
             <template v-if="upModeNow !== 'direct'">
               <div class="two" :class="{ 'second-stage': passExtra }">
                 <ParamField :model-value="eff('upSteps')" :cfg="cfgOf('upSteps')" label="二段步数"
                             @update:model-value="(v: number) => put('upSteps', v)"
-                            :overridden="isOverridden('upSteps')" @unlock="unlock('upSteps')" />
+                            :overridden="isOverridden('upSteps')" :layer="layerOf('upSteps')" @unlock="restoreInherit('upSteps')" />
                 <div class="hint" v-if="Number(eff('up') || 1) > 1 && Number(eff('upSteps') || 0) < 4"
                      style="color:#E3C77A;grid-column:1/-1">
                   二段步数 &lt; 4 会把放大插值的网格纹固化 → 成图发糊，建议 8 步
                 </div>
                 <ParamField :model-value="eff('upDen')" :cfg="cfgOf('upDen')" label="二段 denoise"
                             @update:model-value="(v: number) => put('upDen', v)"
-                            :overridden="isOverridden('upDen')" @unlock="unlock('upDen')" />
+                            :overridden="isOverridden('upDen')" :layer="layerOf('upDen')" @unlock="restoreInherit('upDen')" />
               </div>
               <div style="margin-top:8px">
                 <ParamField :model-value="eff('upCfg') ?? eff('cfg')" :cfg="cfgOf('upCfg')" label="二段 CFG"
                             @update:model-value="(v: number) => put('upCfg', v)"
-                            :overridden="isOverridden('upCfg')" @unlock="unlock('upCfg')" />
+                            :overridden="isOverridden('upCfg')" :layer="layerOf('upCfg')" @unlock="restoreInherit('upCfg')" />
               </div>
               <div style="margin-top:8px">
                 <SearchSelect :model-value="eff('upSampler') || eff('sampler')" :options="samplersAdv"
@@ -654,59 +791,41 @@ const draftN = computed(() => S.tasks.filter(t => t.status === 'draft').length)
             <div style="margin-top:8px">
               <ParamField :model-value="eff('pxScale')" :cfg="cfgOf('pxScale')" label="基图倍率（自动模式生效）" unit="×"
                           @update:model-value="(v: number) => put('pxScale', v)"
-                      :overridden="isOverridden('pxScale')" @unlock="unlock('pxScale')" />
+                      :overridden="isOverridden('pxScale')" :layer="layerOf('pxScale')" @unlock="restoreInherit('pxScale')" />
             </div>
             <div style="margin-top:8px">
               <ParamField :model-value="Number(eff('upMax') ?? 2816)"
                           :cfg="{ min: 1024, max: 4096, step: 64, precision: 0, common: [1536, 3072], def: 2816 }"
                           label="长边上限" unit="px" @update:model-value="(v: number) => put('upMax', v)"
-                      :overridden="isOverridden('upMax')" @unlock="unlock('upMax')" />
+                      :overridden="isOverridden('upMax')" :layer="layerOf('upMax')" @unlock="restoreInherit('upMax')" />
             </div>
           </template>
         </div>
       </div>
     </section>
 
-    <section>
-      <div class="grp">采样</div>
-      <div class="pad">
-        <ParamField :model-value="eff('steps')" :cfg="cfgOf('steps')" label="步数"
-                    @update:model-value="(v: number) => put('steps', v)"
-                      :overridden="isOverridden('steps')" @unlock="unlock('steps')" />
-        <div class="two" style="margin-top:8px">
-          <ParamField :model-value="eff('cfg')" :cfg="cfgOf('cfg')" label="CFG"
-                      @update:model-value="(v: number) => put('cfg', v)"
-                      :overridden="isOverridden('cfg')" @unlock="unlock('cfg')" />
-          <ParamField :model-value="eff('denoise')" :cfg="cfgOf('denoise')" label="denoise"
-                      @update:model-value="(v: number) => put('denoise', v)"
-                      :overridden="isOverridden('denoise')" @unlock="unlock('denoise')" />
-        </div>
-        <div v-if="Number(eff('cfg') ?? 1) <= 1.01" class="hint cfg-off" role="status">
-          当前 CFG = {{ Number(eff('cfg') ?? 1) }}：负面提示词不参与采样，写多写少都不影响这张图。要让它生效，把 CFG 调到 1.05 以上。
-        </div>
-        <div style="margin-top:8px">
-          <SearchSelect :model-value="eff('sampler')" :options="samplers" :stale="S.caps.stale"
-                        ckey="sampler" label="采样器" @update:model-value="(v: string) => put('sampler', v)" />
-        </div>
-        <div style="margin-top:8px">
-          <SearchSelect :model-value="eff('scheduler')" :options="schedulers" :stale="S.caps.stale"
-                        ckey="scheduler" label="调度器" @update:model-value="(v: string) => put('scheduler', v)" />
-        </div>
-        <div class="row" style="margin-top:6px">
-          <button class="ghost tiny" @click="refreshCaps">刷新能力</button>
-          <span class="hint mono">{{ samplers.length }} / {{ schedulers.length }}</span>
-        </div>
-      </div>
-    </section>
 
     <WorkflowPanel v-if="wfOpen" @close="wfOpen = false" />
 
     <div v-if="!taskRepair" class="genbar">
-      <div class="est" :title="est ? '当前批次还有 ' + est + ' 张待生成' : '当前批次没有待生成任务'">
-        <span class="mono">待生成</span><b class="mono">{{ est }}</b><span class="mono">张</span>
-        <span v-if="draftN" class="mono draftn" title="参数体检未通过，去任务中心看原因">待修正 {{ draftN }}</span>
+      <div class="genstate" :class="queueMode">{{ primaryAction.hint }}</div>
+      <div class="genrow">
+        <label class="num">张数
+          <input v-model.number="D.count" class="mono countin" type="number" min="1" max="32"
+                 :disabled="D.busy" aria-label="生成张数" />
+        </label>
+        <button class="primary genbtn" :disabled="D.busy || !!S.stateError" :title="primaryAction.hint"
+                @click="submit(false)">{{ D.busy ? '提交中…' : primaryAction.label }}</button>
       </div>
-      <button class="ghost" style="flex:1" title="查看排队、失败与日志" @click="S.ws = 'queue'">任务中心 →</button>
+      <div class="genrow secondary">
+        <button class="ghost tiny" :disabled="D.busy" title="只创建任务，不自动开始" @click="submit(false, false)">仅加入队列</button>
+        <button class="ghost tiny" :disabled="D.busy" title="插到队列最前：当前这张跑完就生成它" @click="submit(true)">优先生成</button>
+        <button class="ghost tiny" :disabled="!est" title="开始派发本批待生成任务" @click="runPending">运行待生成</button>
+        <div class="grow"></div>
+        <span class="mono dim">待生成 {{ est }}</span>
+      </div>
+      <p v-if="D.error" class="generr" role="alert">{{ D.error }}</p>
+      <p v-if="paramWrite.error" class="generr" role="alert">{{ paramWrite.error }}</p>
     </div>
   </aside>
 </template>
@@ -743,7 +862,7 @@ section .grp{padding:var(--sp2) var(--studio-gutter) 0;border-top:0;min-height:v
 .size-value{font-size:var(--fs-14);font-weight:600;color:var(--text-primary);white-space:nowrap}
 .size-value.blocked{color:var(--warning)}
 .size-meta,.resample-fields,.second-stage{margin-top:var(--sp2)}
-.ratios{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:var(--sp1)}
+.ratios{display:grid;grid-template-columns:repeat(auto-fit,minmax(44px,1fr));gap:var(--sp1)}
 .ratios button{height:var(--studio-control);padding:0;font-size:var(--fs-12);background:var(--bg-input);
   color:var(--text-secondary);box-shadow:none}
 .ratios button:hover{background:var(--bg-hover)}
@@ -762,8 +881,31 @@ section .grp{padding:var(--sp2) var(--studio-gutter) 0;border-top:0;min-height:v
 .gsum{margin-inline-start:auto;font-weight:400;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .adv{margin-top:var(--sp2)}
 .tiny{min-height:var(--studio-control);padding:0 var(--sp1);font-size:var(--fs-11-5);box-shadow:none;white-space:nowrap}
-.genbar{position:sticky;bottom:0;display:flex;align-items:center;gap:var(--sp2);padding:var(--sp2) var(--studio-gutter);
-  background:var(--bg-surface);border-top:1px solid var(--border-subtle);margin-top:auto;flex:none}
+.genbar{position:sticky;bottom:0;display:flex;flex-direction:column;gap:var(--sp1);
+  padding:var(--sp2) var(--studio-gutter);background:var(--bg-surface);
+  border-top:1px solid var(--border-subtle);margin-top:auto;flex:none;z-index:3}
+.genstate{font-size:var(--fs-10-5);color:var(--text-group);line-height:1.3}
+.genstate.paused{color:var(--warning)}
+.genrow{display:flex;align-items:center;gap:var(--sp2)}
+.genrow .num{flex:none}
+.countin{width:56px;height:var(--studio-action);padding:0 6px;text-align:right;font-size:var(--fs-12)}
+.genbtn{flex:1;min-width:0;height:var(--studio-action);padding:0 var(--sp3);white-space:nowrap;font-size:var(--fs-12-5)}
+.genrow.secondary{gap:var(--sp1);flex-wrap:wrap}
+.generr{margin:0;color:var(--danger);font-size:var(--fs-11);line-height:1.4;max-height:3.2em;overflow:auto}
+.readoutbar{display:flex;flex-wrap:wrap;gap:2px var(--sp2);padding:var(--sp1) var(--studio-gutter) var(--sp2);
+  border-bottom:1px solid var(--border-subtle);flex:none;position:sticky;top:0;z-index:4;
+  background:var(--bg-surface)}
+.ro{display:flex;align-items:baseline;gap:4px;min-width:0;background:transparent;border:0;box-shadow:none;
+  padding:0;font-size:var(--fs-10-5);color:var(--text-group);cursor:default}
+.ro b{color:var(--text-primary);font-weight:600;font-size:var(--fs-11);white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis;max-width:12em}
+.seedrow{display:grid;grid-template-columns:4.2em minmax(0,1fr);align-items:center;gap:var(--sp2);margin-top:6px}
+.seedrow:has(> .seedhint),.seedrow:has(> .seedin){grid-template-columns:4.2em auto minmax(0,1fr)}
+.presetrow{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp1)}
+.presetrow button{height:24px;padding:0 var(--sp1);font-size:var(--fs-10-5);white-space:nowrap;border-color:var(--border-subtle)}
+.seedin{height:var(--studio-control);width:100%;min-width:0;font-size:var(--fs-12);text-align:right}
+.seedhint{font-size:var(--fs-10-5)}
+.legend{float:right;color:var(--text-group);font-size:var(--fs-10-5)}
 .est{display:flex;align-items:baseline;gap:5px;color:var(--text-group)}
 .est b{color:var(--text-primary);font-size:var(--fs-15);font-weight:600}
 .cfg-off{margin-top:6px;color:var(--warning);line-height:1.5}

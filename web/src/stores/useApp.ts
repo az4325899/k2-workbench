@@ -45,7 +45,8 @@ export const S = reactive({
   viewScope: 'batch' as 'batch' | 'all' | 'fav',
   caps: { samplers: [] as string[], schedulers: [] as string[], samplers_advanced: [] as string[],
           schedulers_advanced: [] as string[], stale: true, fetched_at: 0 },
-  scope: 'global' as 'global' | 'batch' | 'task',
+  scope: 'batch' as 'global' | 'batch' | 'task',
+  zen: false,
   selTasks: new Set<number>(),
   scopeData: null as ScopeView | null,
 })
@@ -150,7 +151,8 @@ export async function refresh() {
   S.resultsLoading = !!batch
   if (!batch) { await pullState(); return }
   try {
-    const [tasks, images] = await Promise.all([api.tasks(batch), api.images(batch, { scope: S.viewScope })])
+    // 列表只需要状态与名称：brief 不带提示词和快照，避免每次轮询搬运几十 MB
+    const [tasks, images] = await Promise.all([api.tasks(batch, true), api.images(batch, { scope: S.viewScope })])
     if (request === refreshRequest && batch === S.batch) {
       S.tasks = tasks.items
       S.images = images.items

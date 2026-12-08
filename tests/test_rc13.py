@@ -375,6 +375,37 @@ def test_favorite_refine_uses_original_graph_and_seed_without_duplicate_tasks(en
     assert db.q("SELECT snapshot FROM tasks WHERE id=?", (tid,), one=True)["snapshot"] == row["snapshot"]
 
 
+def test_compose_honors_fixed_seed_and_disabled_negative(env):
+    from fastapi.testclient import TestClient
+
+    db, _ = env
+    bid = db.x("INSERT INTO batches(project_id,name,created_at,updated_at) VALUES(1,'compose',0,0)")
+    db.x("UPDATE batches SET overrides=? WHERE id=?", (json.dumps({"steps": 12, "cfg": 1.7}), bid))
+    db.set_settings({"loraMode": "none"})
+    client = TestClient(app_mod.app)
+    body = {"batch": bid, "prompt": "wide sea", "neg": "blurry", "count": 2,
+            "start": False, "seed": 12345, "negDisabled": True}
+    r = client.post("/api/compose", json=body)
+    assert r.status_code == 200, r.text
+    assert r.json()["count"] == 2
+    rows = db.q("SELECT * FROM tasks WHERE batch_id=? ORDER BY idx", (bid,))
+    assert [(row["seed"], row["neg"], row["status"]) for row in rows] == [(12345, "", "pending")] * 2
+    for row in rows:
+        snap = json.loads(row["snapshot"])
+        assert snap["disableNeg"] is True and snap["negative"] == ""
+        assert snap["workflow"]["5"]["class_type"] == "ConditioningZeroOut"
+        assert snap["workflow"]["7"]["inputs"]["seed"] == 12345
+        assert snap["workflow"]["7"]["inputs"]["steps"] == 12
+        assert snap["workflow"]["7"]["inputs"]["cfg"] == 1.7
+    # 同样的提示词 + 自定义反向：负面必须真的进入工作流
+    r2 = client.post("/api/compose", json={**body, "seed": None, "negDisabled": False})
+    assert r2.status_code == 200 and r2.json()["count"] == 2
+    normal = db.q("SELECT snapshot FROM tasks WHERE batch_id=? ORDER BY idx DESC LIMIT 1", (bid,), one=True)
+    snap2 = json.loads(normal["snapshot"])
+    assert snap2["workflow"]["5"]["class_type"] == "CLIPTextEncode"
+    assert "blurry" in snap2["workflow"]["5"]["inputs"]["text"]
+
+
 def test_size_patch_keeps_the_pair_in_the_same_scope(env):
     from fastapi.testclient import TestClient
 

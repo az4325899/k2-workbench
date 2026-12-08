@@ -115,9 +115,15 @@ export const api = {
   saveCombo: (name: string, loras: any[] = [], params: any = {}, kind = 'lora') =>
     j<{ items: any[] }>('/api/combo/save', { name, loras, params, kind }),
   compose: (batch: number, prompt: string, neg: string, count: number, ratio = '', scope = 'batch',
-            source: any = null, taskIds: number[] = [], front = false) =>
+            source: any = null, taskIds: number[] = [], front = false,
+            opts: { start?: boolean; seed?: number | null; negDisabled?: boolean } = {}) =>
     afterOutputSize(() => j<{ ok: boolean; tasks: number[]; count: number; frozen?: number; appended?: number; front?: boolean; error?: string; warn?: string }>(
-      '/api/compose', { batch, prompt, neg, count, ratio, scope, source: source || {}, taskIds, front })),
+      '/api/compose', {
+        batch, prompt, neg, count, ratio, scope, source: source || {}, taskIds, front,
+        start: opts.start !== false,
+        ...(opts.seed != null ? { seed: opts.seed } : {}),
+        ...(opts.negDisabled ? { negDisabled: true } : {}),
+      })),
   deleteImages: (ids: number[], mode: 'trash' | 'record' | 'purge' = 'trash') =>
     j<{ deleted: number; trashed: number; purged: number; failed: any[] }>('/api/image/delete', { ids, mode }),
   restoreImages: (ids: number[]) => j<{ restored: number; failed: any[] }>('/api/image/restore', { ids }),

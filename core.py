@@ -1252,7 +1252,12 @@ def freeze_plan(row: dict, eff: dict, lib: list, nt: dict) -> tuple[dict, str]:
             injected = ", ".join(triggers) + ", " + raw_prompt
     # 语法展开：{a|b} 随机、__wildcard__ 取词；权重 (word:1.2) 原样交给 ComfyUI
     injected, syn_warn = expand_prompt(injected, seed)
-    neg_raw = raw_neg or str(eff.get("universalNeg") or "").strip() or DEFAULT_NEG
+    if eff.get("disableNeg"):
+        # 主动禁用：既不用任务自身反向，也不回落到通用/系统默认
+        raw_neg = ""
+        neg_raw = ""
+    else:
+        neg_raw = raw_neg or str(eff.get("universalNeg") or "").strip() or DEFAULT_NEG
     neg, neg_warn = expand_prompt(neg_raw, seed + 1)
     pos = ", ".join([x for x in [prefix_s, injected, suffix_s] if x])
     syn_warn = syn_warn + [w for w in neg_warn if w not in syn_warn]

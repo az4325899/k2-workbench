@@ -10,6 +10,8 @@ export type ParamCfg = {
 const props = defineProps<{
   modelValue: number; cfg: ParamCfg; label: string; unit?: string; disabled?: boolean
   overridden?: boolean
+  /** 参数来源：global 继承 / batch 本批覆盖 / task 单任务锁定；点击标签恢复继承 */
+  layer?: 'global' | 'batch' | 'task'
 }>()
 const emit = defineEmits<{ 'update:modelValue': [v: number]; unlock: [] }>()
 
@@ -82,7 +84,10 @@ watch(() => props.modelValue, () => { if (!editing.value) txt.value = String(pro
 <template>
   <div class="pf" :class="{ off: disabled }" @mouseenter="hover = true" @mouseleave="hover = false">
     <label class="lbl">
-      <i v-if="overridden" class="ov" title="已被上层覆盖，点击恢复继承" @click.stop="emit('unlock')"></i>
+      <i v-if="layer" class="lv" :class="layer"
+         :title="layer === 'global' ? '继承全局默认值' : layer === 'batch' ? '本批次覆盖，点击恢复继承全局' : '单任务锁定，点击恢复继承'"
+         @click.stop="emit('unlock')">{{ layer === 'global' ? '全' : layer === 'batch' ? '批' : '锁' }}</i>
+      <i v-else-if="overridden" class="ov" title="已被上层覆盖，点击恢复继承" @click.stop="emit('unlock')"></i>
       <span>{{ label }}</span>
       <span class="tools">
         <template v-if="hover">
@@ -127,6 +132,12 @@ watch(() => props.modelValue, () => { if (!editing.value) txt.value = String(pro
 .tiny.on{color:var(--accent)}
 .ov{position:absolute;left:-9px;top:5px;width:4px;height:4px;border-radius:50%;background:var(--accent);
   cursor:pointer;opacity:.9}
+.lv{position:absolute;left:-11px;top:1px;font-style:normal;font-size:var(--fs-9-5);line-height:13px;
+  width:14px;text-align:center;border-radius:2px;cursor:pointer;color:var(--text-group);
+  border:1px solid var(--border-subtle);background:var(--bg-input)}
+.lv.batch{color:var(--text-primary);border-color:var(--border-selected)}
+.lv.task{color:var(--warning);border-color:rgba(214,180,119,.5)}
+.lv:hover{border-color:var(--text-secondary)}
 .ov:hover{box-shadow:0 0 0 3px rgba(210,245,120,.18)}
 .off{opacity:.5;pointer-events:none}
 </style>

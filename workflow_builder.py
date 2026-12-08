@@ -18,7 +18,7 @@ def build_workflow(snap: dict, prompt: str, neg: str, seed: int, w: int, h: int,
         "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": snap.get("clip"), "type": snap.get("clipType", "krea2"), "device": "default"}},
         "3": {"class_type": "VAELoader", "inputs": {"vae_name": snap.get("vae")}},
         "4": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": prompt}},
-        "5": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": neg}} if float(snap.get("cfg") or 1) > 1.01
+        "5": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": neg}} if float(snap.get("cfg") or 1) > 1.01 and not snap.get("disableNeg")
         else {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["4", 0]}},
         "6": {"class_type": "EmptyLatentImage", "inputs": {"width": lw, "height": lh, "batch_size": 1}},
         "7": {"class_type": "KSampler", "inputs": {

@@ -2978,6 +2978,8 @@ class ComposeReq(BaseModel):
     taskIds: list[int] = Field(default_factory=list)   # scope=task 时的目标任务
     source: dict = Field(default_factory=dict)         # RC1.6 创作来源（AI/标签/资产）
     front: bool = False           # Shift+生成：插队到队列最前（当前这张跑完就生成它）
+    seed: Optional[int] = Field(None, ge=0)            # 固定 Seed；留空=每张随机
+    negDisabled: bool = False     # 主动禁用负面提示词（区别于留空继承默认）
 
 
 @app.post("/api/compose")
@@ -3002,10 +3004,14 @@ def compose(r: ComposeReq):
         else:
             idx0 = (c.execute("SELECT COALESCE(MAX(idx),-1) FROM tasks WHERE batch_id=?", (r.batch,)).fetchone()[0] or -1) + 1
         ids = []
+        seed = r.seed
+        task_override = json.dumps({"disableNeg": True}, ensure_ascii=False) if r.negDisabled else None
         for i in range(n):
             ids.append(c.execute(
-                "INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,status,created_at) VALUES(?,?,?,?,?,?,?,?)",
-                (r.batch, idx0 + i, title, text, r.neg or "", ratio, "pending", created_at),
+                "INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,seed,status,overrides,created_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (r.batch, idx0 + i, title, text, "" if r.negDisabled else (r.neg or ""), ratio,
+                 seed, "pending", task_override, created_at),
             ).lastrowid)
 
     # 创作来源（只记录，不影响生成参数）
