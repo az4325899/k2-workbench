@@ -398,7 +398,7 @@ function deleteTasks(tasks: Task[]) {
               @click="setPriority(pendingTasks, true)">优先生成选中</button>
       <button v-if="canClearPriority" class="ghost" :disabled="busy"
               @click="setPriority(pendingTasks.filter(t => priorityOf(t) > 0), false)">取消选中优先</button>
-      <button class="ghost" :disabled="busy || !selectedCancel.length" @click="cancelTasks(selectedCancel)">取消选中 ({{ selectedCancel.length }})</button>
+      <button class="ghost" :disabled="busy || !selectedCancel.length" @click="cancelTasks(selectedCancel)">取消生成 ({{ selectedCancel.length }})</button>
       <button class="ghost danger" :disabled="busy || !selectedDelete.length" @click="deleteTasks(selectedDelete)">删除选中 ({{ selectedDelete.length }})</button>
       <button class="ghost" :disabled="busy" @click="clearSelection">清除勾选</button>
       <span v-if="S.scope === 'task'" class="mono">修改右侧参数后，点击「重新冻结选中」应用到生成快照</span>
