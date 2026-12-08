@@ -120,7 +120,7 @@ async function pollTotal() {
   try {
     const r = await api.images(f.batch, { ...query(0), limit: 1 })
     if (request !== revision) return
-    pendingTotal = r.total !== total.value ? r.total : undefined
+    pendingTotal = r.total !== total.value || offset > pageRows.value.length ? r.total : undefined
     scheduleAutoReload()
   } catch { /* 下次轮询会重新核对总数 */ }
   finally { polling = false }
@@ -522,6 +522,16 @@ function onCardDoubleClick(im: ImageRow, e: MouseEvent) {
   if (!e.shiftKey && !e.ctrlKey && !e.metaKey) openViewer(im)
 }
 function closeViewer() { viewerIdx.value = -1 }
+async function loadViewerPage() {
+  if (loading.value || loadingMore.value || autoLoading.value) return
+  const request = revision
+  const loaded = pageRows.value.length
+  do {
+    await load(false)
+    // 新作品可能插到列表前面，越过与已加载部分重叠的分页。
+  } while (request === revision && viewerIdx.value >= 0 && hasMore.value
+    && !moreError.value && pageRows.value.length === loaded)
+}
 function addDetailWidth(e: PointerEvent) {
   const sx = e.clientX
   const base = detailW.value
@@ -1098,7 +1108,9 @@ const ratioOpts = computed(() => {
       </div>
     </div>
 
-    <Viewer v-if="viewerIdx >= 0 && rows.length" :images="rows" :start="viewerIdx" @close="closeViewer">
+    <Viewer v-if="viewerIdx >= 0 && rows.length" :images="rows" :start="viewerIdx"
+            :total="total" :has-more="hasMore" :loading-more="loadingMore || autoLoading"
+            :more-error="moreError" :load-next-page="loadViewerPage" @close="closeViewer">
       <template #review="{ image }">
         <div class="viewer-review" role="group" aria-label="收藏与评分">
           <button type="button" class="ghost" :class="{ marked: image.fav }" :disabled="updating.has(image.id)"

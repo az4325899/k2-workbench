@@ -1,14 +1,19 @@
 <script setup lang="ts">
 // 沉浸式审图：中性灰底、可调亮度、缩放平移、A/B 分割对比、胶片条（方案 §1.5-3 / Phase 2）
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import Icon from '../components/Icon.vue'
 import type { ImageRow } from '../api'
 import { api } from '../api'
 
-const props = defineProps<{ images: ImageRow[]; start: number }>()
+const props = defineProps<{
+  images: ImageRow[]; start: number; total?: number; hasMore?: boolean
+  loadingMore?: boolean; moreError?: string; loadNextPage?: () => Promise<void>
+}>()
 const emit = defineEmits<{ (e: 'close'): void }>()
 
-const idx = ref(props.start)
+const currentId = ref(props.images[props.start]?.id)
+const idx = computed(() => Math.max(0, props.images.findIndex(im => im.id === currentId.value)))
+const imageCount = computed(() => props.hasMore ? Math.max(props.images.length, props.total ?? 0) : props.images.length)
 const zoom = ref(1)
 const panX = ref(0)
 const panY = ref(0)
@@ -31,17 +36,18 @@ const dB = ref<any>(null)
 
 /** A/B 参数差异：同项折叠、异项高亮 */
 async function loadDiff() {
-  if (!cur.value || !other.value) return
+  const a = cur.value?.id, b = other.value?.id
+  dA.value = dB.value = null
+  if (!a || !b) return
   try {
-    dA.value = await api.imageDetail(cur.value.id)
-    dB.value = await api.imageDetail(other.value.id)
-  } catch { dA.value = dB.value = null }
+    const [left, right] = await Promise.all([api.imageDetail(a), api.imageDetail(b)])
+    if (cur.value?.id === a && other.value?.id === b) {
+      dA.value = left
+      dB.value = right
+    }
+  } catch { /* 参数暂不可用时保留空状态 */ }
 }
-function toggleDiff() {
-  showDiff.value = !showDiff.value
-  if (showDiff.value) loadDiff()
-}
-watch([() => cur.value?.id, () => showDiff.value], () => { if (showDiff.value) loadDiff() })
+function toggleDiff() { showDiff.value = !showDiff.value }
 
 const KEYF = [
   ['seed', 'Seed'], ['unet', '模型'], ['sampler', '采样器'], ['scheduler', '调度器'],
@@ -76,16 +82,34 @@ const diffLoras = computed(() => {
 })
 
 const cur = computed(() => props.images[idx.value])
-const other = computed(() => props.images[(idx.value + 1) % Math.max(1, props.images.length)])
+const other = computed(() => props.images[idx.value + 1] ?? (props.hasMore ? undefined : props.images[0]))
+watch([() => cur.value?.id, () => other.value?.id, showDiff], () => { if (showDiff.value) void loadDiff() })
+watch([compare, showDiff, () => other.value?.id], () => {
+  if ((compare.value || showDiff.value) && !other.value && props.hasMore && !props.moreError) {
+    void props.loadNextPage?.()
+  }
+})
 const bgColor = computed(() => ({ black: '#0B0B0C', gray: '#17181B', mid: '#3A3C40' }[bg.value]))
 
 function selectImage(index: number) {
-  idx.value = index
+  const image = props.images[index]
+  if (!image) return
+  currentId.value = image.id
   zoom.value = 1; panX.value = 0; panY.value = 0
 }
-function go(d: number) {
-  if (props.images.length < 2) return
-  selectImage((idx.value + d + props.images.length) % props.images.length)
+async function go(d: number) {
+  const from = cur.value?.id
+  let next = idx.value + d
+  if (d > 0 && next >= props.images.length && props.hasMore) {
+    if (props.loadingMore) return
+    await props.loadNextPage?.()
+    await nextTick()
+    if (cur.value?.id === from) selectImage(idx.value + d)
+    return
+  }
+  if (props.images.length < 2 || (next < 0 && props.hasMore)) return
+  next = (next + props.images.length) % props.images.length
+  selectImage(next)
 }
 
 const strip = ref<HTMLElement>()
@@ -130,13 +154,13 @@ function key(e: KeyboardEvent) {
 }
 onMounted(() => window.addEventListener('keydown', key))
 onUnmounted(() => window.removeEventListener('keydown', key))
-watch(() => props.start, v => { idx.value = v })
+watch(() => props.start, selectImage)
 </script>
 
 <template>
   <div class="vw review-surface" :class="{ 'with-diff': showDiff }" :style="{ background: bgColor }">
     <header>
-      <span class="mono">{{ idx + 1 }} / {{ images.length }}</span>
+      <span class="mono" aria-label="浏览进度">{{ idx + 1 }} / {{ imageCount }}</span>
       <span class="mono" v-if="cur">{{ cur.w }}×{{ cur.h }} · S:{{ cur.seed }}</span>
       <div class="grow"></div>
       <slot v-if="cur" name="review" :image="cur" />
@@ -165,11 +189,13 @@ watch(() => props.start, v => { idx.value = v })
         <span class="tag b">B · #{{ other?.id }}</span>
       </div>
 
-      <template v-if="images.length > 1">
-        <button class="nav nav-prev" type="button" aria-label="上一张" title="上一张（←）" @click="go(-1)">
+      <template v-if="imageCount > 1">
+        <button class="nav nav-prev" type="button" aria-label="上一张" title="上一张（←）"
+                :disabled="hasMore && idx === 0" @click="go(-1)">
           <Icon n="chevron-left" :s="22" />
         </button>
-        <button class="nav nav-next" type="button" aria-label="下一张" title="下一张（→）" @click="go(1)">
+        <button class="nav nav-next" type="button" aria-label="下一张" title="下一张（→）"
+                :disabled="loadingMore && idx >= images.length - 1" @click="go(1)">
           <Icon n="chevron-right" :s="22" />
         </button>
       </template>
@@ -196,11 +222,15 @@ watch(() => props.start, v => { idx.value = v })
       </div>
     </aside>
 
-    <footer v-if="images.length > 1" ref="strip" class="strip" aria-label="作品缩略图">
+    <footer v-if="imageCount > 1" ref="strip" class="strip" aria-label="作品缩略图">
       <button v-for="(im, i) in images" :key="im.id" type="button"
               :aria-label="`第 ${i + 1} 张作品`" :aria-current="i === idx ? 'true' : undefined"
               @click="selectImage(i)">
         <img :src="`/api/thumb?id=${im.id}`" loading="lazy" decoding="async" alt="" />
+      </button>
+      <span v-if="moreError" class="strip-error" role="alert">{{ moreError }}</span>
+      <button v-if="hasMore" class="strip-more" type="button" :disabled="loadingMore" @click="loadNextPage?.()">
+        {{ loadingMore ? '正在加载…' : moreError ? '重试加载' : '加载更多' }}
       </button>
     </footer>
   </div>
@@ -247,4 +277,6 @@ header button.on{background:var(--bg-selected);color:var(--text-primary)}
 .strip button:hover,.strip button:focus-visible,.strip button[aria-current=true]{opacity:1}
 .strip button[aria-current=true]{border-color:#B9BBC0}
 .strip img{display:block;width:100%;height:100%;object-fit:contain}
+.strip button.strip-more{width:auto;padding-inline:10px;color:#E4E5E7;border-color:#46484D}
+.strip-error{flex:none;color:var(--text-secondary);font-size:var(--fs-12)}
 </style>
