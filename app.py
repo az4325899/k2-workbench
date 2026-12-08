@@ -35,8 +35,8 @@ import meta_reader
 from workflow_builder import build_refine_workflow
 from core import DB, SCH, notes, lora_lib, parse_prompts, now, jload, LORA_NOTES, SAMPLES
 
-app = FastAPI(title="Krea Studio", version="2.1.3")
-APP_VERSION = "2.1.3"
+APP_VERSION = "2.1.4"
+app = FastAPI(title="Krea Studio", version=APP_VERSION)
 UPDATE_REPO = "az4325899/k2-workbench"
 # 标签库、作品列表等 JSON 体积变大后压缩返回，局域网/本机都能少传一半以上
 from fastapi.middleware.gzip import GZipMiddleware  # noqa: E402
