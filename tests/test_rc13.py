@@ -295,6 +295,11 @@ def test_set_param_writes_effective_layer(env):
 
 @pytest.mark.parametrize("edge,second_pass,ratio,native_edge,expected", [
     (1024, False, "2:3", None, (680, 1024)),
+    (1440, False, "2:3", None, (960, 1440)),
+    (1440, False, "4:3", None, (1440, 1080)),
+    (1920, False, "2:3", None, (1280, 1920)),
+    (1920, False, "16:9", None, (1920, 1080)),
+    (1920, True, "16:9", 1280, (1920, 1080)),
     (3072, False, "2:3", None, (2048, 3072)),
     (3072, True, "16:9", 1280, (3072, 1728)),
 ])

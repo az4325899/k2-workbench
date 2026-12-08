@@ -57,7 +57,11 @@ const secondWarn = computed(() =>
     : '')
 const nativeEdge = ref<number | ''>(typeof saved.nativeEdge === 'number' && Number.isInteger(saved.nativeEdge)
   && saved.nativeEdge >= 256 && saved.nativeEdge <= 4096 ? saved.nativeEdge : '')
-const outputEdge = ref<number | ''>(typeof saved.outputEdge === 'number' && [1024, 2560, 3072, 3840].includes(saved.outputEdge) ? saved.outputEdge : '')
+const fastOutputEdge = 1440
+const standardOutputEdge = 1920
+const savedOutputEdge = saved.outputEdge === 1024 ? standardOutputEdge : saved.outputEdge
+const outputEdge = ref<number | ''>(typeof savedOutputEdge === 'number'
+  && [fastOutputEdge, standardOutputEdge, 2560, 3072, 3840].includes(savedOutputEdge) ? savedOutputEdge : '')
 const ratios = ['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '16:9', '9:16']
 const ratioMode = ref(saved.ratioMode && ['random', ...ratios].includes(saved.ratioMode) ? saved.ratioMode : 'source')
 const directPreset = computed(() => outputEdge.value !== '' && secondPass.value === 'off')
@@ -69,10 +73,9 @@ const sizeError = computed(() => {
   return ''
 })
 const negAll = ref(storedText(saved.negAll, S.settings?.universalNeg || ''))
-/** 一键快速出图：1K 长边 + 单次直出，不插放大 */
-function quick1k() {
+function quickDirect(edge: number) {
   secondPass.value = 'off'
-  outputEdge.value = 1024
+  outputEdge.value = edge
   nativeEdge.value = ''
 }
 const keepDup = ref(saved.onDuplicate === 'keep')
@@ -271,15 +274,17 @@ async function pickFile(e: Event) {
             <label class="lbl" for="import-output">最终输出</label>
             <select id="import-output" v-model="outputEdge">
               <option value="">沿用现有放大规则</option>
-              <option :value="1024">1K · 长边 1024 px</option>
+              <option :value="fastOutputEdge">长边 {{ fastOutputEdge }} px</option>
+              <option :value="standardOutputEdge">长边 {{ standardOutputEdge }} px</option>
               <option :value="2560">2K · 长边 2560 px</option>
               <option :value="3072">3K · 长边 3072 px</option>
               <option :value="3840">4K · 长边 3840 px</option>
             </select>
             <div class="quick">
-              <button type="button" class="ghost tiny" :class="{ on: outputEdge === 1024 && secondPass === 'off' }"
-                      @click="quick1k">1K 快速直出</button>
-              <span class="hint">长边 1024 · 单次采样 · 最快</span>
+              <button type="button" class="ghost tiny" :class="{ on: outputEdge === fastOutputEdge && secondPass === 'off' }"
+                      @click="quickDirect(fastOutputEdge)">{{ fastOutputEdge }} 快速直出</button>
+              <button type="button" class="ghost tiny" :class="{ on: outputEdge === standardOutputEdge && secondPass === 'off' }"
+                      @click="quickDirect(standardOutputEdge)">{{ standardOutputEdge }} 直出</button>
             </div>
           </div>
           <div style="grid-column:1/-1"><label class="lbl">通用反向提示词</label>

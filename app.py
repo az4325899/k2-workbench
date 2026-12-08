@@ -69,7 +69,7 @@ class ImportReq(BaseModel):
     cfg: float | None = Field(None, ge=0, le=20)
     secondPass: bool | None = None
     nativeEdge: int | None = Field(None, ge=256, le=4096)
-    outputEdge: Literal[1024, 2560, 3072, 3840] | None = None
+    outputEdge: Literal[1024, 1440, 1920, 2560, 3072, 3840] | None = None
     ratioMode: Literal["source", "random", "1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "16:9", "9:16"] = "source"
     dryRun: bool = False
     confirmMismatch: bool = False
