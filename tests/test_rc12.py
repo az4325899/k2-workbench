@@ -340,6 +340,41 @@ def test_append_preserves_full_batch_and_freezes_foreign_task(env):
     assert sch._next_task(first_batch, 2) is None
 
 
+def test_priority_reorders_waiting_tasks_without_changing_scope(env, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    bid, tasks = _batch(env, 6)
+    _, foreign = _batch(env, 1)
+    original, first, running, second, newest, claimed = tasks
+    env.x("UPDATE tasks SET status='running' WHERE id=?", (running,))
+    sch = core.Scheduler()
+    sch.running_batch = bid
+    sch.current_task = running
+    sch.claimed_task = claimed
+    sch.mode = "running"
+    monkeypatch.setattr(app_mod, "SCH", sch)
+    client = TestClient(app_mod.app)
+
+    marked = client.post("/api/tasks/priority", json={"ids": [second, first, running, claimed, foreign[0], first],
+                                                     "prioritize": True}).json()
+    assert marked == {"ok": True, "updated": 3, "skipped": 2, "inScope": 2}
+    assert client.post("/api/tasks/priority", json={"ids": [newest], "prioritize": True}).json()["updated"] == 1
+    assert sch._next_task(bid, 2)["id"] == newest
+    assert client.post("/api/tasks/priority", json={"ids": [newest], "prioritize": False}).json()["updated"] == 1
+    assert sch._next_task(bid, 2)["id"] == first
+    brief = client.get(f"/api/tasks?batch={bid}&brief=true").json()["items"]
+    assert {row["id"] for row in brief if row["priority"]} == {first, second}
+    assert env.q("SELECT status,priority FROM tasks WHERE id=?", (running,), one=True) == {
+        "status": "running", "priority": 0}
+    assert sch.current_task == running and sch.scope_ids is None
+    for expected in (first, second, original, newest, claimed):
+        assert sch._next_task(bid, 2)["id"] == expected
+        env.x("UPDATE tasks SET status='completed' WHERE id=?", (expected,))
+    assert sch._next_task(bid, 2) is None
+    sch.appended_ids.update(foreign)
+    assert sch._next_task(bid, 2)["id"] == foreign[0]
+
+
 def test_save_drain_blocks_next_run_until_finished(env, monkeypatch):
     bid, ids = _batch(env)
     sch = core.Scheduler()

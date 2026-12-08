@@ -44,7 +44,16 @@ const filters = [
     .map(key => ({ key, label: stText(key), matches: (t: Task) => t.status === key })),
 ]
 const chosen = computed(() => filters.find(f => f.key === filter.value) || filters[0]!)
-const shown = computed(() => allTasks.value.filter(chosen.value.matches))
+const priorityOf = (t: Task) => t.priority || 0
+const priorityAvailable = computed(() => allTasks.value[0]?.priority !== undefined)
+const priorityTitle = computed(() => priorityAvailable.value
+  ? '等待任务优先派发，当前正在生成的任务继续执行'
+  : '重启 Studio 加载新版后端后可用')
+const shown = computed(() => {
+  const matches = allTasks.value.filter(chosen.value.matches)
+  return filter.value === 'pending' && priorityAvailable.value ? matches.sort((a, b) =>
+    priorityOf(b) - priorityOf(a) || a.idx - b.idx || a.id - b.id) : matches
+})
 const counts = computed(() => Object.fromEntries(filters.map(f => [f.key, allTasks.value.filter(f.matches).length])))
 const selected = computed(() => allTasks.value.filter(t => S.selTasks.has(t.id) && selectable(t)))
 const selectedRepair = computed(() => selected.value.filter(repairable))
@@ -59,6 +68,7 @@ function singleBatch(tasks: Task[]) {
 }
 const retryBatch = computed(() => singleBatch(retryTasks.value))
 const pendingBatch = computed(() => singleBatch(pendingTasks.value))
+const canClearPriority = computed(() => pendingTasks.value.some(task => priorityOf(task) > 0))
 const shownSelectable = computed(() => shown.value.filter(selectable))
 const allShownSelected = computed(() => shownSelectable.value.length > 0 && shownSelectable.value.every(t => S.selTasks.has(t.id)))
 
@@ -293,6 +303,20 @@ function runSelected() {
   })
 }
 
+function setPriority(tasks: Task[], prioritize: boolean) {
+  if (!tasks.length || !priorityAvailable.value) return
+  const label = prioritize ? '优先生成' : '取消优先'
+  void action(label, async () => {
+    const r = await api.taskPriority(tasks.map(task => task.id), prioritize)
+    if (!r.updated) throw new Error('选中的任务已开始执行或不在等待状态')
+    const skipped = r.skipped ? `，${r.skipped} 个任务已不在等待状态` : ''
+    if (!prioritize) return `已取消 ${r.updated} 个任务的优先级${skipped}`
+    const later = r.updated - r.inScope
+    const next = later ? `，${later} 个在进入运行范围后生效` : ''
+    return `已设 ${r.updated} 个任务优先生成${next}${skipped}`
+  })
+}
+
 function stopQueue(interrupt: boolean) {
   if (interrupt && !window.confirm('将中断当前正在执行的 ComfyUI 任务并停止后续自动派发，继续？')) return
   void action(interrupt ? '中断当前任务' : '停止派发', async () => {
@@ -370,6 +394,10 @@ function deleteTasks(tasks: Task[]) {
       <button :disabled="busy || !selectedRepair.length" @click="refreeze(selectedRepair.map(t => t.id))">重新冻结选中</button>
       <button :disabled="busy || !pendingBatch" :title="pendingTasks.length && !pendingBatch ? '请选择同一批次的等待任务' : ''"
               @click="runSelected">生成选中等待项</button>
+      <button v-if="pendingTasks.length" :disabled="busy || !priorityAvailable" :title="priorityTitle"
+              @click="setPriority(pendingTasks, true)">优先生成选中</button>
+      <button v-if="canClearPriority" class="ghost" :disabled="busy"
+              @click="setPriority(pendingTasks.filter(t => priorityOf(t) > 0), false)">取消选中优先</button>
       <button class="ghost" :disabled="busy || !selectedCancel.length" @click="cancelTasks(selectedCancel)">取消选中 ({{ selectedCancel.length }})</button>
       <button class="ghost danger" :disabled="busy || !selectedDelete.length" @click="deleteTasks(selectedDelete)">删除选中 ({{ selectedDelete.length }})</button>
       <button class="ghost" :disabled="busy" @click="clearSelection">清除勾选</button>
@@ -409,12 +437,18 @@ function deleteTasks(tasks: Task[]) {
             <td class="mono">{{ t.id }}</td>
             <td class="nm" :title="t.name">{{ t.name }}</td>
             <td v-if="!batchFilter" class="batch-name" :title="batchName(t.batch_id)">{{ batchName(t.batch_id) }}</td>
-            <td><span class="st" :class="t.status">{{ stText(t.status) }}</span></td>
+            <td><span class="st" :class="t.status">{{ stText(t.status) }}</span>
+              <span v-if="t.status === 'pending' && priorityOf(t)" class="prio">优先</span>
+            </td>
             <td class="why">
               <span>{{ t.save_error || t.recovery_reason || t.error || '—' }}</span>
               <small v-if="t.status === 'recovery_required' && t.prompt_id" class="mono">Prompt ID {{ t.prompt_id }}</small>
             </td>
             <td class="tools">
+              <button v-if="t.status === 'pending'" class="ghost mini" :disabled="busy || !priorityAvailable"
+                      :title="priorityTitle" @click="setPriority([t], !priorityOf(t))">
+                {{ priorityOf(t) ? '取消优先' : '优先生成' }}
+              </button>
               <button v-if="t.status === 'save_failed'" :disabled="busy" class="ghost mini" @click="resaveOne(t)">补存</button>
               <button v-if="t.status === 'recovery_required'" :disabled="busy" class="ghost mini" @click="confirmRecovery(t)">人工确认</button>
               <button v-if="retryable(t) || t.status === 'cancelled'" :disabled="busy" class="ghost mini" @click="retryOne(t)">重试</button>
@@ -486,6 +520,7 @@ tr:hover td.tools{background:var(--bg-hover)}
 }
 .tools button{margin:2px}
 .st{font-size:var(--fs-10-5);padding:1px 6px;border:1px solid var(--border-default);border-radius:3px;color:var(--text-group)}
+.prio{margin-left:6px;color:var(--text-primary);font-size:var(--fs-10-5);font-weight:600}
 .st.failed,.st.interrupted,.st.recovery_required{color:var(--danger);border-color:rgba(215,124,124,.4)}
 .st.save_failed{color:var(--warning);border-color:rgba(214,180,119,.4)}
 .danger{color:var(--danger)}

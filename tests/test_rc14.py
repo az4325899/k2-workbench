@@ -67,6 +67,8 @@ def test_old_database_is_backed_up_and_migrated(tmp_path):
     with sqlite3.connect(path) as c:
         cols = {row[1] for row in c.execute("PRAGMA table_info(images)")}
         assert {"rating", "ratio", "aspect", "cfg_hash", "src_batch_id"} <= cols
+        priority = next(row for row in c.execute("PRAGMA table_info(tasks)") if row[1] == "priority")
+        assert priority[3:5] == (1, "0")
         version = c.execute("PRAGMA user_version").fetchone()[0]
     assert version == core.SCHEMA_VERSION
 

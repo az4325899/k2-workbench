@@ -14,7 +14,7 @@ export type BatchDeleteResult = {
 }
 export type Task = {
   id: number; batch_id: number; idx: number; name: string; prompt?: string; neg?: string; ratio?: string
-  seed: number | null; status: string; error?: string | null; w?: number | null; h?: number | null
+  seed: number | null; status: string; priority?: number; error?: string | null; w?: number | null; h?: number | null
   save_error?: string | null; recovery_reason?: string | null; prompt_id?: string | null
   snapshot?: string | null; locked?: string; overrides?: string
 }
@@ -238,6 +238,8 @@ export const api = {
   resaveBatch: (batch: number) => j<{ ok: boolean; saved: number; total: number }>('/api/resave_batch', { batch }),
   retryBatch: (ids: number[], batch?: number, start = false) => j<RunResult>('/api/retry', { ids, batch, start }),
   confirmRecovery: (id: number, batch: number) => j<{ ok: boolean }>('/api/task/confirm_recovery', { id, batch, confirmed: true }),
+  taskPriority: (ids: number[], prioritize: boolean) =>
+    j<{ updated: number; skipped: number; inScope: number }>('/api/tasks/priority', { ids, prioritize }),
   cancelTasks: (ids: number[], batch?: number) =>
     j<{ ok: boolean; cancelled: number[]; failed: { id: number; error: string }[]; stoppedDispatch?: boolean; error?: string }>(
       '/api/tasks/cancel', { ids, batch }),

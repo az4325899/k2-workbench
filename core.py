@@ -42,7 +42,7 @@ from paths import HERE, WS, COMFY_ROOT, LORA_DIR  # noqa: E402
 DATA = os.path.join(HERE, "data")
 STATIC = os.path.join(HERE, "static")
 DB = os.environ.get("STUDIO_DB") or os.path.join(DATA, "studio.db")
-SCHEMA_VERSION = 3      # 每次改表结构就 +1；迁移按版本号判断，避免重复 ALTER
+SCHEMA_VERSION = 4      # 每次改表结构就 +1；迁移按版本号判断，避免重复 ALTER
 COMFY = os.environ.get("COMFY_URL", "http://127.0.0.1:8188")
 
 
@@ -291,6 +291,7 @@ class DBH:
                 ("tasks", "creation_source", "TEXT"),
                 ("tasks", "out_meta", "TEXT"),
                 ("tasks", "save_error", "TEXT"),
+                ("tasks", "priority", "INTEGER NOT NULL DEFAULT 0"),
                 ("batches", "overrides", "TEXT"),
                 ("batches", "archived", "INTEGER DEFAULT 0"),
                 ("attempts", "workflow", "TEXT"),

@@ -175,10 +175,10 @@ def tasks(batch: Optional[int] = None, offset: int = 0, limit: int = 0, compact:
     total = DB.q("SELECT COUNT(*) n FROM tasks" + where, args, one=True)["n"]
     order = " ORDER BY idx,id" if batch is not None else " ORDER BY id DESC"
     if brief:
-        cols = "id,batch_id,idx,name,status,attempts,error,prompt_id,w,h,save_error,recovery_reason"
+        cols = "id,batch_id,idx,name,status,attempts,error,prompt_id,w,h,save_error,recovery_reason,priority"
     else:
         cols = ("id,batch_id,idx,name,prompt,neg,ratio,seed,status,attempts,error,prompt_id,w,h,out_path,"
-                "overrides,locked,save_error,recovery_reason" + ("" if compact else ",snapshot"))
+                "overrides,locked,save_error,recovery_reason,priority" + ("" if compact else ",snapshot"))
     sql = f"SELECT {cols} FROM tasks" + where + order
     rows = DB.q(sql + (" LIMIT ? OFFSET ?" if limit else ""), (*args, limit, offset) if limit else args)
     return {"items": rows, "total": total}
@@ -2809,6 +2809,16 @@ def refreeze(r: IdsReq):
             raise HTTPException(404, "选中的任务不存在或不属于当前批次")
         _check_task_repair(rows)
         return _refreeze_tasks(rows)
+
+
+class TaskPriorityReq(BaseModel):
+    ids: list[int] = Field(min_length=1)
+    prioritize: bool
+
+
+@app.post("/api/tasks/priority")
+def set_task_priority(r: TaskPriorityReq):
+    return SCH.set_priority(r.ids, r.prioritize)
 
 
 @app.post("/api/tasks/cancel")

@@ -29,6 +29,7 @@ class Scheduler:
         self.switch_to = None
         self.run_kind = ""          # batch | matrix
         self.current_task = 0
+        self.claimed_task = 0
         self.current_prompt = ""
         self.t0 = 0
         self.paused_at = 0
@@ -365,6 +366,21 @@ class Scheduler:
                 "stoppedDispatch": stop_after_current,
                 "error": failed[0]["error"] if failed and not cancelled else ""}
 
+    def set_priority(self, task_ids, prioritize: bool) -> dict:
+        ids = set(task_ids)
+        with self.lock, core.DB.lock, core.DB.conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            priority = c.execute("SELECT COALESCE(MAX(priority), 0) + 1 FROM tasks").fetchone()[0] if prioritize else 0
+            updated = c.execute(
+                "UPDATE tasks SET priority=? WHERE id IN (SELECT value FROM json_each(?)) "
+                "AND status='pending' AND id<>? RETURNING id,batch_id",
+                (priority, json.dumps(sorted(ids)), self.claimed_task),
+            ).fetchall()
+            included = set(self.scope_ids) if self.scope_ids is not None else self.appended_ids
+            in_scope = sum(row["id"] in included or (self.scope_ids is None and row["batch_id"] == self.running_batch)
+                           for row in updated) if self.mode in ("running", "paused") else 0
+        return {"ok": True, "updated": len(updated), "skipped": len(ids) - len(updated), "inScope": in_scope}
+
     # ---- 主循环
     def _next_task(self, batch_id: int, max_retry: int):
         if self.switch_to is not None:
@@ -384,7 +400,7 @@ class Scheduler:
         where = " OR ".join(clauses)
         return core.DB.q(
             f"SELECT * FROM tasks WHERE ({where}) AND status IN ('pending','failed','interrupted') "
-            "AND COALESCE(attempts, 0) < ? ORDER BY idx,id LIMIT 1",
+            "AND COALESCE(attempts, 0) < ? ORDER BY priority DESC,idx,id LIMIT 1",
             (*args, max_retry), one=True)
 
     def _loop(self, batch_id: int, scope_ids=None):
@@ -400,6 +416,7 @@ class Scheduler:
                         break
                     paused = self.mode == "paused"
                     row = None if paused else self._next_task(batch_id, max_retry)
+                    self.claimed_task = row["id"] if row else 0
                     if not paused and not row:
                         empty_rounds += 1
                         if empty_rounds >= 10:
@@ -441,6 +458,7 @@ class Scheduler:
                 self.mode = "idle"
                 self.run_kind = ""
                 self.current_task = 0
+                self.claimed_task = 0
                 self.current_prompt = ""
                 self.cancel_pid = ""
             self.broadcast({"type": "state"})
