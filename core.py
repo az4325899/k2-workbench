@@ -1210,7 +1210,13 @@ def freeze_plan(row: dict, eff: dict, lib: list, nt: dict) -> tuple[dict, str]:
     verr = validate_upscale(eff)
     if verr:
         raise ValueError("；".join(verr))
-    seed = int(row.get("seed") or 0) or (int(time.time() * 1000) % 2_000_000_000)
+    # 0 是合法固定种子，不能用 or 把它当成「未指定」；只有 NULL 才随机
+    try:
+        seed = int(row["seed"]) if row.get("seed") is not None else None
+    except (TypeError, ValueError):
+        seed = None
+    if seed is None:
+        seed = int(time.time() * 1000) % 2_000_000_000
     loras = resolve_loras(eff, seed, int(row.get("idx") or 0), lib, nt)
     if eff.get("importLoraPresetId") and eff.get("loraMode") == "fixed":
         requested = [item for item in eff.get("loraFixed") or [] if item.get("on") is not False]

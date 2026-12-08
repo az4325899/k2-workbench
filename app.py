@@ -1938,32 +1938,34 @@ def set_param(p: dict):
         patch = {k: p.get("value")}
 
     scope = p.get("scope") or "global"
+    if scope not in ("global", "batch", "task"):
+        raise HTTPException(400, f"未知作用域「{scope}」")
     bid = int(p.get("batch") or 0)
     ids = [int(x) for x in (p.get("ids") or [])]
+    if scope == "task" and not ids:
+        raise HTTPException(400, "任务作用域需要先勾选任务")
+    if scope == "batch" and not bid:
+        raise HTTPException(400, "批次作用域需要指定批次")
     encoded = [(key, json.dumps(value, ensure_ascii=False)) for key, value in patch.items()]
     json_args = [arg for key, value in encoded for arg in ("$." + key, value)]
     updates = ", ".join("?, json(?)" for _ in encoded)
     layer = "global"
     with DB.lock, DB.conn() as c:
         c.execute("BEGIN IMMEDIATE")
-        if scope == "task" and ids:
+        if scope == "task":
             qs = ",".join("?" * len(ids))
             c.execute(f"UPDATE tasks SET overrides=json_set(COALESCE(overrides,'{{}}'), {updates}) "
                       f"WHERE id IN ({qs})", (*json_args, *ids))
             layer = "task"
+        elif scope == "batch":
+            c.execute(f"UPDATE batches SET overrides=json_set(COALESCE(overrides,'{{}}'), {updates}), "
+                      "updated_at=? WHERE id=?", (*json_args, now(), bid))
+            layer = "batch"
         else:
-            row = c.execute("SELECT overrides FROM batches WHERE id=?", (bid,)).fetchone() if bid else None
-            overrides = json.loads(row["overrides"] or "{}") if row else {}
-            # 已经覆盖了任一尺寸字段时，整组写入同一批次，避免影响其他批次的尺寸。
-            overridden_keys = size_keys | {"ratio"} if size_patch else patch.keys()
-            if bid and (scope == "batch" or overrides.keys() & overridden_keys):
-                c.execute(f"UPDATE batches SET overrides=json_set(COALESCE(overrides,'{{}}'), {updates}), "
-                          "updated_at=? WHERE id=?", (*json_args, now(), bid))
-                layer = "batch"
-            else:
-                c.executemany("INSERT INTO settings(key,value) VALUES(?,?) "
-                              "ON CONFLICT(key) DO UPDATE SET value=excluded.value", encoded)
-    effective = patch if layer == "task" else core.effective_settings(bid, None)
+            # 全局作用域只写全局默认；即使当前批次有覆盖，也不能悄悄改批次
+            c.executemany("INSERT INTO settings(key,value) VALUES(?,?) "
+                          "ON CONFLICT(key) DO UPDATE SET value=excluded.value", encoded)
+    effective = patch if layer in ("task", "global") else core.effective_settings(bid, None)
     values = {key: effective.get(key) for key in patch}
     return {"ok": True, "layer": layer, "effective": values if size_patch else values[k]}
 
@@ -2870,7 +2872,7 @@ def scope(batch: int = 0, ids: str = ""):
     id_list = [int(x) for x in ids.split(",") if x.strip().isdigit()]
     if id_list:
         qs = ",".join("?" * len(id_list))
-        tasks = DB.q(f"SELECT t.id,t.name,t.ratio,t.overrides,t.locked,b.overrides AS batch_overrides "
+        tasks = DB.q(f"SELECT t.id,t.name,t.ratio,t.overrides,t.locked,t.batch_id,b.overrides AS batch_overrides "
                      f"FROM tasks t LEFT JOIN batches b ON b.id=t.batch_id WHERE t.id IN ({qs})", tuple(id_list))
     effs = []
     for t in tasks:
@@ -2895,8 +2897,9 @@ def scope(batch: int = 0, ids: str = ""):
     except ValueError as exc:
         plan = {"error": str(exc)}
     return {"global": g, "batch": bo,
-            "tasks": [{"id": t["id"], "name": t["name"],
+            "tasks": [{"id": t["id"], "name": t["name"], "batchId": t["batch_id"],
                        "overrides": json.loads(t["overrides"]) if t.get("overrides") else {},
+                       "batchOverrides": json.loads(t.get("batch_overrides") or "{}"),
                        "locked": json.loads(t["locked"]) if t.get("locked") else [],
                        "effective": effs[i]} for i, t in enumerate(tasks)],
             "mixed": mixed,
@@ -3005,13 +3008,18 @@ def compose(r: ComposeReq):
             idx0 = (c.execute("SELECT COALESCE(MAX(idx),-1) FROM tasks WHERE batch_id=?", (r.batch,)).fetchone()[0] or -1) + 1
         ids = []
         seed = r.seed
+        # 插队必须真正抢在已提升优先级的任务前面：只改 idx 仍会被 priority DESC 压住
+        prio = 0
+        if r.front:
+            prio = c.execute("SELECT COALESCE(MAX(priority),0)+1 FROM tasks WHERE batch_id=?",
+                             (r.batch,)).fetchone()[0]
         task_override = json.dumps({"disableNeg": True}, ensure_ascii=False) if r.negDisabled else None
         for i in range(n):
             ids.append(c.execute(
-                "INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,seed,status,overrides,created_at)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,seed,status,overrides,created_at,priority)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 (r.batch, idx0 + i, title, text, "" if r.negDisabled else (r.neg or ""), ratio,
-                 seed, "pending", task_override, created_at),
+                 seed, "pending", task_override, created_at, prio),
             ).lastrowid)
 
     # 创作来源（只记录，不影响生成参数）
@@ -3209,7 +3217,7 @@ def _gcd(a: int, b: int) -> int:
     return a or 1
 
 
-def _add_regen_task(img: dict, batch: int, seed: int, loras: Optional[list[dict]] = None) -> int:
+def _add_regen_task(img: dict, batch: int, seed: Optional[int], loras: Optional[list[dict]] = None) -> int:
     """从历史图快照派生新任务：换 seed 时同步重建快照与工作流（真实提交的内容）。"""
     snap = {}
     try:
@@ -3219,7 +3227,8 @@ def _add_regen_task(img: dict, batch: int, seed: int, loras: Optional[list[dict]
     if not snap:
         raise HTTPException(409, "该作品没有参数快照，无法保证同参复现")
 
-    new_seed = int(seed or 0) or (int(time.time() * 1000) % 2_000_000_000)
+    # None=新种子；0 是合法固定种子，必须原样保留
+    new_seed = int(seed) if seed is not None else (int(time.time() * 1000) % 2_000_000_000)
     use_loras = [{"name": l["name"], "weight": float(l.get("weight", 1.0)),
                   "clipWeight": float(l.get("clipWeight", 0) or 0)} for l in (loras or snap.get("loras") or [])]
     snap["seed"] = new_seed
@@ -3266,10 +3275,15 @@ def regen(r: dict):
     if not img:
         raise HTTPException(404, "missing")
     batch = int(r.batch or img["batch_id"])
-    seed = int(r.seed) if r.seed is not None else (int(img["seed"] or 0) if r.seedMode == "same" else 0)
+    if r.seed is not None:
+        seed = int(r.seed)
+    elif r.seedMode == "same" and img.get("seed") is not None:
+        seed = int(img["seed"])
+    else:
+        seed = None
     tid = _add_regen_task(img, batch, seed, r.loras)
-    seed = (DB.q("SELECT seed FROM tasks WHERE id=?", (tid,), one=True) or {}).get("seed") or seed
-    return ok(task=tid, seed=seed)
+    stored = (DB.q("SELECT seed FROM tasks WHERE id=?", (tid,), one=True) or {}).get("seed")
+    return ok(task=tid, seed=stored if stored is not None else seed)
 
 
 @app.post("/api/regen_batch")
@@ -3289,7 +3303,8 @@ def regen_batch(r: BatchRegenReq):
         except Exception:
             loras = []
         for v in range(r.variants):
-            seed = int(img["seed"] or 0) if (r.seedMode == "same" and v == 0) else 0
+            seed = (int(img["seed"]) if img.get("seed") is not None else None) \
+                if (r.seedMode == "same" and v == 0) else None
             l2 = None
             if r.loraJitter and loras:
                 l2 = []

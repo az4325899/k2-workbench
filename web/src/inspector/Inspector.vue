@@ -73,6 +73,8 @@ function setScope(v: string) {
   if (v === S.scope) return
   S.scope = v as any
   S.scopeData = null
+  paramWrite.failed = []
+  paramWrite.error = ''
   loadScope()
 }
 
@@ -85,15 +87,32 @@ async function followUp(k: string) {
 /* ---------------- 参数来源与写入口径 ---------------- */
 /** 全=继承全局；批=本批次覆盖；锁=单任务锁定 */
 function layerOf(k: string): 'global' | 'batch' | 'task' {
-  if (S.scope === 'task' && isLocked(k)) return 'task'
-  if (S.scopeData?.batch && (S.scopeData.batch as any)[k] !== undefined) return 'batch'
+  const view = S.scopeData
+  if (!view) return 'global'
+  if (S.scope === 'task' && view.tasks.length) {
+    const t = view.tasks[0]
+    if ((t.locked || []).includes(k)) return 'task'
+    // 任务的有效值来自「任务自己的批次」，不能拿当前工作台批次的覆盖来判断
+    if (t.batchOverrides && t.batchOverrides[k] !== undefined) return 'batch'
+    return 'global'
+  }
+  if (view.batch && (view.batch as any)[k] !== undefined) return 'batch'
   return 'global'
 }
-/** 恢复继承：任务层解锁；批次层删除覆盖 */
+/** 恢复继承：任务锁定→解锁；批次覆盖→删覆盖。全局默认没有上层可恢复。 */
 async function restoreInherit(k: string) {
+  if (S.scope === 'global') {
+    say(`「${k}」当前是全局默认值，没有可恢复的上层`)
+    return
+  }
   try {
-    if (S.scope === 'task' && S.selTasks.size) await api.unlock([...S.selTasks], [k])
-    else if (S.batch) await api.batchOverrides(S.batch, { [k]: null } as any)
+    if (S.scope === 'task' && S.selTasks.size) {
+      const t = S.scopeData?.tasks?.[0]
+      if (t && (t.locked || []).includes(k)) await api.unlock([...S.selTasks], [k])
+      else if (t?.batchId) await api.batchOverrides(t.batchId, { [k]: null } as any)
+    } else if (S.batch) {
+      await api.batchOverrides(S.batch, { [k]: null } as any)
+    }
     await loadScope()
     say(`「${k}」已恢复继承${S.scope === 'task' ? '上级' : '全局'}`)
   } catch (e: any) { say('恢复继承失败：' + e.message) }
@@ -277,9 +296,12 @@ async function saveOutputSize(patch: OutputSizePatch) {
     if (!Object.entries(patch).every(([key, value]) => r.effective[key as keyof OutputSizePatch] === value)) {
       throw new Error('服务端未应用完整尺寸')
     }
+    // 选全局就必须写全局：退回批次会让「全局」变成静默改写当前批次
+    if (scope === 'global' && r.layer !== 'global') {
+      throw new Error('服务端没有把尺寸写入全局默认，请刷新后重试')
+    }
     if (r.layer === 'global') Object.assign(S.settings, patch)
     await loadScope()
-    if (r.layer === 'batch' && scope === 'global') say('尺寸已写入当前批次的覆盖参数')
     return true
   } catch (e) {
     say('写入尺寸失败：' + (e as Error).message)
@@ -344,7 +366,7 @@ const KNOWN: Record<string, string> = {
 const isOverridden = (k: string) => {
   const d = S.scopeData
   if (!d) return false
-  if (S.scope === 'task') return !!((d.tasks?.[0]?.overrides || {}) as any)[k]
+  if (S.scope === 'task') return isLocked(k)
   if (S.scope === 'batch') return !!(d.batch as any)?.[k]
   return false
 }
@@ -416,7 +438,7 @@ const readout = computed(() => ({
   ratio: ratioNow.value,
   size: `${plan.value.fw} × ${plan.value.fh}`,
   lora: loraSummary.value,
-  seed: D.seedMode === 'fixed' ? `固定 ${D.seed}` : '每张随机',
+  seed: D.seedMode === 'fixed' ? (D.seed === '' ? '固定（未填）' : `固定 ${D.seed}`) : '每张随机',
 }))
 const passFlow = computed(() => {
   const p = plan.value

@@ -31,7 +31,10 @@ export type RunResult = {
   frozen?: number; refreeze?: number[]; count?: number
 }
 export type Settings = Record<string, any>
-export type ScopeTask = { id: number; name: string; overrides: Settings; locked: string[]; effective: Settings }
+export type ScopeTask = {
+  id: number; name: string; batchId?: number; overrides: Settings
+  batchOverrides?: Settings; locked: string[]; effective: Settings
+}
 export type OutputPlan = { bw?: number; bh?: number; stageW?: number; stageH?: number; fw?: number; fh?: number; error?: string }
 export type OutputSizePatch = { outW: number; outH: number; ratio?: string }
 export type LoraPresetItem = { name: string; weight: number; clipWeight: number }
@@ -106,7 +109,7 @@ export const api = {
   },
   imageDetail: (id: number) => j<any>('/api/image/detail?id=' + id),
   imageUpscale: (id: number, target: 3 | 4, batch: number) =>
-    j<{ ok: boolean; task: number; batch: number; target: number }>(
+    j<{ ok: boolean; task: number; batch: number; target: number; error?: string }>(
       '/api/image/upscale', { id, target, batch }),
   rateMany: (ids: number[], patch: { rating?: number; fav?: boolean }) =>
     j<{ count: number; archive?: ReviewArchive | null }>('/api/images/rate', { ids, ...patch }),

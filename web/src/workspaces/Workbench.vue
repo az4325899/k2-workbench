@@ -70,6 +70,7 @@ const reuseBusy = ref(false)
 const reusableParams = [
   'unet', 'clip', 'clipType', 'vae', 'steps', 'cfg', 'sampler', 'scheduler', 'denoise',
   'up', 'upMode', 'upSteps', 'upDen', 'upCfg', 'upSampler', 'upScheduler', 'upMax',
+  'upPasses', 'upPassFactor', 'upPassDenoise', 'upPassSteps', 'upPassMax',
   'pxScale', 'outW', 'outH', 'ratio', 'pre', 'post', 'injectTrigger', 'sharpen',
   'loraExclude', 'loraDisabled', 'loraMode', 'loraFixed', 'universalNeg',
 ]
@@ -91,13 +92,26 @@ async function applyParams(snap: any) {
     reusableParams.filter(key => snap[key] != null).map(key => [key, snap[key]]))
   Object.assign(patch, {
     outW: snap.outW ?? 0, outH: snap.outH ?? 0, upMode: snap.upMode ?? 'latent',
+    // 旧快照没有追加轮次字段时按默认 2 轮写回，避免目标批次残留 3/4 轮
+    upPasses: snap.upPasses ?? 2, upPassFactor: snap.upPassFactor ?? 1.35,
+    upPassDenoise: snap.upPassDenoise ?? 0.3, upPassSteps: snap.upPassSteps ?? 8,
+    upPassMax: snap.upPassMax ?? 4096,
+    // 快照里是 prefix/suffix，不是 pre/post；漏掉会把前后缀和触发词丢掉
+    pre: snap.prefix ?? snap.pre ?? '', post: snap.suffix ?? snap.post ?? '',
+    injectTrigger: Boolean(snap.injectTrigger ?? snap.injectedTriggers?.length),
     loraMode: snap.loras.length ? 'fixed' : 'none', loraFixed: snap.loras,
+    // 源作品没声明的禁用/排除名单必须清空，否则目标批次的旧名单会静默滤掉复用的 LoRA
+    loraExclude: snap.loraExclude ?? [], loraDisabled: snap.loraDisabled ?? [],
+    // 目标批次若还挂着导入组预设或续采样源图，会覆盖掉刚写入的固定 LoRA/尺寸
+    importLoraPresetId: 0, importLoraPresetName: '',
+    initImage: '', srcW: 0, srcH: 0,
     upCfg: snap.upCfg ?? snap.cfg, upSampler: snap.upSampler ?? snap.sampler,
     upScheduler: snap.upScheduler ?? snap.scheduler,
   })
   await api.batchOverrides(S.batch, patch)
-  await loadScope()
   S.scope = 'batch'
+  S.selTasks.clear()
+  await loadScope()
   S.inspMode = 'config'
 }
 
@@ -117,23 +131,30 @@ async function onAction(key: string, id: number) {
       const snap = snapshotOf(im)
       const { prompt, neg } = promptOf(im, snap)
       if (key !== 'reuse-params' && !prompt.trim()) throw new Error('快照中没有可用的正向提示词')
-      if (key !== 'reuse-prompt') await applyParams(snap)
-      if (key !== 'reuse-params') {
-        const applied = requestFill(prompt, neg, `作品 #${id}`, { origin: 'result', imageId: id })
-        if (!applied) say('已读取该作品；当前草稿非空，请在左侧确认替换')
+      if (key === 'reuse-params') {
+        await applyParams(snap)
+        say('已复用生成参数（写入本批次覆盖）')
+        return
       }
-      const bits = [
-        key !== 'reuse-params' ? '提示词' : '', key !== 'reuse-prompt' ? '生成参数' : '',
-      ].filter(Boolean).join(' + ')
-      say(`已复用${bits}${key === 'reuse-params' ? '（写入本批次覆盖）' : ''}`)
+      // 提示词与参数一起复用时，参数必须等草稿确认后才写：点「保留当前」不能动批次配置
+      const params = key === 'reuse-all' ? () => applyParams(snap) : undefined
+      const applied = requestFill(prompt, neg, `作品 #${id}`, { origin: 'result', imageId: id }, params)
+      if (!applied) {
+        say('已读取该作品；当前草稿非空，请在左侧确认替换')
+        return
+      }
+      if (params) await params()
+      say(key === 'reuse-prompt' ? '已复用提示词' : '已复用提示词与生成参数')
     } else if (key === 'same-seed' || key === 'new-seed') {
       const r = await api.regen(id, key === 'same-seed' ? 'same' : 'new', S.batch)
-      await api.run(S.batch, [r.task])
-      say(`已按${key === 'same-seed' ? `原 Seed ${r.seed}` : '新 Seed'}创建任务 #${r.task} 并开始生成`)
+      const run = await api.run(S.batch, [r.task])
+      if (!run.ok) say(`已创建任务 #${r.task}，但没有开始：${run.error || '队列未接受'}`)
+      else say(`已按${key === 'same-seed' ? `原 Seed ${r.seed}` : '新 Seed'}创建任务 #${r.task} 并开始生成`)
       await refresh()
     } else if (key === 'upscale3') {
       const r = await api.imageUpscale(id, 3, S.batch)
-      say(`已加入第 3 次采样（任务 #${r.task}）`)
+      if (!r.ok) say(`已创建任务 #${r.task}，但没有开始：${r.error || '队列未接受'}`)
+      else say(`已加入第 3 次采样（任务 #${r.task}）`)
       await refresh()
     }
   } catch (e: any) {
@@ -158,7 +179,12 @@ function applyHandoff() {
   else { S.handoff = null }
 }
 
-watch(() => S.batch, batch => { loadDraft(batch); selectedId.value = 0 })
+function onSelect(id: number) {
+  selectedId.value = id
+  // 左侧「用选中作品」读的是 S.detailId；画布选中必须同步，否则按钮永远说没选图
+  S.detailId = id
+}
+watch(() => S.batch, batch => { loadDraft(batch); selectedId.value = 0; S.detailId = 0 })
 watch(() => S.images, list => {
   if (selectedId.value && !list.some(im => im.id === selectedId.value)) selectedId.value = 0
 })
@@ -239,7 +265,7 @@ function focusPrompt() {
       </aside>
       <CanvasStage :images="images" :total="S.images.length" :live="live" :selected-id="selectedId"
                    :maximized="zen" :loading="S.resultsLoading" :error="S.resultsError"
-                   @select="selectedId = $event" @action="onAction" @refresh="refresh"
+                   @select="onSelect" @action="onAction" @refresh="refresh"
                    @toggle-max="toggleMax" @focus-prompt="focusPrompt" />
     </div>
 

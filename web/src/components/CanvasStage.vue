@@ -33,6 +33,8 @@ const cur = computed<ImageRow | undefined>(() => {
   if (hit) return hit
   return props.images[0]
 })
+/** 没有手动选图时，生成中优先显示实时预览；用户点图后以选中作品为准 */
+const showLive = computed(() => !!props.live && !props.selectedId)
 const index = computed(() => (cur.value ? props.images.findIndex(im => im.id === cur.value!.id) : -1))
 const zoomPct = computed(() => Math.round(zoom.value * 100))
 
@@ -66,7 +68,8 @@ function onWheel(e: WheelEvent) {
   zoom.value = Math.min(6, Math.max(0.1, zoom.value * (e.deltaY < 0 ? 1.12 : 0.89)))
 }
 function startPan(e: PointerEvent) {
-  if (mode.value !== 'free' || zoom.value <= 1) return
+  // 100% 原尺寸常常大于容器，也必须能拖动；只有适应窗口不拖
+  if (mode.value !== 'free') return
   const sx = e.clientX - panX.value, sy = e.clientY - panY.value
   const move = (ev: PointerEvent) => { panX.value = ev.clientX - sx; panY.value = ev.clientY - sy }
   const up = () => {
@@ -144,16 +147,17 @@ const actions = [
 
     <div class="vp" @wheel="onWheel" @pointerdown="startPan"
          @dblclick="mode === 'fit' ? (mode = 'free', zoom = 1) : resetView()">
-      <template v-if="cur">
+      <template v-if="cur && !showLive">
         <img class="main" :src="`/api/full?id=${cur.id}`" alt=""
              :class="{ fit: mode === 'fit' }"
              :style="mode === 'free' ? {
                width: cur.w + 'px', height: cur.h + 'px',
+               maxWidth: 'none', maxHeight: 'none',
                transform: `translate(${panX}px,${panY}px) scale(${zoom})`,
-               cursor: zoom > 1 ? 'grab' : 'default',
+               cursor: 'grab',
              } : undefined" draggable="false" />
       </template>
-      <div v-else-if="live" class="livewrap" :style="{ aspectRatio: live.ratio.replace(':', ' / ') }">
+      <div v-else-if="showLive && live" class="livewrap" :style="{ aspectRatio: live.ratio.replace(':', ' / ') }">
         <Viewfinder :ratio="live.ratio" :step="live.step" :total="live.total"
                     :preview="live.preview" :label="live.label" />
       </div>
@@ -170,10 +174,10 @@ const actions = [
           <button v-if="!live" @click="emit('focus-prompt')">写提示词</button>
         </template>
       </div>
-      <div v-if="live && cur" class="livebadge mono"><i></i>{{ live.label || '正在生成' }} STEP {{ live.step }}/{{ live.total }}</div>
+      <div v-if="showLive && live" class="livebadge mono"><i></i>{{ live.label || '正在生成' }} STEP {{ live.step }}/{{ live.total }}</div>
     </div>
 
-    <div v-if="cur" class="meta">
+    <div v-if="cur && !showLive" class="meta">
       <div class="metarow mono">
         <span class="chip">{{ summary?.unet }}</span>
         <span class="chip">Steps {{ summary?.steps }}</span>
@@ -213,10 +217,11 @@ const actions = [
 @media (max-width:1420px){ .bar .loaded{display:none} }
 .navg,.zoomg{display:flex;align-items:center;gap:2px}
 .zoomg .mono{min-width:5ch;text-align:center}
-.vp{position:relative;flex:1;min-height:0;display:grid;place-items:center;overflow:hidden;padding:var(--sp3);
-  background:var(--bg-canvas)}
-.main{display:block;max-width:100%;max-height:100%;object-fit:contain;user-select:none}
-.main.fit{width:auto;height:auto}
+/* 用 flex 而不是 grid：grid 的 auto 行会被图片宽度撑成正方形，height:100% 失效后上下被裁 */
+.vp{position:relative;flex:1;min-height:0;display:flex;align-items:center;justify-content:center;
+  overflow:hidden;padding:var(--sp3);background:var(--bg-canvas)}
+.main{display:block;flex:none;object-fit:contain;user-select:none}
+.main.fit{width:100%;height:100%}
 .livewrap{width:min(420px,70%);min-height:0}
 .blank{display:flex;flex-direction:column;align-items:center;gap:var(--sp2);color:var(--text-secondary);font-size:var(--fs-12)}
 .blank button{height:var(--studio-control);padding:0 var(--sp3)}

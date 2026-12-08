@@ -22,60 +22,77 @@ export const D = reactive({
   savedAt: 0,
   busy: false,
   error: '',
-  /** 需要用户确认才覆盖的载入内容 */
-  pendingFill: null as null | { prompt: string; neg: string; label: string; origin: any },
+  /** 需要用户确认才覆盖的载入内容；after 在确认后才执行（例如写批次参数） */
+  pendingFill: null as null | {
+    prompt: string; neg: string; label: string; origin: any
+    after?: () => Promise<void>
+  },
 })
 
 const past: Snapshot[] = []
 const future: Snapshot[] = []
+let pendingBefore: Snapshot | null = null
+let coalesceTimer: number | undefined
+/** 撤销/重做/载入时不要把手动赋值当成新输入，否则会清空 future 并再次进入历史 */
+let muteWatch = false
+function assignSnapshot(prompt: string, neg: string) {
+  muteWatch = true
+  D.prompt = prompt
+  D.neg = neg
+  queueMicrotask(() => { muteWatch = false })
+}
+
 const snap = (): Snapshot => ({ prompt: D.prompt, neg: D.neg })
 
-let coalesceTimer: number | undefined
-let lastPushed = ''
-function remember() {
-  const current = JSON.stringify(snap())
-  if (current === lastPushed) return
-  past.push(snap())
+function pushPast(value: Snapshot) {
+  if (past.length && JSON.stringify(past[past.length - 1]) === JSON.stringify(value)) return
+  past.push(value)
   if (past.length > HISTORY_MAX) past.shift()
-  lastPushed = current
   future.length = 0
 }
 
-export const canUndo = () => past.length > 0
+/** 把还没归并的最后一段输入立刻记成一步，保证撤销不丢最后一个字符 */
+function flushHistory() {
+  if (coalesceTimer) { clearTimeout(coalesceTimer); coalesceTimer = undefined }
+  if (pendingBefore) {
+    if (JSON.stringify(pendingBefore) !== JSON.stringify(snap())) pushPast(pendingBefore)
+    pendingBefore = null
+  }
+}
+
+export const canUndo = () => past.length > 0 || !!pendingBefore
 export const canRedo = () => future.length > 0
 
 export function undo() {
+  flushHistory()
   const prev = past.pop()
   if (!prev) return
   future.push(snap())
-  D.prompt = prev.prompt
-  D.neg = prev.neg
-  lastPushed = JSON.stringify(prev)
+  assignSnapshot(prev.prompt, prev.neg)
   syncNegMode()
+  saveDraft()
 }
 
 export function redo() {
+  if (coalesceTimer) { clearTimeout(coalesceTimer); coalesceTimer = undefined }
+  pendingBefore = null
   const next = future.pop()
   if (!next) return
   past.push(snap())
-  D.prompt = next.prompt
-  D.neg = next.neg
-  lastPushed = JSON.stringify(next)
+  assignSnapshot(next.prompt, next.neg)
   syncNegMode()
+  saveDraft()
 }
 
 /** 输入停顿 600ms 归并成一步，避免每个字符都占一层撤销 */
 watch(() => JSON.stringify(snap()), (value, previous) => {
-  if (value === previous) return
+  if (muteWatch || value === previous) return
+  future.length = 0
+  if (!pendingBefore && previous) pendingBefore = JSON.parse(previous) as Snapshot
   if (coalesceTimer) clearTimeout(coalesceTimer)
-  const before = previous ? JSON.parse(previous) as Snapshot : null
   coalesceTimer = window.setTimeout(() => {
-    if (before && JSON.stringify(before) !== value) {
-      past.push(before)
-      if (past.length > HISTORY_MAX) past.shift()
-      future.length = 0
-    }
-    lastPushed = value
+    if (pendingBefore && JSON.stringify(pendingBefore) !== value) pushPast(pendingBefore)
+    pendingBefore = null
     saveDraft()
   }, 600)
 }, { flush: 'sync' })
@@ -88,10 +105,18 @@ function syncNegMode() {
 const draftKey = (batch: number) => `ks_draft_${batch}`
 
 export function loadDraft(batch: number) {
-  if (batch) remember()
+  // 切批前先把旧批次的最新输入落盘：600ms 归并窗口内切走也不会丢尾稿
+  if (D.batch && D.batch !== batch) {
+    if (coalesceTimer) { clearTimeout(coalesceTimer); coalesceTimer = undefined }
+    pendingBefore = null
+    saveDraft()
+  }
   D.batch = batch
   D.error = ''
   D.pendingFill = null
+  paramWrite.failed = []
+  paramWrite.error = ''
+  muteWatch = true
   try {
     const raw = JSON.parse(localStorage.getItem(draftKey(batch)) || 'null')
     D.prompt = raw?.prompt || ''
@@ -104,10 +129,12 @@ export function loadDraft(batch: number) {
     D.savedAt = Number(raw?.savedAt) || 0
   } catch {
     D.prompt = ''; D.neg = ''; D.negMode = 'inherit'; D.count = 1; D.source = null
+  } finally {
+    muteWatch = false
   }
-  lastPushed = JSON.stringify(snap())
   past.length = 0
   future.length = 0
+  pendingBefore = null
 }
 
 export function saveDraft() {
@@ -124,10 +151,13 @@ export function saveDraft() {
 watch([() => D.negMode, () => D.count, () => D.seedMode, () => D.seed, () => D.source], saveDraft)
 
 /** 载入外部内容：当前有草稿时先请求确认，不静默覆盖 */
-export function requestFill(prompt: string, neg: string, label: string, origin: any = null) {
+export function requestFill(
+  prompt: string, neg: string, label: string, origin: any = null,
+  after?: () => Promise<void>,
+) {
   const same = D.prompt === prompt && D.neg === (neg || '')
   if (!same && (D.prompt.trim() || D.neg.trim())) {
-    D.pendingFill = { prompt, neg: neg || '', label, origin }
+    D.pendingFill = { prompt, neg: neg || '', label, origin, after }
     return false
   }
   applyFill(prompt, neg, origin)
@@ -135,35 +165,43 @@ export function requestFill(prompt: string, neg: string, label: string, origin: 
 }
 
 export function applyFill(prompt: string, neg: string, origin: any = null) {
-  remember()
-  D.prompt = prompt
-  D.neg = neg || ''
+  flushHistory()
+  const before = snap()
+  assignSnapshot(prompt, neg || '')
   D.negMode = D.neg ? 'custom' : 'inherit'
   D.source = origin
   syncNegMode()
+  if (JSON.stringify(before) !== JSON.stringify(snap())) pushPast(before)
   saveDraft()
 }
 
-export function confirmFill() {
+export async function confirmFill() {
   const p = D.pendingFill
   if (!p) return
   D.pendingFill = null
-  applyFill(p.prompt, p.neg, p.origin)
-  say(`已载入${p.label ? '「' + p.label + '」' : ''}，确认参数后生成`)
+  try {
+    if (p.after) await p.after()
+    applyFill(p.prompt, p.neg, p.origin)
+    say(`已载入${p.label ? '「' + p.label + '」' : ''}，确认参数后生成`)
+  } catch (e: any) {
+    D.pendingFill = p
+    say('载入失败：' + (e?.message || e))
+  }
 }
 
 export function clearDraft() {
-  remember()
-  D.prompt = ''
-  D.neg = ''
+  flushHistory()
+  const before = snap()
+  assignSnapshot('', '')
   D.negMode = 'inherit'
   D.source = null
+  if (JSON.stringify(before) !== JSON.stringify(snap())) pushPast(before)
   saveDraft()
   say('已清空草稿')
 }
 
 /* ---------------- 参数写入：提交前必须全部落库 ---------------- */
-export const paramWrite = reactive({ saving: '', error: '' })
+export const paramWrite = reactive({ saving: '', error: '', failed: [] as string[] })
 const inflight = new Set<Promise<void>>()
 
 export async function saveParam(key: string, value: any) {
@@ -175,9 +213,11 @@ export async function saveParam(key: string, value: any) {
   const job = (async () => {
     try {
       await api.setParam(key, value, { scope: S.scope, batch, ids: [...S.selTasks] })
-      if (S.batch === batch) paramWrite.error = ''
+      paramWrite.failed = paramWrite.failed.filter(item => item !== key)
+      if (!paramWrite.failed.length) paramWrite.error = ''
       if (S.batch === batch) await loadScope()
     } catch (e: any) {
+      if (!paramWrite.failed.includes(key)) paramWrite.failed.push(key)
       paramWrite.error = `参数「${key}」保存失败：${e.message}`
       say(paramWrite.error)
     }
@@ -191,7 +231,7 @@ export async function saveParam(key: string, value: any) {
 
 async function settleParams() {
   while (inflight.size) await Promise.allSettled([...inflight])
-  return !paramWrite.error
+  return !paramWrite.failed.length && !paramWrite.error
 }
 
 /** 一次提交的生效参数，用于在提交前把「界面显示」和「实际写入」对齐 */
@@ -214,10 +254,21 @@ export async function submit(front = false, start = true) {
   if (!S.batch) { D.error = '请先在作品画廊新建或选择批次'; return false }
   if (!D.prompt.trim()) { D.error = '先写提示词'; return false }
   if (!Number.isInteger(D.count) || D.count < 1 || D.count > 32) { D.error = '张数须为 1 到 32 的整数'; return false }
-  if (D.seedMode === 'fixed' && !(Number.isInteger(Number(D.seed)) && Number(D.seed) >= 0)) {
+  const fixedSeed = D.seedMode === 'fixed'
+    ? (D.seed === '' ? null : Number(D.seed))
+    : null
+  if (fixedSeed !== null && !(Number.isInteger(fixedSeed) && fixedSeed >= 0)) {
     D.error = '固定 Seed 须为 0 或正整数'; return false
   }
+  // 提交开始时锁定目标批次与草稿：等待参数写入期间切批，不能把这张投到别的批次
   const batch = S.batch
+  const draft = {
+    prompt: D.prompt, neg: D.neg, count: D.count,
+    seed: fixedSeed, negDisabled: D.negMode === 'off', source: D.source,
+  }
+  const scope = S.scope
+  const ids = [...S.selTasks]
+  const ratio = ratioNow.value
   D.busy = true
   D.error = ''
   try {
@@ -225,11 +276,15 @@ export async function submit(front = false, start = true) {
       D.error = paramWrite.error || '批次参数还没保存成功，请重试后再生成'
       return false
     }
-    const result = await api.compose(batch, D.prompt, D.neg, D.count, ratioNow.value, S.scope,
-      D.source, [], front, {
+    if (S.batch !== batch) {
+      D.error = '目标批次已切换，本次没有提交；请在新批次重新点生成'
+      return false
+    }
+    const result = await api.compose(batch, draft.prompt, draft.neg, draft.count, ratio, scope,
+      draft.source, ids, front, {
         start,
-        seed: D.seedMode === 'fixed' ? Number(D.seed) : null,
-        negDisabled: D.negMode === 'off',
+        seed: draft.seed,
+        negDisabled: draft.negDisabled,
       })
     if (!result.ok || result.error) {
       D.error = `已创建 ${result.count ?? 0} 个任务，入队失败：${result.error || '请检查队列状态'}`

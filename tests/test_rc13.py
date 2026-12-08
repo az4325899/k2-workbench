@@ -282,15 +282,19 @@ def test_batch_trash_retains_failed_work_and_shared_file(env, monkeypatch):
 
 
 def test_set_param_writes_effective_layer(env):
-    """显示什么就写什么：批次有覆盖时写批次，否则写全局。"""
+    """全局作用域只写全局默认；批次覆盖只能由批次作用域改，不能被静默改写。"""
     db, out = env
     bid, tid, iid = _seed_image(db, out)
     r = app_mod.set_param({"key": "sampler", "value": "dpmpp_2m", "scope": "global", "batch": bid})
     assert r["layer"] == "global" and r["effective"] == "dpmpp_2m"
     db.x("UPDATE batches SET overrides=? WHERE id=?", (json.dumps({"sampler": "er_sde"}), bid))
     r2 = app_mod.set_param({"key": "sampler", "value": "heun", "scope": "global", "batch": bid})
-    assert r2["layer"] == "batch" and r2["effective"] == "heun"
-    assert json.loads(db.q("SELECT overrides FROM batches WHERE id=?", (bid,), one=True)["overrides"])["sampler"] == "heun"
+    assert r2["layer"] == "global" and r2["effective"] == "heun"
+    assert db.get_settings()["sampler"] == "heun"
+    assert json.loads(db.q("SELECT overrides FROM batches WHERE id=?", (bid,), one=True)["overrides"])["sampler"] == "er_sde"
+    r3 = app_mod.set_param({"key": "sampler", "value": "dpmpp_3m", "scope": "batch", "batch": bid})
+    assert r3["layer"] == "batch" and r3["effective"] == "dpmpp_3m"
+    assert json.loads(db.q("SELECT overrides FROM batches WHERE id=?", (bid,), one=True)["overrides"])["sampler"] == "dpmpp_3m"
 
 
 @pytest.mark.parametrize("edge,second_pass,ratio,native_edge,expected", [
@@ -416,11 +420,16 @@ def test_size_patch_keeps_the_pair_in_the_same_scope(env):
     client = TestClient(app_mod.app)
     wanted = {"outW": 2560, "outH": 1440, "ratio": "16:9"}
     response = client.post("/api/param", json={"scope": "global", "batch": bid, "patch": wanted})
-    assert response.json() == {"ok": True, "layer": "batch", "effective": wanted}
+    assert response.json() == {"ok": True, "layer": "global", "effective": wanted}
     assert client.post("/api/param", json={"batch": bid, "patch": {"outW": 800}}).status_code == 400
     result = app_mod.scope(bid)
-    assert (result["global"]["outW"], result["global"]["outH"]) == (1536, 1536)
-    assert result["batch"] == {**wanted, "steps": 10}
+    assert (result["global"]["outW"], result["global"]["outH"]) == (2560, 1440)
+    assert result["batch"] == {"outH": 1920, "steps": 10}
+    batched = client.post("/api/param", json={"scope": "batch", "batch": bid, "patch": wanted})
+    assert batched.json() == {"ok": True, "layer": "batch", "effective": wanted}
+    result2 = app_mod.scope(bid)
+    assert result2["batch"] == {**wanted, "steps": 10}
+    assert (result2["global"]["outW"], result2["global"]["outH"]) == (2560, 1440)
 
 
 def test_delete_tasks_guard(env):

@@ -211,8 +211,8 @@ export async function writeSetting(k: string, v: any) {
     }
     if (r.layer === 'global') (S.settings as any)[k] = v
     await loadScope()
-    if (r.layer === 'batch' && S.scope === 'global') {
-      say(`「${k}」已写入批次覆盖（该字段当前由批次覆盖）`)
+    if (r.layer === 'global' && S.scopeData?.batch && (S.scopeData.batch as any)[k] !== undefined) {
+      say(`「${k}」已写入全局默认；本批次仍使用自己的覆盖值`)
     }
   } catch (e: any) { say('写入参数失败：' + e.message) }
 }

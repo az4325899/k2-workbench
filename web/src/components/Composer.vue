@@ -3,7 +3,7 @@
 // 参数与生成按钮在右侧参数区（唯一入口），这里不再重复。
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { S, say, selectBatch } from '../stores/useApp'
-import { D, applyFill, canRedo, canUndo, clearDraft, confirmFill, redo, undo } from '../stores/useDraft'
+import { D, requestFill, canRedo, canUndo, clearDraft, confirmFill, redo, undo } from '../stores/useDraft'
 import { api } from '../api'
 import { useDialogFocus } from '../stores/useDialog'
 
@@ -17,7 +17,9 @@ const positiveField = ref<HTMLTextAreaElement>()
 const negativeField = ref<HTMLTextAreaElement>()
 const longField = ref<HTMLTextAreaElement>()
 
-const negOpen = computed(() => D.negMode === 'custom')
+/** 展开/收起只影响界面：收起不能把「自定义」清成「继承」，否则已写的反向会丢 */
+const negOpen = ref(false)
+watch(() => D.negMode, mode => { negOpen.value = mode === 'custom' }, { immediate: true })
 const charCount = computed(() => D.prompt.length)
 const negSummary = computed(() => {
   if (D.negMode === 'off') return '已禁用 · 本次任务不参与负面条件'
@@ -36,8 +38,10 @@ function setNegMode(mode: 'inherit' | 'custom' | 'off') {
   D.negMode = mode
   if (mode === 'off') D.neg = ''
   if (mode === 'inherit') D.neg = ''
+  if (mode === 'custom') negOpen.value = true
   void nextTick(() => { if (mode === 'custom') negativeField.value?.focus() })
 }
+function collapseNeg() { negOpen.value = false }
 
 /* ---------------- 标签超市：片段先进暂存栏，再一次性插入 ---------------- */
 const tagsOpen = ref(false)
@@ -177,8 +181,8 @@ async function useHistory() {
     if (S.batch !== batch) return
     const raw = d.prompts?.raw || d.prompts?.final || ''
     if (!raw.trim()) return say('这张作品没有可用的正向提示词')
-    applyFill(raw, d.prompts?.negative || '', d.created_from || null)
-    say('已填入该作品的原始提示词')
+    const applied = requestFill(raw, d.prompts?.negative || '', `作品 #${S.detailId}`, d.created_from || null)
+    say(applied ? '已填入该作品的原始提示词' : '当前草稿非空：请在左侧确认替换或保留')
   } catch (error) {
     say('读取历史提示词失败：' + (error as Error).message)
   }
@@ -252,7 +256,7 @@ defineExpose({ focusPrompt })
                 title="支持 {红|蓝} 随机、__通配符__（data/wildcards/*.txt）；权重 (word:1.2) 原样传给 ComfyUI"></textarea>
 
       <div class="neghead">
-        <button class="ghost tiny neg-toggle" :aria-expanded="negOpen" @click="negOpen ? setNegMode('inherit') : setNegMode('custom')">
+        <button class="ghost tiny neg-toggle" :aria-expanded="negOpen" @click="negOpen ? collapseNeg() : setNegMode('custom')">
           {{ negOpen ? '收起反向' : '反向提示词' }}
         </button>
         <span class="neg-sum mono" :class="{ off: D.negMode === 'off' }">{{ negSummary }}</span>
