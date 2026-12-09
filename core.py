@@ -749,6 +749,49 @@ def comfy(path, payload=None, timeout=60, method=None):
     return json.loads(txt) if txt.strip() else {}
 
 
+
+REGEN_CATEGORY = "同参重绘"
+
+
+def _file_digest(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as file:
+        for chunk in iter(lambda: file.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def copy_output_to_category(image_id: int, src: str, category: str) -> str:
+    """把成品复制到 <outDir>/作品分类/<category>/，命名与评分/收藏副本一致。
+
+    只复制不移动，原图路径不变；目标已存在且内容一致时直接复用，不做任何覆盖。
+    """
+    settings = DB.get_settings() if hasattr(DB, "get_settings") else {}
+    out_dir = os.path.realpath((settings or {}).get("outDir") or DEFAULTS["outDir"])
+    root = os.path.join(out_dir, "作品分类")
+    folder = os.path.join(root, category)
+    if not os.path.isfile(src):
+        raise OSError("成品文件不存在")
+    real_src = os.path.realpath(src)
+    if os.path.normcase(real_src).startswith(os.path.normcase(root + os.sep)):
+        raise OSError("成品已在分类目录内")
+    digest = _file_digest(real_src)
+    stem, ext = os.path.splitext(os.path.basename(real_src))
+    name = f"作品{image_id}_{safe_name(stem, 60)}_{digest[:16]}{ext}"
+    target = os.path.join(folder, name)
+    os.makedirs(folder, exist_ok=True)
+    if os.path.isfile(target) and _file_digest(target) == digest:
+        return target
+    tmp = target + f".{os.getpid()}.tmp"
+    try:
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, target)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return target
+
+
 def comfy_alive() -> bool:
     if comfy_is_down():
         return False

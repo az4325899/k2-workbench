@@ -426,3 +426,58 @@ def test_status_reports_running_batch_counts(env, monkeypatch):
     assert st["counts"].get("completed") == 1, "请求批次的计数不能被替换"
     same = sch.stats(bid_b)
     assert same["run_batch"] == bid_b and same["run_counts"] == {}, "同一批次不必重复统计"
+
+
+# ---------------------------------------------------------------- 同参重绘：固定批次与分类副本
+def test_regen_batch_is_created_once_and_reused(env):
+    db, _loras, root = env
+    first = app_mod._regen_batch()
+    second = app_mod._regen_batch()
+    assert first == second
+    row = db.q("SELECT name, archived FROM batches WHERE id=?", (first,), one=True)
+    assert row["name"] == "同参重绘" and not row["archived"]
+    assert db.q("SELECT COUNT(*) n FROM batches WHERE name='同参重绘'", one=True)["n"] == 1
+
+
+def test_regen_mode_writes_into_regen_batch_not_selected_batch(env):
+    from fastapi.testclient import TestClient
+    db, _loras, root = env
+    im = _refine_fixture(env)
+    other = db.x("INSERT INTO batches(project_id,name,created_at,updated_at) VALUES(1,'别的批次',0,0)")
+    db.x("UPDATE images SET fav=1 WHERE id=?", (im["id"],))
+    client = TestClient(app_mod.app)
+    r = client.post("/api/images/refine-favorites",
+                    json={"batch": other, "ids": [im["id"]], "edge": 1920, "steps": 8, "mode": "regen"}).json()
+    assert len(r["tasks"]) == 1, r
+    target = app_mod._regen_batch()
+    assert r["batch"] == target and target != other
+    row = db.q("SELECT batch_id, creation_source FROM tasks WHERE id=?", (r["tasks"][0],), one=True)
+    assert row["batch_id"] == target
+    assert json.loads(row["creation_source"])["mode"] == "regen"
+    assert db.q("SELECT COUNT(*) n FROM tasks WHERE batch_id=?", (other,), one=True)["n"] == 0
+
+
+def test_copy_output_to_category_names_and_dedupes(env):
+    import hashlib
+    db, _loras, root = env
+    src = root / "src.png"
+    Image.new("RGB", (64, 64), (12, 34, 56)).save(src)
+    dst = core.copy_output_to_category(42, str(src), core.REGEN_CATEGORY)
+    folder = root / "作品分类" / "同参重绘"
+    assert folder.is_dir()
+    name = Path(dst).name
+    assert name.startswith("作品42_") and name.endswith(".png")
+    assert len(name.split("_")[-1].split(".")[0]) == 16, "文件名要带内容指纹"
+    before = sorted(p.name for p in folder.iterdir())
+    again = core.copy_output_to_category(42, str(src), core.REGEN_CATEGORY)
+    assert again == dst and sorted(p.name for p in folder.iterdir()) == before, "同一张不得重复复制"
+    assert hashlib.sha256(Path(dst).read_bytes()).hexdigest() == hashlib.sha256(src.read_bytes()).hexdigest()
+
+
+def test_copy_output_refuses_source_inside_category(env):
+    db, _loras, root = env
+    src = root / "src.png"
+    Image.new("RGB", (32, 32), (1, 2, 3)).save(src)
+    dst = core.copy_output_to_category(7, str(src), core.REGEN_CATEGORY)
+    with pytest.raises(OSError):
+        core.copy_output_to_category(8, dst, core.REGEN_CATEGORY)

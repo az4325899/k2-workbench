@@ -6,7 +6,7 @@ import Icon from '../components/Icon.vue'
 import Viewer from './Viewer.vue'
 import InspectorDetail from '../inspector/InspectorDetail.vue'
 import ProjectPanel from './ProjectPanel.vue'
-import { S, say, sayAction, sayReview, revealWork, openBatchTasks } from '../stores/useApp'
+import { S, say, sayAction, sayReview, revealWork, openBatchTasks, boot } from '../stores/useApp'
 import { api, ApiError, type ImageRow, type ReviewFolder, type ReviewMark } from '../api'
 import { useDialogFocus } from '../stores/useDialog'
 
@@ -530,7 +530,13 @@ async function doRefine() {
   try {
     refineResult.value = await api.refineFavorites(box.ids, box.batch, box.edge, box.steps,
       box.mode === 'regen' ? 1 : box.denoise, box.mode)
-    if (refineResult.value.tasks.length) say(`已创建 ${refineResult.value.tasks.length} 个精修任务`)
+    if (refineResult.value.tasks.length) {
+      // 重绘固定写入「同参重绘」批次，可能刚被创建，刷新批次列表
+      if (box.mode === 'regen') await boot()
+      say(box.mode === 'regen'
+        ? `已创建 ${refineResult.value.tasks.length} 个重绘任务，写入「同参重绘」批次`
+        : `已创建 ${refineResult.value.tasks.length} 个精修任务`)
+    }
   } catch (error) {
     refineError.value = error instanceof ApiError && error.status === 404 && error.message === 'Not Found'
       ? '重启 Studio 加载新版后端后可用' : (error as Error).message
@@ -876,7 +882,10 @@ const moreCount = computed(() => [f.name, f.lora, f.ratio, f.source, f.tag, f.da
 const activeFilters = computed(() => [f.q, f.name, f.lora, f.unet, f.rating, f.fav, f.ratio, f.source, f.tag, f.days]
   .filter(Boolean).length)
 const shortName = (v: string) => (v || '').replace(/\.(safetensors|gguf|ckpt)$/i, '')
-const SRC_LBL: Record<string, string> = { manual: '手动输入', tags: '标签抽卡', ai: 'AI 生成', gallery: '画廊复用', refine: '收藏精修' }
+const SRC_LBL: Record<string, string> = { manual: '手动输入', tags: '标签抽卡', ai: 'AI 生成',
+  gallery: '画廊复用', refine: '收藏精修', regen: '同参重绘' }
+/** 卡片角标：让精修/重绘出来的作品在网格里能一眼分辨 */
+const ORIGIN_LBL: Record<string, string> = { refine: '精修', regen: '重绘' }
 const sourceOpts = computed(() => {
   const seen = new Set(facets.value.sources.map(x => x.v))
   const fixed = Object.keys(SRC_LBL).map(v => ({ v, t: SRC_LBL[v], n: facets.value.sources.find(x => x.v === v)?.n || 0 }))
@@ -1041,6 +1050,7 @@ const ratioOpts = computed(() => {
             <span v-if="im.rating" class="rating-badge mono" role="img" :aria-label="`${im.rating} 星`">
               <Icon n="star" :s="12" aria-hidden="true" />{{ im.rating }}
             </span>
+            <span v-if="ORIGIN_LBL[im.origin || '']" class="origin-badge">{{ ORIGIN_LBL[im.origin!] }}</span>
             <img :src="`/api/thumb?id=${im.id}`" :width="im.w || undefined" :height="im.h || undefined" loading="lazy" alt="" />
 
             <div class="ratebar" @click.stop @dblclick.stop>
@@ -1068,6 +1078,7 @@ const ratioOpts = computed(() => {
             <span v-if="im.rating" class="rating-badge mono" role="img" :aria-label="`${im.rating} 星`">
               <Icon n="star" :s="12" aria-hidden="true" />{{ im.rating }}
             </span>
+            <span v-if="ORIGIN_LBL[im.origin || '']" class="origin-badge">{{ ORIGIN_LBL[im.origin!] }}</span>
             <img :src="`/api/thumb?id=${im.id}`" :width="im.w || undefined" :height="im.h || undefined" loading="lazy" alt="" />
             <div class="ov">
               <span class="mono">#{{ String(im.task_id).padStart(3, '0') }}</span>
@@ -1172,11 +1183,14 @@ const ratioOpts = computed(() => {
           </label>
         </div>
         <label class="opt refine-field"><span>目标批次</span>
-          <select v-model.number="refineBox.batch" :disabled="refineBusy || !!refineResult"
+          <select v-model.number="refineBox.batch" :disabled="refineBusy || !!refineResult || refineBox.mode === 'regen'"
                   @change="syncRefineSteps(refineBox.batch)">
             <option v-for="batch in refineBatches" :key="batch.id" :value="batch.id">{{ batch.name }}</option>
           </select>
         </label>
+        <p v-if="refineBox.mode === 'regen'" class="mono dim refine-note">
+          重绘固定写入「同参重绘」批次（不存在时自动创建），成品另存一份到「作品分类/同参重绘」。
+        </p>
         <label class="opt refine-field"><span>步数</span>
           <input v-model.number="refineBox.steps" class="mono" type="number" min="1" max="80" step="1"
                  :disabled="refineBusy || !!refineResult" aria-label="精修步数" />
@@ -1379,6 +1393,11 @@ const ratioOpts = computed(() => {
 .card .pick.on{background:var(--photo-text);color:var(--photo-chip);border-color:var(--photo-chip)}
 .card .pick.on :deep(svg){stroke-width:2.5}
 .rating-badge{right:7px;gap:4px;padding:0 6px;font-size:var(--fs-11);font-weight:600;line-height:1;pointer-events:none}
+.origin-badge{position:absolute;left:50%;top:7px;transform:translateX(-50%);z-index:2;
+  padding:1px 7px;border-radius:999px;font-size:var(--fs-hint);font-weight:600;line-height:1.5;
+  color:var(--text-primary);background:color-mix(in srgb, var(--bg-canvas) 78%, transparent);
+  border:1px solid color-mix(in srgb, var(--text-primary) 22%, transparent);pointer-events:none;
+  backdrop-filter:blur(2px)}
 .rating-badge :deep(svg){color:var(--photo-star);fill:currentColor}
 .card .ov{position:absolute;inset:0 0 auto;display:flex;align-items:center;gap:6px;padding:10px 44px 9px 35px;
   font-size:var(--fs-10);color:var(--photo-text);background:linear-gradient(#000b,transparent);opacity:0;

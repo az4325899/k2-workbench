@@ -318,7 +318,9 @@ def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", rati
     total = DB.q(f"SELECT COUNT(*) n FROM images i{join}{w}", tuple(args), one=True)["n"]
     if compact == 2:
         rows = DB.q(f"SELECT i.id,i.task_id,i.batch_id,i.path,i.thumb,i.w,i.h,i.seed,i.loras,"
-                    f"i.seconds,i.rating,i.fav,i.meta_ok,i.created_at,i.ratio,t.name"
+                    f"i.seconds,i.rating,i.fav,i.meta_ok,i.created_at,i.ratio,t.name,"
+                    f"CASE WHEN json_valid(t.creation_source) "
+                    f"THEN json_extract(t.creation_source,'$.origin') END AS origin"
                     f" FROM images i LEFT JOIN tasks t ON t.id=i.task_id{w}"
                     f" ORDER BY {order} LIMIT ? OFFSET ?", tuple(args) + (lim, off))
     elif compact:
@@ -3469,6 +3471,27 @@ def regen_batch(r: BatchRegenReq):
     return ok(tasks=created, count=len(created), skipped=skipped)
 
 
+REGEN_BATCH_NAME = "同参重绘"
+
+
+def _regen_batch() -> int:
+    """同参重绘固定写入名为「同参重绘」的批次，没有就建一个（不归档、不覆盖已有）。
+
+    DB.lock 不可重入，这里不嵌套加锁：先查，没有再插入，插入后以最早的一条为准，
+    并发下最坏只会多出一条空批次，不会给出不同结果。
+    """
+    row = DB.q("SELECT id FROM batches WHERE name=? AND COALESCE(archived,0)=0 ORDER BY id LIMIT 1",
+               (REGEN_BATCH_NAME,), one=True)
+    if row:
+        return int(row["id"])
+    project = DB.q("SELECT id FROM projects ORDER BY id LIMIT 1", one=True)
+    created = int(DB.x("INSERT INTO batches(project_id,name,created_at,updated_at) VALUES(?,?,?,?)",
+                       ((project or {}).get("id") or 1, REGEN_BATCH_NAME, now(), now())))
+    row = DB.q("SELECT id FROM batches WHERE name=? AND COALESCE(archived,0)=0 ORDER BY id LIMIT 1",
+               (REGEN_BATCH_NAME,), one=True)
+    return int(row["id"]) if row else created
+
+
 def _refine_params(batch_id: int, steps: int | None, denoise: float | None) -> tuple[int, float]:
     """精修步数：显式传入 > 目标批次覆盖 > 全局设置 > 16；强度默认 0.25。"""
     row = DB.q("SELECT overrides FROM batches WHERE id=?", (batch_id,), one=True)
@@ -3526,7 +3549,8 @@ def _favorite_refine_plan(im: dict, edge: int, roots: list[str],
 
 @app.post("/api/images/refine-favorites")
 def refine_favorites(r: RefineFavoritesReq):
-    if not DB.q("SELECT 1 FROM batches WHERE id=? AND COALESCE(archived,0)=0", (r.batch,), one=True):
+    target_batch = _regen_batch() if r.mode == "regen" else r.batch
+    if not DB.q("SELECT 1 FROM batches WHERE id=? AND COALESCE(archived,0)=0", (target_batch,), one=True):
         raise HTTPException(404, "目标批次不存在或已归档")
     ids = list(dict.fromkeys(r.ids))
     images = {row["id"]: row for row in DB.q(
@@ -3535,7 +3559,7 @@ def refine_favorites(r: RefineFavoritesReq):
     roots = _allowed_file_roots()
     comfy_input = os.path.realpath(os.path.join(core.COMFY_ROOT, "input"))
     # 步数：显式传入 > 目标批次覆盖 > 全局设置 > 16；强度固定默认 0.25（低强度重绘）
-    steps, denoise = _refine_params(r.batch, r.steps, r.denoise)
+    steps, denoise = _refine_params(target_batch, r.steps, r.denoise)
     candidates, skipped, created, existing = [], [], [], []
     for iid in ids:
         im = images.get(iid)
@@ -3556,15 +3580,15 @@ def refine_favorites(r: RefineFavoritesReq):
             skipped.append({"id": iid, "reason": str(e)})
     with DB.lock, DB.conn() as c:
         c.execute("BEGIN IMMEDIATE")
-        if not c.execute("SELECT 1 FROM batches WHERE id=? AND COALESCE(archived,0)=0", (r.batch,)).fetchone():
+        if not c.execute("SELECT 1 FROM batches WHERE id=? AND COALESCE(archived,0)=0", (target_batch,)).fetchone():
             raise HTTPException(404, "目标批次不存在或已归档")
-        idx = c.execute("SELECT COALESCE(MAX(idx),-1)+1 FROM tasks WHERE batch_id=?", (r.batch,)).fetchone()[0]
+        idx = c.execute("SELECT COALESCE(MAX(idx),-1)+1 FROM tasks WHERE batch_id=?", (target_batch,)).fetchone()[0]
         for iid, snap, key, name in candidates:
             if not c.execute("SELECT 1 FROM images WHERE id=? AND fav=1", (iid,)).fetchone():
                 skipped.append({"id": iid, "reason": "作品已取消收藏或删除"})
                 continue
             found = c.execute("SELECT id FROM tasks WHERE batch_id=? AND cfg_hash=? AND status<>'cancelled' LIMIT 1",
-                              (r.batch, key)).fetchone()
+                              (target_batch, key)).fetchone()
             if found:
                 existing.append(found["id"])
                 continue
@@ -3572,12 +3596,12 @@ def refine_favorites(r: RefineFavoritesReq):
             created.append(c.execute(
                 "INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,seed,w,h,status,snapshot,cfg_hash,creation_source,created_at) "
                 "VALUES(?,?,?,?,?,?,?,?,?,'pending',?,?,?,?)",
-                (r.batch, idx + len(created), name, snap.get("rawPrompt", snap.get("finalPrompt", "")),
+                (target_batch, idx + len(created), name, snap.get("rawPrompt", snap.get("finalPrompt", "")),
                  snap.get("rawNegative", snap.get("negative", "")), snap["ratio"], snap["seed"], snap["fw"], snap["fh"],
                  json.dumps(snap, ensure_ascii=False), key, json.dumps(source_info), now())).lastrowid)
     if created:
         SCH.broadcast({"type": "state"})
-    return ok(tasks=created, existing=existing, skipped=skipped)
+    return ok(tasks=created, existing=existing, skipped=skipped, batch=target_batch)
 
 
 def _safe_roots():

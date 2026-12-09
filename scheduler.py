@@ -951,6 +951,15 @@ class Scheduler:
                      "ON CONFLICT(name) DO UPDATE SET uses=uses+1, last_used=excluded.last_used",
                      (l["name"], core.now()))
         core.DB.x("UPDATE tasks SET out_path=?, w=?, h=? WHERE id=?", (dst, rw, rh, tid))
+        # 同参重绘的成品额外复制一份到「作品分类/同参重绘」，与原图路径无关
+        try:
+            origin = (json.loads(row["creation_source"] or "{}") or {}).get("origin") if row.get("creation_source") else ""
+            if origin == "regen":
+                img_id = prev["id"] if prev else core.DB.q(
+                    "SELECT id FROM images WHERE task_id=? ORDER BY id DESC LIMIT 1", (tid,), one=True)["id"]
+                core.copy_output_to_category(img_id, dst, core.REGEN_CATEGORY)
+        except Exception as exc:                     # 复制失败不影响出图与入库
+            print("[regen-copy]", tid, exc, flush=True)
 
         try:
             with open(os.path.join(outdir, "_studio_log.jsonl"), "a", encoding="utf-8") as f:

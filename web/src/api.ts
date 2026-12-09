@@ -27,6 +27,8 @@ export type ImageRow = {
   w: number; h: number; seed: number; loras: string; prompt?: string; neg?: string
   rating: number; fav: number; meta_ok: number; created_at: number; snapshot?: string
   ratio?: string; batch_id?: number
+  /** 生成来源：manual / tags / ai / gallery / refine / regen */
+  origin?: string
   /** compact 轮询时只回摘要，完整快照按需用 imageSnapshot 取 */
   summary?: ImageSummary
 }
