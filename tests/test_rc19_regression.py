@@ -330,6 +330,46 @@ def test_after_id_returns_only_newer_images(env):
     assert data["total"] == 3
 
 
+def test_refine_steps_follow_batch_instead_of_hardcoded_16(env):
+    db, _loras, root = env
+    bid, _iid, _p = _seed_image(db, root, "A")
+    db.x("UPDATE batches SET overrides=? WHERE id=?", (json.dumps({"steps": 8}), bid))
+    assert app_mod._refine_params(bid, None, None) == (8, 0.25)
+    assert app_mod._refine_params(bid, 12, 0.5) == (12, 0.5)
+    db.x("UPDATE batches SET overrides=? WHERE id=?", (json.dumps({}), bid))
+    db.set_settings({**db.get_settings(), "steps": 6})
+    assert app_mod._refine_params(bid, None, None) == (6, 0.25)
+
+
+def test_refine_plan_uses_requested_steps_single_pass(env):
+    db, _loras, root = env
+    bid, iid, path = _seed_image(db, root, "A")
+    workflow = {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "u.safetensors"}},
+        "3": {"class_type": "CLIPTextEncode", "inputs": {"text": "p"}},
+        "4": {"class_type": "CLIPTextEncode", "inputs": {"text": "n"}},
+        "5": {"class_type": "VAELoader", "inputs": {"vae_name": "v.safetensors"}},
+        "7": {"class_type": "KSampler", "inputs": {"model": ["1", 0], "positive": ["3", 0],
+                                                   "negative": ["4", 0], "latent_image": ["9", 0],
+                                                   "steps": 8, "cfg": 1.0, "sampler_name": "euler",
+                                                   "scheduler": "simple", "denoise": 1.0, "seed": 1}},
+        "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["5", 0]}},
+    }
+    snap = {"unet": "u.safetensors", "clip": "c.safetensors", "vae": "v.safetensors",
+            "steps": 8, "seed": 7, "ratio": "1:1", "workflow": workflow}
+    Image.new("RGB", (128, 192), (7, 7, 7)).save(path)      # 精修要求源图 ≥64px
+    db.x("UPDATE images SET snapshot=?, w=128, h=192 WHERE id=?", (json.dumps(snap), iid))
+    im = dict(db.q("SELECT * FROM images WHERE id=?", (iid,), one=True))
+    plan, _key, _name, _source, _stage, _digest = app_mod._favorite_refine_plan(
+        im, 1920, [str(root)], 8, 0.25)
+    sampler = next(n["inputs"] for n in plan["workflow"].values() if n["class_type"] == "KSampler")
+    assert sampler["steps"] == 8 and sampler["denoise"] == 0.25
+    assert plan["upMode"] == "direct" and plan["up"] == 1, "精修必须是单次直出，不能改成二采"
+    assert plan["outW"] == 1920 or plan["outH"] == 1920
+    assert plan["refine"]["steps"] == 8 and plan["refine"]["denoise"] == 0.25
+    assert plan["steps"] == 8 and plan["denoise"] == 0.25
+
+
 def test_workbench_tasks_brief_has_no_snapshot_or_prompt(env):
     db, _loras, root = env
     bid, iid, _p = _seed_image(db, root, "A")

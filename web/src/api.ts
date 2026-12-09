@@ -236,9 +236,10 @@ export const api = {
       '/api/image/reuse', { id, scope, batch, parts }),
   summary: (batch: number) =>
     j<{ counts: Record<string, number>; total: number; issues: Task[] }>(`/api/stats/summary?batch=${batch}`),
-  refineFavorites: (ids: number[], batch: number, edge: number) =>
+  refineFavorites: (ids: number[], batch: number, edge: number, steps?: number, denoise?: number) =>
     j<{ tasks: number[]; existing: number[]; skipped: { id: number; reason: string }[] }>(
-      '/api/images/refine-favorites', { ids, batch, edge }),
+      '/api/images/refine-favorites',
+      { ids, batch, edge, ...(steps ? { steps } : {}), ...(denoise ? { denoise } : {}) }),
   regenBatch: (ids: number[], batch: number, variants: number, seedMode: 'same' | 'new', loraJitter: boolean) =>
     j<{ tasks: number[]; count: number; skipped?: { id: number; name?: string; reason: string }[] }>(
       '/api/regen_batch', { ids, batch, variants, seedMode, loraJitter }),

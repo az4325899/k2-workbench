@@ -363,10 +363,19 @@ def test_favorite_refine_uses_original_graph_and_seed_without_duplicate_tasks(en
     assert not any(node["class_type"] == "EmptyLatentImage" for node in graph.values())
     samp = [node["inputs"] for node in graph.values() if node["class_type"] == "KSampler"]
     assert len(samp) == 1
-    assert samp[0] == {**old["7"]["inputs"], "latent_image": samp[0]["latent_image"], "steps": 16, "denoise": 0.25}
+    # 步数沿用目标批次设置（本用例 8 步），不再是写死的 16
+    assert samp[0] == {**old["7"]["inputs"], "latent_image": samp[0]["latent_image"], "steps": 8, "denoise": 0.25}
     load = next(node["inputs"]["image"] for node in graph.values() if node["class_type"] == "LoadImage")
     assert (tmp_path / "comfy" / "input" / load).read_bytes() == original == path.read_bytes()
     assert client.post("/api/images/refine-favorites", json=request).json()["existing"] == [tid]
+
+    # 显式传步数/强度时以传入值为准（同一张图、不同参数 → 新任务而不是命中已有）
+    explicit = client.post("/api/images/refine-favorites",
+                           json={**request, "steps": 16, "denoise": 0.4}).json()
+    assert len(explicit["tasks"]) == 1, explicit
+    node = json.loads(db.q("SELECT snapshot FROM tasks WHERE id=?", (explicit["tasks"][0],), one=True)["snapshot"])
+    explicit_sampler = [n["inputs"] for n in node["workflow"].values() if n["class_type"] == "KSampler"][0]
+    assert (explicit_sampler["steps"], explicit_sampler["denoise"]) == (16, 0.4)
     ultra = client.post("/api/images/refine-favorites", json={**request, "edge": 3840}).json()
     assert len(ultra["tasks"]) == 1 and ultra["tasks"][0] != tid
     task_4k = db.q("SELECT seed,ratio,w,h,snapshot FROM tasks WHERE id=?", (ultra["tasks"][0],), one=True)

@@ -470,7 +470,7 @@ const sheetBox = ref<{ cols: number } | null>(null)
 const bulkBusy = ref<'' | 'regen' | 'sheet'>('')
 /** 画廊可能停在「全部批次」上，取当前可写入的目标批次 */
 const targetBatch = computed(() => S.batch || f.batch || 0)
-const refineBox = ref<{ ids: number[]; batch: number; edge: number }>()
+const refineBox = ref<{ ids: number[]; batch: number; edge: number; steps: number; denoise: number }>()
 const refineBusy = ref(false)
 const selectingFavorites = ref(false)
 const refineResult = ref<Awaited<ReturnType<typeof api.refineFavorites>>>()
@@ -507,7 +507,19 @@ async function askRefine(allFavorites = false) {
   if (!batch) return say('请先创建一个可用的目标批次')
   refineError.value = ''
   refineResult.value = undefined
-  refineBox.value = { ids, batch, edge: 2160 }
+  refineBox.value = { ids, batch, edge: 2160, steps: Number(S.settings.steps) || 8, denoise: 0.25 }
+  void syncRefineSteps(batch)
+}
+
+/** 精修默认沿用目标批次的步数，避免写死一个和用户设置不一致的数字 */
+async function syncRefineSteps(batch: number) {
+  try {
+    const view = await api.scope(batch, [])
+    const steps = Number((view as any)?.effective?.steps)
+    if (refineBox.value?.batch === batch && Number.isFinite(steps) && steps > 0) {
+      refineBox.value.steps = Math.min(80, Math.round(steps))
+    }
+  } catch { /* 读不到就保留全局默认 */ }
 }
 
 async function doRefine() {
@@ -516,7 +528,7 @@ async function doRefine() {
   refineBusy.value = true
   refineError.value = ''
   try {
-    refineResult.value = await api.refineFavorites(box.ids, box.batch, box.edge)
+    refineResult.value = await api.refineFavorites(box.ids, box.batch, box.edge, box.steps, box.denoise)
     if (refineResult.value.tasks.length) say(`已创建 ${refineResult.value.tasks.length} 个精修任务`)
   } catch (error) {
     refineError.value = error instanceof ApiError && error.status === 404 && error.message === 'Not Found'
@@ -1146,10 +1158,23 @@ const ratioOpts = computed(() => {
         <h4 id="refine-title">批量精修 {{ refineBox.ids.length }} 张收藏</h4>
         <p>按原图低强度重绘，保留画幅、种子、提示词、模型和 LoRA。每张创建一个独立任务。</p>
         <label class="opt refine-field"><span>目标批次</span>
-          <select v-model.number="refineBox.batch" :disabled="refineBusy || !!refineResult">
+          <select v-model.number="refineBox.batch" :disabled="refineBusy || !!refineResult"
+                  @change="syncRefineSteps(refineBox.batch)">
             <option v-for="batch in refineBatches" :key="batch.id" :value="batch.id">{{ batch.name }}</option>
           </select>
         </label>
+        <label class="opt refine-field"><span>步数</span>
+          <input v-model.number="refineBox.steps" class="mono" type="number" min="1" max="80" step="1"
+                 :disabled="refineBusy || !!refineResult" aria-label="精修步数" />
+        </label>
+        <label class="opt refine-field"><span>重绘强度</span>
+          <input v-model.number="refineBox.denoise" class="mono" type="number" min="0.05" max="1" step="0.05"
+                 :disabled="refineBusy || !!refineResult" aria-label="精修重绘强度" />
+        </label>
+        <p class="mono dim refine-note">
+          单次直出 {{ refineBox.edge }} px，无二次采样；实际采样 ≈
+          {{ Math.max(1, Math.round(refineBox.steps * refineBox.denoise)) }} 步（步数 × 强度）
+        </p>
         <label class="opt refine-field"><span>精修长边</span>
           <select v-model.number="refineBox.edge" :disabled="refineBusy || !!refineResult">
             <option :value="1920">1920 px</option>
@@ -1377,6 +1402,8 @@ const ratioOpts = computed(() => {
 .refine-field{display:grid;grid-template-columns:5em minmax(0,1fr)}
 .refine-field span{white-space:nowrap}
 .refine-field select{width:100%;min-width:0}
+.refine-field input{width:100%;min-width:0}
+.refine-note{margin:2px 0 0;font-size:var(--fs-11);color:var(--text-group)}
 .refine-skipped{max-height:120px;overflow:auto;margin:0;padding-left:20px;color:var(--text-secondary);font-size:var(--fs-12)}
 .reuse{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
 .reuse button{font-size:var(--fs-11-5);padding:4px 9px}

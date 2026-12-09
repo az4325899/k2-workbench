@@ -117,6 +117,9 @@ class RefineFavoritesReq(BaseModel):
     ids: list[int] = Field(min_length=1)
     batch: int = Field(gt=0)
     edge: Literal[1920, 2160, 2560, 3840] = 2160
+    # 留空时沿用目标批次的步数（再退到全局设置），不再固定 16 步
+    steps: int | None = Field(default=None, ge=1, le=80)
+    denoise: float | None = Field(default=None, gt=0, le=1)
 
 
 class ExportReq(BaseModel):
@@ -3464,7 +3467,20 @@ def regen_batch(r: BatchRegenReq):
     return ok(tasks=created, count=len(created), skipped=skipped)
 
 
-def _favorite_refine_plan(im: dict, edge: int, roots: list[str]):
+def _refine_params(batch_id: int, steps: int | None, denoise: float | None) -> tuple[int, float]:
+    """精修步数：显式传入 > 目标批次覆盖 > 全局设置 > 16；强度默认 0.25。"""
+    row = DB.q("SELECT overrides FROM batches WHERE id=?", (batch_id,), one=True)
+    overrides = json.loads(row["overrides"]) if row and row.get("overrides") else {}
+    settings = DB.get_settings()
+    value = int(steps or overrides.get("steps") or settings.get("steps") or 16)
+    strength = round(float(denoise if denoise is not None else 0.25), 3)
+    if value < 1 or not 0 < strength <= 1:
+        raise HTTPException(422, "精修步数或重绘强度超出范围")
+    return value, strength
+
+
+def _favorite_refine_plan(im: dict, edge: int, roots: list[str],
+                          steps: int = 16, denoise: float = 0.25):
     snapshot = json.loads(im.get("snapshot") or "{}")
     source = snapshot.get("workflow") if isinstance(snapshot, dict) else None
     if not isinstance(source, dict) or not source or any(not snapshot.get(k) for k in ("unet", "clip", "vae")):
@@ -3489,7 +3505,7 @@ def _favorite_refine_plan(im: dict, edge: int, roots: list[str]):
     digest = _review_digest(path)
     stage = f"studio_refine/{digest}{extension}"
     name = f"精修 · 作品{im['id']} · {im.get('name') or ''}"[:100]
-    steps, denoise = 16, 0.25
+    steps, denoise = int(steps), float(denoise)
     graph = build_refine_workflow(source, stage, seed, fw, fh, steps, denoise,
                                   f"studio/refine_{im['id']}_{max(fw, fh)}")
     cfg_hash = core.sha(json.dumps([im["id"], graph], sort_keys=True))
@@ -3513,6 +3529,8 @@ def refine_favorites(r: RefineFavoritesReq):
         "WHERE i.id IN (SELECT value FROM json_each(?))", (json.dumps(ids),))}
     roots = _allowed_file_roots()
     comfy_input = os.path.realpath(os.path.join(core.COMFY_ROOT, "input"))
+    # 步数：显式传入 > 目标批次覆盖 > 全局设置 > 16；强度固定默认 0.25（低强度重绘）
+    steps, denoise = _refine_params(r.batch, r.steps, r.denoise)
     candidates, skipped, created, existing = [], [], [], []
     for iid in ids:
         im = images.get(iid)
@@ -3520,7 +3538,7 @@ def refine_favorites(r: RefineFavoritesReq):
             skipped.append({"id": iid, "reason": "作品不存在或未收藏"})
             continue
         try:
-            snap, key, name, source, stage, digest = _favorite_refine_plan(im, r.edge, roots)
+            snap, key, name, source, stage, digest = _favorite_refine_plan(im, r.edge, roots, steps, denoise)
             folder = _review_dir(comfy_input, "studio_refine")
             os.makedirs(folder, exist_ok=True)
             _review_copy(source, os.path.join(comfy_input, stage), digest)
