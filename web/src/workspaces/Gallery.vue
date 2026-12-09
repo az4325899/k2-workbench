@@ -1157,7 +1157,8 @@ const ratioOpts = computed(() => {
     <div v-if="refineBox" class="mask" @click.self="!refineBusy && (refineBox = undefined)">
       <div ref="refinePanel" class="dlg" role="dialog" aria-modal="true" aria-labelledby="refine-title" tabindex="-1">
         <h4 id="refine-title">{{ refineBox.mode === 'regen' ? '按原参数重绘' : '批量精修' }} {{ refineBox.ids.length }} 张收藏</h4>
-        <p>按原图低强度重绘，保留画幅、种子、提示词、模型和 LoRA。每张创建一个独立任务。</p>
+        <p v-if="refineBox.mode === 'regen'">沿用原作品的 seed、LoRA、CFG、提示词与模型，只把画幅换成目标尺寸，从满噪声重新出图。结果是一张新作品，不是原图的放大版。</p>
+        <p v-else>以原图为起点做低强度重绘，保留构图、五官与画幅，只在放大产生的模糊处补细节。种子、提示词、模型和 LoRA 同样沿用原作品。</p>
         <div class="modes" role="radiogroup" aria-label="精修方式">
           <label :class="{ on: refineBox.mode === 'refine' }">
             <input v-model="refineBox.mode" type="radio" value="refine" :disabled="refineBusy || !!refineResult" />
