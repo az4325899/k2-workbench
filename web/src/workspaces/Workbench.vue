@@ -16,7 +16,7 @@ const creation = ref<InstanceType<typeof InspirationDrawer> | null>(null)
 const selectedId = ref(0)
 const leftOpen = ref(localStorage.getItem('ks_wb_left') !== '0')
 const savedLeftW = Number(localStorage.getItem('ks_wb_leftW') || 0)
-const leftW = ref(savedLeftW ? Math.min(460, Math.max(320, savedLeftW)) : 360)
+const leftW = ref(savedLeftW ? Math.min(480, Math.max(340, savedLeftW)) : 400)
 const zen = ref(false)
 
 const images = computed(() => S.images.slice(0, 60))
@@ -54,7 +54,7 @@ function dragLeft(e: PointerEvent) {
   const base = leftW.value
   leftOpen.value = true
   const move = (ev: PointerEvent) => {
-    leftW.value = Math.min(460, Math.max(320, base + (ev.clientX - sx)))
+    leftW.value = Math.min(480, Math.max(340, base + (ev.clientX - sx)))
     applyLeft()
   }
   const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up) }
@@ -314,7 +314,7 @@ function focusPrompt() {
     </div>
 
     <div class="wb-body">
-      <aside v-if="leftOpen && !zen" class="wbleft" :style="{ width: leftW + 'px' }">
+      <aside v-if="leftOpen && !zen" class="wbleft" :style="{ width: `calc(${leftW}px * var(--ui-scale, 1))` }">
         <Composer ref="composer" @open-tool="openPanel" />
         <div class="lresize" role="separator" aria-orientation="vertical" aria-label="调整创作输入区宽度"
              title="拖动调整宽度" @pointerdown="dragLeft"></div>
@@ -335,10 +335,10 @@ function focusPrompt() {
 .wbh{display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp1) var(--sp3);flex:0 0 auto;
   min-height:var(--studio-toolbar);padding:var(--sp1) var(--studio-gutter);white-space:nowrap;
   background:var(--bg-surface);border-bottom:1px solid var(--border-subtle)}
-.wbh button{height:var(--studio-control);padding:0 var(--sp2);font-size:var(--fs-12)}
+.wbh button{height:var(--studio-control);padding:0 var(--sp2);font-size:var(--fs-card)}
 .wbh .ic{display:grid;place-items:center;width:var(--studio-control);padding:0}
-.ttl{font-size:var(--fs-13);font-weight:600}
-.state{display:flex;align-items:center;gap:var(--sp1);color:var(--text-secondary);font-size:var(--fs-11-5)}
+.ttl{font-size:var(--fs-section);font-weight:600;letter-spacing:-.01em}
+.state{display:flex;align-items:center;gap:var(--sp1);color:var(--text-secondary);font-size:var(--fs-card)}
 .state i{width:6px;height:6px;border-radius:50%;background:var(--text-group)}
 .state.running i,.state.paused i{background:var(--accent)}
 .state.paused{color:var(--warning)}
@@ -346,16 +346,17 @@ function focusPrompt() {
 .draftbtn{color:var(--warning)}
 .handoff{display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp2);padding:var(--sp1) var(--studio-gutter);
   background:var(--bg-surface);border-bottom:1px solid var(--border-subtle);font-size:var(--fs-12);flex:0 0 auto}
-.wb-body{flex:1;min-height:0;display:grid;grid-template-columns:var(--wb-left,360px) minmax(0,1fr)}
+.wb-body{flex:1;min-height:0;display:grid;grid-template-columns:calc(var(--wb-left,400px) * var(--ui-scale)) minmax(0,1fr)}
 .wb.zen .wb-body,.wb.left-off .wb-body{grid-template-columns:minmax(0,1fr)}
-.wbleft{position:relative;min-width:0;min-height:0;display:flex}
-.wbleft :deep(.comp){flex:1;min-width:0}
+.wbleft{position:relative;min-width:0;min-height:0;display:flex;background:var(--bg-surface);
+  border-right:1px solid var(--border-subtle)}
+.wbleft :deep(.comp){flex:1;min-width:0;background:var(--bg-surface)}
 .lresize{position:absolute;right:-3px;top:0;bottom:0;width:6px;cursor:col-resize;z-index:6}
 .lresize:hover,.lresize:focus-visible{background:rgba(255,255,255,.14)}
 .grow{flex:1}
 .dim{color:var(--text-group)}
 .ell{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:340px}
-.tiny{padding:1px 7px;font-size:var(--fs-10-5);line-height:17px}
+.tiny{height:calc(28px * var(--ui-scale));padding:0 9px;font-size:var(--fs-hint)}
 @container workbench (max-width:640px){
   .wb-body{grid-template-columns:minmax(0,1fr)}
   .wbleft{display:none}

@@ -5,6 +5,7 @@ import { S, say, writeSetting, loadScope, refresh } from '../stores/useApp'
 import { api } from '../api'
 import Seg from './Seg.vue'
 import { setTheme, theme, themes } from '../stores/useTheme'
+import { SCALES, DENSITIES, scale, density, promptFs, promptFont, resetAppearance, isDefault } from '../stores/useAppearance'
 import { useDialogFocus } from '../stores/useDialog'
 
 const panelEl = ref<HTMLElement>()
@@ -177,6 +178,33 @@ async function caps(force: number) {
           <select id="studio-theme" :value="theme" @change="setTheme(($event.target as HTMLSelectElement).value)">
             <option v-for="option in themes" :key="option.id" :value="option.id">{{ option.label }}</option>
           </select>
+
+          <label class="lbl" style="margin-top:12px">界面缩放</label>
+          <div class="optrow" role="group" aria-label="界面缩放">
+            <button v-for="v in SCALES" :key="v" class="ghost small" :aria-pressed="scale === v"
+                    @click="scale = v">{{ v }}%</button>
+          </div>
+
+          <label class="lbl" style="margin-top:12px">信息密度</label>
+          <div class="optrow" role="group" aria-label="信息密度">
+            <button v-for="d in DENSITIES" :key="d.id" class="ghost small" :aria-pressed="density === d.id"
+                    @click="density = d.id">{{ d.label }}</button>
+          </div>
+
+          <label class="lbl" style="margin-top:12px" for="studio-prompt-fs">提示词字号 {{ promptFs }} px</label>
+          <input id="studio-prompt-fs" type="range" min="13" max="20" step="1" :value="promptFs"
+                 @input="promptFs = +($event.target as HTMLInputElement).value" />
+
+          <label class="lbl" style="margin-top:12px">提示词字体</label>
+          <div class="optrow" role="group" aria-label="提示词字体">
+            <button class="ghost small" :aria-pressed="promptFont === 'sans'" @click="promptFont = 'sans'">正文无衬线</button>
+            <button class="ghost small" :aria-pressed="promptFont === 'mono'" @click="promptFont = 'mono'">等宽</button>
+          </div>
+
+          <div class="row" style="margin-top:14px">
+            <button :disabled="isDefault" @click="resetAppearance">恢复默认外观</button>
+            <span class="hint">缩放与密度即时生效并记住；不使用整页 transform。</span>
+          </div>
         </section>
         <section>
           <div class="grp">输出</div>
@@ -335,7 +363,13 @@ section{padding:12px 0;border-bottom:1px solid var(--border-subtle)}
 .logbox{margin:6px 0 0;padding:8px;background:var(--bg-input);border:1px solid var(--border-subtle);
   border-radius:var(--r-sm);max-height:180px;overflow:auto;white-space:pre-wrap;font-size:var(--fs-10-5);
   line-height:1.5;color:var(--text-secondary)}
-.grp{padding:0 0 8px}
+.grp{padding:0 0 var(--sp2);font-size:var(--fs-section);font-weight:600;color:var(--text-primary);
+  letter-spacing:-.01em;border-top:0}
+.optrow{display:flex;flex-wrap:wrap;gap:var(--sp2)}
+.optrow .small{height:calc(30px * var(--ui-scale));padding:0 10px;font-size:var(--fs-card);
+  background:var(--bg-input);color:var(--text-secondary)}
+.optrow .small[aria-pressed=true]{background:var(--bg-selected);color:var(--text-primary);
+  border-color:var(--border-selected);font-weight:600}
 .lbl{display:block;font-size:var(--fs-12);color:var(--text-secondary);margin-bottom:4px}
 .row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .link{color:var(--text-primary);font-size:var(--fs-12);text-decoration:none;border-bottom:1px solid var(--border-selected)}

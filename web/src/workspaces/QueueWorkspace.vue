@@ -382,7 +382,7 @@ function deleteTasks(tasks: Task[]) {
 <template>
   <main class="queue">
     <div class="bar">
-      <b>任务中心</b>
+      <b class="ttl">任务中心</b>
       <select v-model.number="batchFilter" class="batch-filter" aria-label="筛选任务批次" :disabled="busy">
         <option :value="0">所有批次</option>
         <option v-if="batchFilter && !batchNames.has(batchFilter)" :value="batchFilter">{{ batchName(batchFilter) }}</option>
@@ -496,7 +496,7 @@ function deleteTasks(tasks: Task[]) {
 
 <style scoped>
 .logpanel{max-height:220px;border-bottom:1px solid var(--border-subtle);background:var(--bg-input)}
-.logline{display:flex;gap:8px;padding:2px 12px;font-size:var(--fs-10-5);color:var(--text-secondary)}
+.logline{display:flex;gap:8px;padding:3px 12px;font-size:var(--fs-hint);color:var(--text-secondary)}
 .logline .dim{color:var(--text-group);min-width:64px}
 .queue{grid-row:2;grid-column:2;background:var(--bg-canvas);display:flex;flex-direction:column;min-height:0;min-width:0}
 .bar{display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:8px 12px;background:var(--bg-surface);
@@ -505,14 +505,17 @@ function deleteTasks(tasks: Task[]) {
 .selection{border-bottom:1px solid var(--border-subtle)}
 .notice{margin:0;padding:6px 12px;color:var(--text-secondary)}
 .notice.bad{color:var(--danger)}
-.filters .ghost{font-size:var(--fs-11-5);padding:2px 9px}
+.filters .ghost{font-size:var(--fs-card);padding:0 10px;height:calc(30px * var(--ui-scale))}
 .filters .ghost.on{background:var(--bg-selected);color:var(--text-primary)}
-.body{flex:1;overflow:auto;padding:0 12px 16px}
+.ttl{font-size:var(--fs-page);font-weight:600;letter-spacing:-.015em;color:var(--text-primary)}
+.body{flex:1;overflow:auto;padding:0 var(--sp3) var(--sp4)}
 table{width:100%;border-collapse:collapse;font-size:var(--fs-12)}
-th{text-align:left;color:var(--text-group);font-size:var(--fs-11);font-weight:600;padding:0 8px;height:32px;
-  position:sticky;top:0;z-index:2;background:var(--bg-canvas);border-bottom:1px solid var(--border-subtle)}
-tbody tr{height:36px}
-td{padding:0 8px;border-bottom:1px solid var(--border-subtle);white-space:nowrap;vertical-align:middle}
+th{text-align:left;color:var(--text-group);font-size:var(--fs-hint);font-weight:600;padding:0 10px;
+  height:calc(36px * var(--ui-scale));position:sticky;top:0;z-index:2;background:var(--bg-canvas);
+  border-bottom:1px solid var(--border-default);white-space:nowrap}
+tbody tr{height:calc(40px * var(--ui-scale) * var(--density))}
+td{padding:0 10px;border-bottom:1px solid var(--border-subtle);white-space:nowrap;vertical-align:middle;
+  font-size:var(--fs-body)}
 tr.pad td{padding:0;border:0}
 tr.pad:hover td{background:transparent}
 tr:hover td{background:var(--bg-hover)}
@@ -520,7 +523,7 @@ tr:hover td{background:var(--bg-hover)}
 .nm,.batch-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .nm{max-width:280px}
 .batch-name{max-width:clamp(100px,13vw,200px);color:var(--text-secondary)}
-.why{max-width:420px;overflow:hidden;color:var(--text-group);text-overflow:ellipsis}
+.why{max-width:400px;overflow:hidden;color:var(--text-secondary);text-overflow:ellipsis}
 .why small{display:inline;margin-left:8px}
 .tools{min-width:140px;position:sticky;right:0;background:var(--bg-canvas);
   box-shadow:-1px 0 0 var(--border-subtle)}
@@ -537,13 +540,17 @@ tr:hover td.tools{background:var(--bg-hover)}
   .nm{max-width:120px}
   .batch-name{max-width:110px}
 }
-.tools button{margin:2px}
-.st{font-size:var(--fs-10-5);padding:1px 6px;border:1px solid var(--border-default);border-radius:3px;color:var(--text-group)}
-.prio{margin-left:6px;color:var(--text-primary);font-size:var(--fs-10-5);font-weight:600}
-.st.failed,.st.interrupted,.st.recovery_required{color:var(--danger);border-color:rgba(215,124,124,.4)}
-.st.save_failed{color:var(--warning);border-color:rgba(214,180,119,.4)}
+.tools button{margin:0 3px 0 0;height:calc(28px * var(--ui-scale));padding:0 8px;
+  font-size:var(--fs-hint);background:var(--bg-input);border:1px solid var(--border-default);color:var(--text-secondary)}
+.tools button:hover{background:var(--bg-hover);border-color:var(--border-selected);color:var(--text-primary)}
+.st{font-size:var(--fs-hint);font-weight:500;padding:2px 7px;border:1px solid var(--border-default);
+  border-radius:3px;color:var(--text-secondary)}
+.prio{margin-left:6px;color:var(--accent);font-size:var(--fs-hint);font-weight:600}
+.st.failed,.st.interrupted,.st.recovery_required{color:var(--danger);
+  border-color:color-mix(in srgb,var(--danger) 45%,transparent)}
+.st.save_failed{color:var(--warning);border-color:color-mix(in srgb,var(--warning) 45%,transparent)}
 .danger{color:var(--danger)}
-.mini{padding:0 8px;font-size:var(--fs-11)}
+.mini{padding:0 8px;font-size:var(--fs-hint)}
 .empty{display:flex;flex-direction:column;align-items:center;gap:6px;padding:60px 0;color:var(--text-group)}
-.empty b{color:var(--text-secondary);font-size:var(--fs-14)}
+.empty b{color:var(--text-secondary);font-size:var(--fs-section)}
 </style>

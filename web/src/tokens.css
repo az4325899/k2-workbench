@@ -1,196 +1,294 @@
-/* 配色取自 Happy Hues（happyhues.co）：#4 Dark Mode 为默认 */
+/* K2 Workbench 视觉系统 v2 —— Modern Creative Workspace
+   全部尺寸 = 基准值 × --ui-scale；间距再乘 --density。
+   目标显示器 1920×1080 / 100% 缩放；缩放不得使用 transform。 */
 :root{
-  --bg-canvas:#16161A;
-  --bg-app:#16161A;
-  --bg-surface:#242629;
-  --bg-elevated:#2C2F33;
-  --bg-input:#282A2D;
-  --bg-hover:#323539;
-  --bg-selected:#3C3F44;
+  /* ---- 外观开关（由「系统设置 → 外观」写入） ---- */
+  --ui-scale:1;
+  --density:1;
+  --prompt-fs:15px;
+  --prompt-sans:"Segoe UI","Microsoft YaHei UI","Microsoft YaHei","PingFang SC",sans-serif;
+  --prompt-mono:"JetBrains Mono","Cascadia Mono",Consolas,"Courier New",monospace;
 
-  --border-subtle:#393B3C;
-  --border-default:#484A4C;
-  --border-selected:#5B5E62;
-  --highlight-top:none;
+  /* ---- 字体 ---- */
+  --sans:"Segoe UI","Microsoft YaHei UI","Microsoft YaHei","PingFang SC",system-ui,sans-serif;
+  --mono:"Cascadia Mono","JetBrains Mono",Consolas,ui-monospace,monospace;
+  --fs-page:calc(20px * var(--ui-scale));
+  --fs-section:calc(16px * var(--ui-scale));
+  --fs-nav:calc(15px * var(--ui-scale));
+  --fs-body:calc(14px * var(--ui-scale));
+  --fs-label:calc(14px * var(--ui-scale));
+  --fs-value:calc(14.5px * var(--ui-scale));
+  --fs-btn:calc(13.5px * var(--ui-scale));
+  --fs-primary:calc(16px * var(--ui-scale));
+  --fs-status:calc(13px * var(--ui-scale));
+  --fs-hint:calc(12px * var(--ui-scale));
+  --fs-card:calc(13px * var(--ui-scale));
+  /* 兼容旧类名：整体上调，禁止再出现 9–11px 的可读文字 */
+  --fs-8:calc(11px * var(--ui-scale));
+  --fs-9:calc(11px * var(--ui-scale));
+  --fs-9-5:calc(11px * var(--ui-scale));
+  --fs-10:calc(11px * var(--ui-scale));
+  --fs-10-5:calc(11.5px * var(--ui-scale));
+  --fs-11:calc(12px * var(--ui-scale));
+  --fs-11-5:calc(12.5px * var(--ui-scale));
+  --fs-12:calc(13px * var(--ui-scale));
+  --fs-12-5:calc(13.5px * var(--ui-scale));
+  --fs-13:calc(14px * var(--ui-scale));
+  --fs-14:calc(14px * var(--ui-scale));
+  --fs-15:calc(15px * var(--ui-scale));
+  --lh-tight:1.35;
+  --lh-body:1.55;
+  --lh-prompt:1.65;
 
-  --text-primary:#FFFFFE;
-  --text-secondary:#94A1B2;
-  --text-group:#94A1B2;
-  --text-mono:#94A1B2;
-  /* 字号阶梯：组件统一引用，便于高 DPI 与无障碍整体调整 */
-  --fs-8:8px; --fs-9:9px; --fs-9-5:9.5px;
-  --fs-10:10px; --fs-10-5:10.5px;
-  --fs-11:11px; --fs-11-5:11.5px;
-  --fs-12:12px; --fs-12-5:12.5px;
-  --fs-13:13px; --fs-14:14px; --fs-15:15px;
+  /* ---- 间距（4px 基准） ---- */
+  --sp1:calc(4px * var(--ui-scale) * var(--density));
+  --sp2:calc(8px * var(--ui-scale) * var(--density));
+  --sp3:calc(12px * var(--ui-scale) * var(--density));
+  --sp4:calc(16px * var(--ui-scale) * var(--density));
+  --sp5:calc(24px * var(--ui-scale) * var(--density));
 
-  --accent:#7F5AF0;
-  --accent-hover:#9576F3;
-  --accent-fg:#FFFFFE;
-  --success:#2CB67D;
-  --warning:#7F5AF0;
-  --danger:#F2555A;
-  /* 主操作：默认白描边，悬停反色；需要填充的主题覆盖这五个变量 */
-  --btn-primary-bg:#7F5AF0;
-  --btn-primary-fg:#FFFFFE;
-  --btn-primary-border:#7F5AF0;
-  --btn-primary-bg-hover:#9576F3;
-  --btn-primary-fg-hover:#FFFFFE;
-  --scroll-thumb:#4D4F51;
-
-  --sp1:4px; --sp2:8px; --sp3:12px; --sp4:16px; --sp5:24px;
+  /* ---- 控件尺寸 ---- */
+  --ctl-h:calc(34px * var(--ui-scale));
+  --ctl-h-sm:calc(28px * var(--ui-scale));
+  --action-h:calc(42px * var(--ui-scale));
+  --row-gap:calc(10px * var(--ui-scale) * var(--density));
+  --group-gap:calc(18px * var(--ui-scale) * var(--density));
   --r-sm:4px; --r-md:6px; --r-lg:8px;
-  --dur:140ms;
+  --dur:120ms;
   --ease:cubic-bezier(.2,0,0,1);
-  --mono:"JetBrains Mono","Cascadia Mono",Consolas,monospace;
-  --sans:"Inter","Segoe UI","Microsoft YaHei",system-ui,sans-serif;
-}
-:root[data-theme]:not([data-theme='classic']):not([data-theme='paper']){
+
+  /* ---- 布局 ---- */
+  --nav-w:152px;
+  --top-h:calc(46px * var(--ui-scale));
+  --status-h:calc(34px * var(--ui-scale));
+  --wb-left:400px;
+  --right-w:360px;
+
+  /* ---- 专业深色（默认） ---- */
+  --bg-app:#181A1D;
+  --bg-canvas:#16181B;
+  --bg-surface:#222529;
+  --bg-elevated:#262A2E;
+  --bg-input:#1C1F23;
+  --bg-hover:#2B3036;
+  --bg-selected:#323840;
+  --border-subtle:#2A2E34;
+  --border-default:#373B43;
+  --border-selected:#4A515C;
   --highlight-top:none;
+  --text-primary:#E8EBF0;
+  --text-secondary:#ADB5C0;
+  --text-group:#8A93A0;
+  --text-mono:#A6AFBB;
+  --accent:#729AF0;
+  --accent-hover:#8AACF4;
+  --accent-fg:#14171B;
+  --success:#4FB47C;
+  --warning:#D8A24A;
+  --danger:#E2685F;
+  --btn-primary-bg:#729AF0;
+  --btn-primary-fg:#14171B;
+  --btn-primary-border:#729AF0;
+  --btn-primary-bg-hover:#8AACF4;
+  --btn-primary-fg-hover:#14171B;
+  --scroll-thumb:#3D434B;
   color-scheme:dark;
 }
-/* Happy Hues #13 Fire Dark：橙作主操作，红作失败，底色带一点紫 */
-:root[data-theme='fire']{
-  --bg-canvas:#0F0E17; --bg-app:#0F0E17; --bg-surface:#1A1926; --bg-elevated:#212031;
-  --bg-input:#1D1C2B; --bg-hover:#272538; --bg-selected:#2F2D45;
-  --border-subtle:#2D2B3D; --border-default:#3A384E; --border-selected:#4B4867;
-  --text-primary:#FFFFFE; --text-secondary:#A7A9BE; --text-group:#A7A9BE; --text-mono:#A7A9BE;
-  --accent:#FF8906; --accent-hover:#FF9825; --accent-fg:#FFFFFE;
-  --success:#3DBE8B; --warning:#FF8906; --danger:#F2555A;
-  --btn-primary-bg:#FF8906; --btn-primary-fg:#FFFFFE; --btn-primary-border:#FF8906;
-  --btn-primary-bg-hover:#FF9825; --btn-primary-fg-hover:#FFFFFE;
-  --scroll-thumb:#3E3C54;
+
+/* ---- 现代浅色 ---- */
+:root[data-theme='light']{
+  color-scheme:light;
+  --bg-app:#F5F6F8;
+  --bg-canvas:#E3E5E8;
+  --bg-surface:#FFFFFF;
+  --bg-elevated:#FFFFFF;
+  --bg-input:#FFFFFF;
+  --bg-hover:#EEF1F5;
+  --bg-selected:#E3E9F2;
+  --border-subtle:#E7EAEE;
+  --border-default:#DDE1E6;
+  --border-selected:#B9C2CE;
+  --text-primary:#20242B;
+  --text-secondary:#626B78;
+  --text-group:#7B8593;
+  --text-mono:#4E5764;
+  --accent:#3569D4;
+  --accent-hover:#2C58B4;
+  --accent-fg:#FFFFFF;
+  --success:#1F7A4D;
+  --warning:#8A5A00;
+  --danger:#B4342A;
+  --btn-primary-bg:#3569D4;
+  --btn-primary-fg:#FFFFFF;
+  --btn-primary-border:#3569D4;
+  --btn-primary-bg-hover:#2C58B4;
+  --btn-primary-fg-hover:#FFFFFF;
+  --scroll-thumb:#C3CAD4;
 }
-/* Happy Hues #10 Forest：墨绿底 + 金作主操作 */
+
+/* ---- 兼容：原有彩色主题保留，只把可用性底线（字号、控件、间距）统一 ---- */
+:root[data-theme='fire']{
+  color-scheme:dark;
+  --bg-canvas:#141320; --bg-app:#141320; --bg-surface:#1C1B2A; --bg-elevated:#232235;
+  --bg-input:#1A1928; --bg-hover:#262437; --bg-selected:#2E2C43;
+  --border-subtle:#2C2A3D; --border-default:#393750; --border-selected:#4A4768;
+  --text-primary:#F2F3F7; --text-secondary:#AEAFBF; --text-group:#8B8C9C; --text-mono:#AEAFBF;
+  --accent:#FF8906; --accent-hover:#FF9C2B; --accent-fg:#1A1206;
+  --success:#3DBE8B; --warning:#FF8906; --danger:#F2555A;
+  --btn-primary-bg:#FF8906; --btn-primary-fg:#1A1206; --btn-primary-border:#FF8906;
+  --btn-primary-bg-hover:#FF9C2B; --btn-primary-fg-hover:#1A1206;
+  --scroll-thumb:#3B3952;
+}
 :root[data-theme='forest']{
-  --bg-canvas:#004643; --bg-app:#004643; --bg-surface:#03534F; --bg-elevated:#045E5A;
-  --bg-input:#045753; --bg-hover:#035D59; --bg-selected:#036B67;
-  --border-subtle:#04615D; --border-default:#04706B; --border-selected:#048983;
-  --text-primary:#FFFFFE; --text-secondary:#ABD1C6; --text-group:#ABD1C6; --text-mono:#ABD1C6;
+  color-scheme:dark;
+  --bg-canvas:#04302E; --bg-app:#04302E; --bg-surface:#063C39; --bg-elevated:#084744;
+  --bg-input:#053835; --bg-hover:#07403D; --bg-selected:#095350;
+  --border-subtle:#0A4B47; --border-default:#0D5B56; --border-selected:#11746E;
+  --text-primary:#F2FBF7; --text-secondary:#AFCEC3; --text-group:#8FB3A8; --text-mono:#AFCEC3;
   --accent:#F9BC60; --accent-hover:#FAC87D; --accent-fg:#001E1D;
   --success:#7FD1B0; --warning:#F9BC60; --danger:#F2555A;
   --btn-primary-bg:#F9BC60; --btn-primary-fg:#001E1D; --btn-primary-border:#F9BC60;
   --btn-primary-bg-hover:#FAC87D; --btn-primary-fg-hover:#001E1D;
-  --scroll-thumb:#057F79;
+  --scroll-thumb:#0E6B65;
 }
-/* Happy Hues #12 Deep Purple：深蓝底 + 粉作主操作 */
 :root[data-theme='navy']{
-  --bg-canvas:#232946; --bg-app:#232946; --bg-surface:#2D3455; --bg-elevated:#333B61;
-  --bg-input:#30375A; --bg-hover:#384069; --bg-selected:#3F4876;
-  --border-subtle:#3F476C; --border-default:#4A5380; --border-selected:#57639B;
-  --text-primary:#FFFFFE; --text-secondary:#B8C1EC; --text-group:#B8C1EC; --text-mono:#B8C1EC;
-  --accent:#EEBBC3; --accent-hover:#F4D3D9; --accent-fg:#232946;
+  color-scheme:dark;
+  --bg-canvas:#1E2138; --bg-app:#1E2138; --bg-surface:#272B47; --bg-elevated:#2D3252;
+  --bg-input:#242840; --bg-hover:#303554; --bg-selected:#383D61;
+  --border-subtle:#353A5A; --border-default:#41476B; --border-selected:#525A85;
+  --text-primary:#F4F5FA; --text-secondary:#B8C1EC; --text-group:#98A1C9; --text-mono:#B8C1EC;
+  --accent:#A9BCF5; --accent-hover:#C3CFF8; --accent-fg:#1E2138;
   --success:#7FD1B0; --warning:#EEBBC3; --danger:#F2555A;
-  --btn-primary-bg:#EEBBC3; --btn-primary-fg:#232946; --btn-primary-border:#EEBBC3;
-  --btn-primary-bg-hover:#F4D3D9; --btn-primary-fg-hover:#232946;
-  --scroll-thumb:#4D5786;
+  --btn-primary-bg:#A9BCF5; --btn-primary-fg:#1E2138; --btn-primary-border:#A9BCF5;
+  --btn-primary-bg-hover:#C3CFF8; --btn-primary-fg-hover:#1E2138;
+  --scroll-thumb:#454C75;
 }
-/* Happy Hues #16 Dark Peach：深棕底 + 桃色主操作 + 粉强调 */
 :root[data-theme='peach']{
-  --bg-canvas:#271C19; --bg-app:#271C19; --bg-surface:#352824; --bg-elevated:#40302B;
-  --bg-input:#3A2B27; --bg-hover:#473630; --bg-selected:#533F39;
-  --border-subtle:#4B3C37; --border-default:#5C4A44; --border-selected:#755C54;
-  --text-primary:#FFFFFE; --text-secondary:#FFF3EC; --text-group:#FFF3EC; --text-mono:#FFF3EC;
-  --accent:#FFC0AD; --accent-hover:#FFD8CC; --accent-fg:#271C19;
-  --success:#7FD1B0; --warning:#FFC0AD; --danger:#F2555A;
-  --btn-primary-bg:#FFC0AD; --btn-primary-fg:#271C19; --btn-primary-border:#FFC0AD;
-  --btn-primary-bg-hover:#FFD8CC; --btn-primary-fg-hover:#271C19;
-  --scroll-thumb:#624E48;
+  color-scheme:dark;
+  --bg-canvas:#241A18; --bg-app:#241A18; --bg-surface:#302421; --bg-elevated:#3A2C28;
+  --bg-input:#2B201D; --bg-hover:#3D2E29; --bg-selected:#483630;
+  --border-subtle:#453530; --border-default:#55423C; --border-selected:#6B554D;
+  --text-primary:#FBF4EF; --text-secondary:#EFD9CE; --text-group:#C6AFA4; --text-mono:#EFD9CE;
+  --accent:#FFC0A8; --accent-hover:#FFD6C4; --accent-fg:#2A1C18;
+  --success:#7FD1B0; --warning:#FFC0A8; --danger:#F2555A;
+  --btn-primary-bg:#FFC0A8; --btn-primary-fg:#2A1C18; --btn-primary-border:#FFC0A8;
+  --btn-primary-bg-hover:#FFD6C4; --btn-primary-fg-hover:#2A1C18;
+  --scroll-thumb:#5B463F;
 }
-/* Happy Hues #11 Luxury：暖白纸 + 棕金 */
 :root[data-theme='paper']{
   color-scheme:light;
-  --highlight-top:none;
-  --bg-canvas:#F1EAE1;
-  --bg-app:#F9F4EF; --bg-surface:#FFFFFE; --bg-elevated:#FFFFFE;
-  --bg-input:#FFFFFF; --bg-hover:#F1E9DF; --bg-selected:#E8DDCF;
-  --text-primary:#020826; --text-secondary:#716040; --text-group:#716040; --text-mono:#716040;
-  --accent:#8C7851; --accent-hover:#7A6744; --accent-fg:#FFFFFE;
-  --border-subtle:#E9E0D2; --border-default:#D9CCBA; --border-selected:#B9A88F;
+  --bg-app:#F7F5F1; --bg-canvas:#E9E4DB; --bg-surface:#FFFFFE; --bg-elevated:#FFFFFE;
+  --bg-input:#FFFFFF; --bg-hover:#F0EBE2; --bg-selected:#E5DCCC;
+  --text-primary:#1D1A14; --text-secondary:#6B6355; --text-group:#847C6D; --text-mono:#5B5346;
+  --border-subtle:#E7DFD2; --border-default:#D8CDBC; --border-selected:#B6A68C;
+  --accent:#7A6744; --accent-hover:#665537; --accent-fg:#FFFFFE;
   --success:#2F5D3C; --warning:#7A5200; --danger:#A33832;
-  --btn-primary-bg:#8C7851; --btn-primary-fg:#FFFFFE; --btn-primary-border:#8C7851;
-  --btn-primary-bg-hover:#7A6744; --btn-primary-fg-hover:#FFFFFE;
-  --scroll-thumb:#B9A88F;
+  --btn-primary-bg:#7A6744; --btn-primary-fg:#FFFFFE; --btn-primary-border:#7A6744;
+  --btn-primary-bg-hover:#665537; --btn-primary-fg-hover:#FFFFFE;
+  --scroll-thumb:#B6A68C;
 }
-/* 浅色外壳包围暗色看图画布。 */
+/* 浅色外壳包围暗色看图画布：只影响该区域的语义变量，不动图像本身 */
+[data-theme='light'] .review-surface,
 [data-theme='paper'] .review-surface{
   color-scheme:dark;
-  color:var(--text-primary);
-  --bg-canvas:#16161A; --bg-app:#16161A; --bg-surface:#242629; --bg-elevated:#2C2F33;
-  --bg-input:#282A2D; --bg-hover:#323539; --bg-selected:#3C3F44;
-  --text-primary:#FFFFFE; --text-secondary:#94A1B2; --text-group:#94A1B2; --text-mono:#94A1B2;
-  --border-subtle:#393B3C; --border-default:#484A4C; --border-selected:#5B5E62;
-  --accent:#7F5AF0; --accent-hover:#9576F3; --accent-fg:#FFFFFE;
-  --success:#2CB67D; --warning:#7F5AF0; --danger:#F2555A; --scroll-thumb:#4D4F51;
+  --bg-canvas:#141619; --bg-app:#141619; --bg-surface:#1F2226; --bg-elevated:#24282C;
+  --bg-input:#1B1E22; --bg-hover:#2A2E33; --bg-selected:#31363C;
+  --text-primary:#E8EBF0; --text-secondary:#ADB5C0; --text-group:#8A93A0; --text-mono:#A6AFBB;
+  --border-subtle:#2A2E34; --border-default:#373B43; --border-selected:#4A515C;
+  --accent:#729AF0; --accent-hover:#8AACF4; --accent-fg:#14171B;
+  --success:#4FB47C; --warning:#D8A24A; --danger:#E2685F; --scroll-thumb:#3D434B;
 }
-/* Desktop workspace rhythm: gutters, compact controls, and primary actions. */
-.wb,.insp{
-  --studio-gutter:16px;
-  --studio-toolbar:40px;
-  --studio-control:28px;
-  --studio-action:32px;
-}
-:where(.wb,.insp) :is(button,select,input,[role='separator']):focus-visible{
-  outline:2px solid var(--text-secondary);
-  outline-offset:-2px;
-}
+
+/* 密度：紧凑/舒适/宽松只改行高与间距，不改字号 */
+:root[data-density='compact']{ --density:.86 }
+:root[data-density='comfortable']{ --density:1 }
+:root[data-density='roomy']{ --density:1.18 }
+
 *{box-sizing:border-box}
 html,body,#app{height:100%;margin:0}
 body{
   background:var(--bg-app);color:var(--text-primary);
-  font:13px/1.5 var(--sans);
+  font:var(--fs-body)/var(--lh-body) var(--sans);
   font-variant-numeric:tabular-nums;
-  overflow:hidden;-webkit-font-smoothing:antialiased;
+  overflow:hidden;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;
 }
-button{font:inherit;color:inherit;background:var(--bg-elevated);border:1px solid var(--border-default);
-  border-radius:var(--r-sm);padding:5px 10px;cursor:pointer;transition:background var(--dur) var(--ease),
-  border-color var(--dur) var(--ease),color var(--dur) var(--ease);box-shadow:var(--highlight-top)}
+h1,h2,h3,h4{margin:0;font-weight:600;letter-spacing:-.01em}
+
+/* ---- 按钮 ---- */
+button{
+  font:500 var(--fs-btn)/1.2 var(--sans);color:var(--text-primary);background:var(--bg-elevated);
+  border:1px solid var(--border-default);border-radius:var(--r-sm);
+  height:var(--ctl-h);padding:0 calc(12px * var(--ui-scale));cursor:pointer;
+  display:inline-flex;align-items:center;justify-content:center;gap:6px;
+  transition:background var(--dur) var(--ease),border-color var(--dur) var(--ease),color var(--dur) var(--ease);
+}
 button:hover{background:var(--bg-hover);border-color:var(--border-selected)}
-button:disabled{opacity:.4;cursor:not-allowed}
+button:active{background:var(--bg-selected)}
+button:disabled{opacity:.45;cursor:not-allowed}
+button.tiny{height:var(--ctl-h-sm);padding:0 calc(8px * var(--ui-scale));font-size:var(--fs-hint)}
 button.primary{background:var(--btn-primary-bg);border-color:var(--btn-primary-border);
-  color:var(--btn-primary-fg);font-weight:500}
+  color:var(--btn-primary-fg);font-weight:600}
 button.primary:hover{background:var(--btn-primary-bg-hover);border-color:var(--btn-primary-bg-hover);
   color:var(--btn-primary-fg-hover)}
-button.ghost{background:transparent;border-color:transparent;box-shadow:none;color:var(--text-secondary)}
+button.ghost{background:transparent;border-color:transparent;color:var(--text-secondary)}
 button.ghost:hover{background:var(--bg-hover);color:var(--text-primary)}
-input:not([type=checkbox]):not([type=radio]):not([type=range]),select,textarea{font:inherit;color:var(--text-primary);background:var(--bg-input);
-  border:1px solid var(--border-default);border-radius:var(--r-sm);padding:5px 8px;
-  box-shadow:var(--highlight-top);transition:border-color var(--dur) var(--ease)}
-/* 默认占满容器，但特异性归零：任何 .w120 这类工具类都能覆盖 */
+button.danger{color:var(--danger)}
+button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-visible{
+  outline:2px solid var(--accent);outline-offset:1px}
+
+/* ---- 输入 ---- */
+input:not([type=checkbox]):not([type=radio]):not([type=range]),select,textarea{
+  font:400 var(--fs-body)/1.4 var(--sans);color:var(--text-primary);background:var(--bg-input);
+  border:1px solid var(--border-default);border-radius:var(--r-sm);
+  min-height:var(--ctl-h);padding:0 calc(10px * var(--ui-scale));
+  transition:border-color var(--dur) var(--ease),background var(--dur) var(--ease);
+}
+textarea{padding:calc(8px * var(--ui-scale)) calc(10px * var(--ui-scale));line-height:var(--lh-prompt)}
 :where(input:not([type=checkbox]):not([type=radio]):not([type=range]),select,textarea){width:100%}
-input[type=checkbox],input[type=radio]{width:13px;height:13px;min-width:13px;flex:0 0 13px;margin:0 6px 0 0;
-  padding:0;accent-color:var(--accent);vertical-align:-2px;cursor:pointer}
+input:hover:not(:disabled),select:hover:not(:disabled),textarea:hover:not(:disabled){border-color:var(--border-selected)}
+input:focus,select:focus,textarea:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 22%,transparent)}
+input[type=checkbox],input[type=radio]{width:15px;height:15px;min-width:15px;flex:0 0 15px;
+  margin:0 6px 0 0;padding:0;accent-color:var(--accent);cursor:pointer}
 label:has(> input[type=checkbox]),label:has(> input[type=radio]){display:inline-flex;align-items:center;
-  gap:0;font-size:var(--fs-12);color:var(--text-secondary);cursor:pointer;width:auto}
+  gap:0;font-size:var(--fs-label);color:var(--text-secondary);cursor:pointer;width:auto}
 select{appearance:none;background-image:linear-gradient(45deg,transparent 50%,var(--text-group) 50%),
   linear-gradient(135deg,var(--text-group) 50%,transparent 50%);
-  background-position:calc(100% - 12px) 12px,calc(100% - 7px) 12px;
-  background-size:5px 5px,5px 5px;background-repeat:no-repeat;padding-right:24px}
-/* 自定义数值滑轨：去掉浏览器原生蓝色 */
-input[type=range]{-webkit-appearance:none;appearance:none;background:transparent;height:20px;
-  padding:0;border:0;box-shadow:none}
+  background-position:calc(100% - 14px) 50%,calc(100% - 9px) 50%;
+  background-size:5px 5px,5px 5px;background-repeat:no-repeat;padding-right:calc(26px * var(--ui-scale))}
+input[type=range]{-webkit-appearance:none;appearance:none;background:transparent;height:var(--ctl-h);
+  padding:0;border:0;box-shadow:none;min-height:0}
 input[type=range]::-webkit-slider-runnable-track{height:4px;border-radius:2px;background:var(--bg-input);
   box-shadow:inset 0 0 0 1px var(--border-default)}
-input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:9px;height:13px;margin-top:-5px;
-  border-radius:2px;background:var(--text-secondary);border:1px solid var(--border-selected);
-  box-shadow:var(--highlight-top);transition:background var(--dur) var(--ease)}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:14px;height:14px;margin-top:-5px;
+  border-radius:50%;background:var(--text-primary);border:2px solid var(--bg-surface);
+  transition:background var(--dur) var(--ease)}
 input[type=range]:hover::-webkit-slider-thumb{background:var(--accent)}
 input[type=range]::-moz-range-track{height:4px;border-radius:2px;background:var(--bg-input)}
-input[type=range]::-moz-range-thumb{width:9px;height:13px;border-radius:2px;background:var(--text-secondary);border:0}
-.field{display:flex;flex-direction:column;gap:4px}
-.hint{font-size:var(--fs-11);color:var(--text-group);line-height:1.45}
-.readout{display:flex;justify-content:space-between;font-size:var(--fs-11);color:var(--text-group);
-  padding:5px 8px;background:var(--bg-input);border:1px solid var(--border-subtle);border-radius:var(--r-sm);
-  box-shadow:var(--highlight-top)}
-.readout b{color:var(--text-primary);font-weight:600}
-input:focus,select:focus,textarea:focus{outline:none;border-color:var(--border-selected);
-  box-shadow:0 0 0 1px var(--border-selected)}
-.mono{font-family:var(--mono);font-size:var(--fs-11-5);color:var(--text-mono)}
-.grp{font-size:var(--fs-11);font-weight:700;color:var(--text-group);letter-spacing:.06em;
-  text-transform:uppercase;padding:var(--sp3) var(--sp3) var(--sp2);border-top:1px solid var(--border-subtle)}
-.lbl{font-size:var(--fs-12);color:var(--text-secondary);margin-bottom:4px;display:block;text-align:left}
+input[type=range]::-moz-range-thumb{width:12px;height:12px;border-radius:50%;background:var(--text-primary);border:0}
+
+/* ---- 通用排版 ---- */
+.mono{font-family:var(--mono);font-size:var(--fs-value);color:var(--text-mono);font-variant-numeric:tabular-nums}
+.grp{font-size:var(--fs-hint);font-weight:600;color:var(--text-group);letter-spacing:.04em;
+  padding:var(--sp3) var(--sp3) var(--sp2);border-top:1px solid var(--border-subtle)}
+.lbl{font-size:var(--fs-label);color:var(--text-secondary);margin-bottom:calc(6px * var(--density));display:block;text-align:left}
+.hint{font-size:var(--fs-hint);color:var(--text-group);line-height:1.5}
+.field{display:flex;flex-direction:column;gap:calc(6px * var(--density))}
 .row{display:flex;align-items:center;gap:var(--sp2)}
 .grow{flex:1}
-.scroll{overflow:auto;scrollbar-width:thin;scrollbar-color:var(--scroll-thumb,#3A3D44) transparent}
-.scroll::-webkit-scrollbar{width:8px;height:8px}
-.scroll::-webkit-scrollbar-thumb{background:var(--scroll-thumb,#3A3D44);border-radius:4px}
+.readout{display:flex;justify-content:space-between;font-size:var(--fs-hint);color:var(--text-group);
+  padding:calc(8px * var(--density));background:var(--bg-input);border:1px solid var(--border-subtle);border-radius:var(--r-sm)}
+.readout b{color:var(--text-primary);font-weight:600}
+.scroll{overflow:auto;scrollbar-width:thin;scrollbar-color:var(--scroll-thumb) transparent}
+.scroll::-webkit-scrollbar{width:10px;height:10px}
+.scroll::-webkit-scrollbar-thumb{background:var(--scroll-thumb);border-radius:5px;
+  border:2px solid transparent;background-clip:padding-box}
+.scroll::-webkit-scrollbar-track{background:transparent}
+::selection{background:color-mix(in srgb,var(--accent) 35%,transparent)}
+
+/* 组件层尺寸别名：检查器与工作台共用，随界面缩放一起变 */
+:root{
+  --studio-gutter:calc(14px * var(--ui-scale));
+  --studio-toolbar:calc(40px * var(--ui-scale));
+  --studio-control:var(--ctl-h);
+  --studio-action:calc(38px * var(--ui-scale));
+}

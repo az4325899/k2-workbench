@@ -167,7 +167,6 @@ ${p.value.negative || ''}`)
               :aria-pressed="!!d?.image?.fav" :disabled="reviewing || !d" @click="toggleFav">
         <Icon n="heart" :s="13" />
       </button>
-      <button class="ghost tiny" v-if="!props.embedded" @click="S.inspMode = 'config'">返回配置</button>
     </div>
 
     <div v-if="msg" class="warn mono">{{ msg }}</div>
@@ -291,8 +290,13 @@ ${p.value.negative || ''}`)
 .dim{color:var(--text-group)}
 .tiny{padding:0 6px;font-size:var(--fs-10);line-height:18px;background:transparent;border-color:var(--border-subtle);box-shadow:none}
 .tiny.on{color:var(--accent);border-color:rgba(210,245,120,.4)}
-.stars{display:flex;align-items:center;gap:2px;padding:8px 12px;border-bottom:1px solid var(--border-subtle)}
-.star{font-size:var(--fs-14);padding:0 2px;color:var(--text-group);background:transparent;border:0;box-shadow:none}
+.stars{display:flex;align-items:center;gap:var(--sp1);padding:var(--sp2) var(--studio-gutter);
+  border-bottom:1px solid var(--border-subtle);min-width:0}
+.stars .tiny{flex:none;white-space:nowrap}
+.stars .dim{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  text-align:right;font-size:var(--fs-hint)}
+.star{font-size:var(--fs-section);padding:0 3px;height:calc(28px * var(--ui-scale));min-width:calc(24px * var(--ui-scale));
+  color:var(--text-group);background:transparent;border:0;flex:none}
 .star.on{color:var(--accent)}
 section{border-bottom:1px solid var(--border-subtle);padding:10px 12px}
 .grp{display:flex;align-items:center;gap:6px;font-size:var(--fs-11);color:var(--text-group);

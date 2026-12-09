@@ -365,7 +365,7 @@ function refreshMatrix() {
 <template>
   <main class="mx">
     <div class="bar">
-      <b>X / Y 矩阵实验室</b>
+      <b class="ttl">X / Y 矩阵实验室</b>
       <span class="mono">{{ S.batches.find(b => b.id === S.batch)?.name || '—' }}</span>
       <div class="grow"></div>
       <label class="zoom">缩放
@@ -529,33 +529,37 @@ function refreshMatrix() {
 .picked .grow{flex:1}
 .picked .tiny{height:24px;padding:0 8px}
 .cell.on{box-shadow:inset 0 0 0 2px var(--border-selected)}
-.form{display:grid;grid-template-columns:220px 220px minmax(0,1fr);gap:12px;padding:12px;
-  border-bottom:1px solid var(--border-subtle)}
-.col{display:flex;flex-direction:column;gap:6px}
-.lbl{font-size:var(--fs-11);color:var(--text-group)}
-.base-actions{display:flex;gap:8px 12px;align-items:center;flex-wrap:wrap;color:var(--text-secondary)}
-.seed-field{display:flex;align-items:center;gap:8px}
+.ttl{font-size:var(--fs-page);font-weight:600;letter-spacing:-.015em;color:var(--text-primary)}
+.form{display:grid;grid-template-columns:minmax(190px,240px) minmax(190px,240px) minmax(320px,1fr);
+  gap:var(--sp3);padding:var(--sp3) var(--sp4);border-bottom:1px solid var(--border-subtle);align-items:start}
+.col{display:flex;flex-direction:column;gap:var(--sp2);min-width:0}
+.lbl{font-size:var(--fs-label);color:var(--text-secondary);font-weight:500}
+.base-actions{display:flex;gap:var(--sp2) var(--sp3);align-items:center;flex-wrap:wrap;
+  color:var(--text-secondary);font-size:var(--fs-card)}
+.seed-field{display:flex;align-items:center;gap:var(--sp2)}
+.seed-field .lbl{margin:0;white-space:nowrap;flex:none}
+.seed-field input{flex:1;min-width:0}
 .plan{padding:8px 12px;display:grid;gap:6px;border-bottom:1px solid var(--border-subtle);background:var(--bg-surface)}
 .plan-scroll{overflow:auto;max-height:160px}
-.plan-grid{border-collapse:collapse;font-size:var(--fs-11-5);white-space:nowrap}
+.plan-grid{border-collapse:collapse;font-size:var(--fs-card);white-space:nowrap}
 .plan-grid th,.plan-grid td{padding:3px 8px;text-align:center;border:1px solid var(--border-subtle)}
 .gridwrap{flex:1;overflow:auto;padding:16px}
 .empty{display:flex;flex-direction:column;align-items:center;gap:6px;padding:60px 0;color:var(--text-group)}
-.empty b{color:var(--text-secondary);font-size:var(--fs-14)}
+.empty b{color:var(--text-secondary);font-size:var(--fs-section)}
 .mx-table{border-collapse:separate;border-spacing:6px}
 .axis{font-size:var(--fs-12-5);color:var(--text-primary);font-weight:500;text-align:center;padding:3px 8px;
   background:var(--bg-input);border-radius:3px;box-shadow:var(--highlight-top)}
 .corner{color:var(--text-group);font-size:var(--fs-10-5);font-weight:400;letter-spacing:.04em}
-.zoom{display:flex;align-items:center;gap:6px;font-size:var(--fs-11);color:var(--text-group)}
+.zoom{display:flex;align-items:center;gap:var(--sp2);font-size:var(--fs-card);color:var(--text-secondary)}
 .zoom input{width:92px}
 .cell{position:relative;background:var(--bg-surface);border-radius:4px;cursor:zoom-in;outline:none;
   box-shadow:inset 0 0 0 1px var(--border-subtle);overflow:hidden}
 .cell:focus-visible{box-shadow:inset 0 0 0 2px var(--accent)}
 .cell img{width:100%;height:100%;object-fit:cover;display:block}
-.cell .ph{display:grid;place-items:center;height:100%;color:var(--text-group);font-size:var(--fs-11)}
+.cell .ph{display:grid;place-items:center;height:100%;color:var(--text-group);font-size:var(--fs-hint)}
 .cell.running,.cell.saving{box-shadow:inset 0 0 0 1px rgba(210,245,120,.35)}
 .cell.failed{box-shadow:inset 0 0 0 1px rgba(215,124,124,.4)}
-.retry{position:absolute;right:4px;top:4px;font-size:var(--fs-9-5);padding:0 4px;background:#000000b0;
+.retry{position:absolute;right:5px;top:5px;font-size:var(--fs-hint);padding:1px 5px;background:#000000b0;
   border:1px solid rgba(215,124,124,.5);color:#E9A5A5;border-radius:2px}
-.lb{position:absolute;left:4px;bottom:3px;font-size:var(--fs-9-5);color:#fff;background:#000000a0;padding:0 4px;border-radius:2px}
+.lb{position:absolute;left:5px;bottom:4px;font-size:var(--fs-hint);color:#fff;background:#000000a0;padding:0 4px;border-radius:2px}
 </style>

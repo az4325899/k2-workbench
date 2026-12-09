@@ -93,11 +93,7 @@ watch(() => props.modelValue, () => { if (!editing.value) txt.value = String(pro
 <template>
   <div class="pf" :class="{ off: disabled }" @mouseenter="hover = true" @mouseleave="hover = false">
     <label class="lbl">
-      <i v-if="layer" class="lv" :class="[layer, { static: layer === 'global' }]"
-         :title="layer === 'global' ? '继承全局默认值（没有上层可恢复）' : layer === 'batch' ? '本批次覆盖，点击恢复继承全局' : '单任务锁定，点击恢复继承'"
-         @click.stop="layer !== 'global' && emit('unlock')">{{ layer === 'global' ? '全' : layer === 'batch' ? '批' : '锁' }}</i>
-      <i v-else-if="overridden" class="ov" title="已被上层覆盖，点击恢复继承" @click.stop="emit('unlock')"></i>
-      <span>{{ label }}</span>
+      <span class="nm">{{ label }}</span>
       <span class="tools">
         <template v-if="hover">
           <button v-if="cfg.common" class="ghost tiny" :class="{ on: wide }" @click="wide = !wide">{{ wide ? '常用' : '扩展' }}</button>
@@ -106,6 +102,10 @@ watch(() => props.modelValue, () => { if (!editing.value) txt.value = String(pro
         <span v-else-if="cfg.recommended !== undefined" class="rec mono">推荐 {{ cfg.recommended }}</span>
         <span v-else-if="outOfCommon" class="warn mono">超范围</span>
       </span>
+      <i v-if="layer" class="lv" :class="[layer, { static: layer === 'global' }]"
+         :title="layer === 'global' ? '继承全局默认值（没有上层可恢复）' : layer === 'batch' ? '本批次覆盖，点击恢复继承全局' : '单任务锁定，点击恢复继承'"
+         @click.stop="layer !== 'global' && emit('unlock')">{{ layer === 'global' ? '全' : layer === 'batch' ? '批' : '锁' }}</i>
+      <i v-else-if="overridden" class="ov" title="已被上层覆盖，点击恢复继承" @click.stop="emit('unlock')"></i>
     </label>
 
     <div class="track" role="slider" :tabindex="disabled ? -1 : 0" :aria-label="label" :aria-disabled="!!disabled"
@@ -120,34 +120,34 @@ watch(() => props.modelValue, () => { if (!editing.value) txt.value = String(pro
 </template>
 
 <style scoped>
-.pf{display:flex;flex-direction:column;gap:4px;position:relative}
-.lbl{display:flex;justify-content:space-between;position:relative;align-items:baseline;gap:6px;font-size:var(--fs-12);color:var(--text-secondary);
-  min-height:16px}
-.rec{font-size:var(--fs-10);color:var(--text-group)}
-.warn{font-size:var(--fs-10);color:var(--warning)}
-.tools{display:flex;gap:2px;flex:none}
-.track{position:relative;height:28px;background:var(--bg-input);border:1px solid var(--border-default);
-  border-radius:var(--r-sm);display:flex;align-items:center;justify-content:flex-end;padding:0 8px;
-  cursor:ew-resize;overflow:hidden;box-shadow:var(--highlight-top);outline:none}
+.pf{display:flex;flex-direction:column;gap:calc(6px * var(--density));position:relative;min-width:0}
+.lbl{display:flex;align-items:center;gap:8px;position:relative;font-size:var(--fs-label);
+  color:var(--text-secondary);min-height:20px;min-width:0}
+.nm{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rec{font-size:var(--fs-hint);color:var(--text-group);white-space:nowrap}
+.warn{font-size:var(--fs-hint);color:var(--warning);white-space:nowrap}
+.tools{display:flex;gap:2px;flex:none;margin-left:auto}
+.track{position:relative;height:var(--ctl-h);background:var(--bg-input);border:1px solid var(--border-default);
+  border-radius:var(--r-sm);display:flex;align-items:center;justify-content:flex-end;padding:0 10px;
+  cursor:ew-resize;overflow:hidden;outline:none}
 .track:focus-visible{border-color:var(--border-selected)}
-.fill{position:absolute;left:0;top:0;bottom:0;background:rgba(255,255,255,.10);
-  border-right:1px solid rgba(255,255,255,.32);transition:width 80ms linear}
+.fill{position:absolute;left:0;top:0;bottom:0;background:color-mix(in srgb,var(--accent) 16%,transparent);
+  border-right:1px solid color-mix(in srgb,var(--accent) 55%,transparent);transition:width 80ms linear}
 .mark{position:absolute;top:0;bottom:0;width:1px;background:rgba(255,255,255,.18)}
-.val{position:relative;color:var(--text-primary);font-size:var(--fs-12)}
+.val{position:relative;color:var(--text-primary);font-size:var(--fs-value);font-weight:500}
 .val i{color:var(--text-group);font-style:normal;margin-left:2px}
 .num{position:absolute;inset:1px;width:auto;text-align:right;border:0;background:var(--bg-elevated);padding:0 8px}
-.tiny{padding:0 5px;font-size:var(--fs-10);line-height:15px;background:transparent;border-color:transparent;box-shadow:none;
-  color:var(--text-group)}
+.tiny{height:calc(20px * var(--ui-scale));padding:0 6px;font-size:var(--fs-hint);background:transparent;
+  border:0;color:var(--text-group)}
 .tiny:hover{color:var(--text-primary);background:var(--bg-hover)}
 .tiny.on{color:var(--accent)}
-.ov{position:absolute;left:-9px;top:5px;width:4px;height:4px;border-radius:50%;background:var(--accent);
-  cursor:pointer;opacity:.9}
-.lv{position:absolute;left:-11px;top:1px;font-style:normal;font-size:var(--fs-9-5);line-height:13px;
-  width:14px;text-align:center;border-radius:2px;cursor:pointer;color:var(--text-group);
-  border:1px solid var(--border-subtle);background:var(--bg-input)}
+.ov{width:5px;height:5px;border-radius:50%;background:var(--accent);cursor:pointer;opacity:.9;flex:none}
+.lv{flex:none;font-style:normal;font-size:var(--fs-hint);line-height:calc(18px * var(--ui-scale));
+  min-width:calc(20px * var(--ui-scale));padding:0 4px;text-align:center;border-radius:3px;cursor:pointer;
+  color:var(--text-group);border:1px solid var(--border-subtle);background:var(--bg-input)}
 .lv.static{cursor:default}
 .lv.batch{color:var(--text-primary);border-color:var(--border-selected)}
-.lv.task{color:var(--warning);border-color:rgba(214,180,119,.5)}
+.lv.task{color:var(--warning);border-color:color-mix(in srgb,var(--warning) 55%,transparent)}
 .lv:hover{border-color:var(--text-secondary)}
 .ov:hover{box-shadow:0 0 0 3px rgba(210,245,120,.18)}
 .off{opacity:.5;pointer-events:none}

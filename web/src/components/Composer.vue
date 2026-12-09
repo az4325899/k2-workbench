@@ -6,6 +6,7 @@ import { S, say, selectBatch } from '../stores/useApp'
 import { D, requestFill, canRedo, canUndo, clearDraft, confirmFill, redo, undo } from '../stores/useDraft'
 import { api } from '../api'
 import { useDialogFocus } from '../stores/useDialog'
+import { promptFont } from '../stores/useAppearance'
 
 const emit = defineEmits<{ (e: 'open-tool', kind: 'ai' | 'draw' | 'recipe'): void }>()
 
@@ -240,6 +241,11 @@ defineExpose({ focusPrompt })
         <span class="plabel">正向提示词</span>
         <span class="mono dim">{{ charCount }} 字</span>
         <div class="grow"></div>
+        <button class="ghost tiny fontbtn" :aria-pressed="promptFont === 'mono'"
+                :title="promptFont === 'mono' ? '当前等宽字体，点击换成正文无衬线' : '当前正文无衬线，点击换成等宽'"
+                @click="promptFont = promptFont === 'mono' ? 'sans' : 'mono'">
+          {{ promptFont === 'mono' ? '等宽' : '正文' }}
+        </button>
         <button class="ghost tiny" :disabled="!canUndo()" title="撤销（Ctrl+Alt+Z）" @click="undo">撤销</button>
         <button class="ghost tiny" :disabled="!canRedo()" title="重做（Ctrl+Alt+Y）" @click="redo">重做</button>
       </div>
@@ -251,7 +257,7 @@ defineExpose({ focusPrompt })
         <button class="ghost tiny" @click="clearDraft">清空</button>
         <button class="ghost tiny" title="全屏长文本编辑" @click="openLongEditor">长文本</button>
       </div>
-      <textarea ref="positiveField" v-model="D.prompt" class="ta mono pos" aria-label="正向提示词"
+      <textarea ref="positiveField" v-model="D.prompt" class="ta pos" aria-label="正向提示词"
                 placeholder="输入正向提示词（支持长篇英文自然语言；{红|蓝} 随机、__通配符__、(word:1.2) 权重）"
                 title="支持 {红|蓝} 随机、__通配符__（data/wildcards/*.txt）；权重 (word:1.2) 原样传给 ComfyUI"></textarea>
 
@@ -265,7 +271,7 @@ defineExpose({ focusPrompt })
                   :class="{ on: D.negMode === o.v }" @click="setNegMode(o.v)">{{ o.t }}</button>
         </div>
       </div>
-      <textarea v-if="negOpen" ref="negativeField" v-model="D.neg" class="ta mono neg" aria-label="反向提示词"
+      <textarea v-if="negOpen" ref="negativeField" v-model="D.neg" class="ta neg" aria-label="反向提示词"
                 placeholder="反向提示词：只作用于本批次新任务；留空则继承默认"></textarea>
     </div>
 
@@ -325,8 +331,8 @@ defineExpose({ focusPrompt })
       <div ref="longPanel" class="box" tabindex="-1">
         <header><b>长文本编辑</b><span class="mono dim">{{ D.prompt.length }} 字</span><div class="grow"></div>
           <button class="ghost" @click="modal = false">完成</button></header>
-        <textarea ref="longField" v-model="D.prompt" class="ta mono big" aria-label="长文本正向提示词" autofocus></textarea>
-        <textarea v-model="D.neg" class="ta mono big neg" aria-label="长文本反向提示词" placeholder="反向提示词（留空继承默认）"></textarea>
+        <textarea ref="longField" v-model="D.prompt" class="ta big" aria-label="长文本正向提示词" autofocus></textarea>
+        <textarea v-model="D.neg" class="ta big neg" aria-label="长文本反向提示词" placeholder="反向提示词（留空继承默认）"></textarea>
       </div>
     </div>
   </section>
@@ -337,25 +343,26 @@ defineExpose({ focusPrompt })
   border-right:1px solid var(--border-subtle);position:relative}
 .batchrow{display:flex;align-items:center;gap:var(--sp2);padding:var(--sp2) var(--studio-gutter);flex:0 0 auto;
   border-bottom:1px solid var(--border-subtle)}
-.batchsel{flex:1;min-width:0;height:var(--studio-control);font-size:var(--fs-12);
+.batchsel{flex:1;min-width:0;height:var(--studio-control);font-size:var(--fs-body);
   padding:0 24px 0 8px;text-overflow:ellipsis}
-.draft-state{flex:none;color:var(--text-group);font-size:var(--fs-10-5)}
+.draft-state{flex:none;color:var(--text-group);font-size:var(--fs-hint)}
 .confirm{display:flex;flex-direction:column;gap:var(--sp1);padding:var(--sp2) var(--studio-gutter);
   background:var(--bg-input);border-bottom:1px solid var(--border-subtle);font-size:var(--fs-11-5);color:var(--text-secondary)}
 .confirm-acts{display:flex;gap:var(--sp1);justify-content:flex-end}
 .promptwrap{flex:1;min-height:0;display:flex;flex-direction:column;gap:var(--sp1);
   padding:var(--sp2) var(--studio-gutter);overflow:auto}
 .ph{display:flex;align-items:center;gap:var(--sp2);flex:0 0 auto}
-.plabel{font-size:var(--fs-12);color:var(--text-secondary)}
-.ta{width:100%;resize:none;font-size:var(--fs-12-5);line-height:1.55}
-.pos{flex:1 0 auto;min-height:120px;max-height:70vh}
+.plabel{font-size:var(--fs-label);color:var(--text-secondary);font-weight:500}
+.ta{width:100%;resize:none;font-family:var(--prompt-font,var(--prompt-sans));
+  font-size:var(--prompt-fs,15px);line-height:var(--lh-prompt);letter-spacing:.005em}
+.pos{flex:1 0 auto;min-height:160px;max-height:72vh}
 .pos[style*="height"]{flex-grow:0}
-.neg{flex:0 0 auto;min-height:56px;max-height:40vh}
+.neg{flex:0 0 auto;min-height:72px;max-height:40vh}
 .promptwrap > .ta{resize:vertical}
 .prompttools{display:flex;flex-wrap:wrap;gap:var(--sp1);flex:0 0 auto}
 .neghead{display:flex;align-items:center;gap:var(--sp2);flex:0 0 auto;flex-wrap:wrap;
   padding-top:var(--sp1);border-top:1px solid var(--border-subtle);margin-top:var(--sp1)}
-.neg-sum{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-group);font-size:var(--fs-11)}
+.neg-sum{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-group);font-size:var(--fs-hint)}
 .neg-sum.off{color:var(--warning)}
 .negmode{margin-inline-start:auto;display:flex;gap:2px}
 .negmode button.on{background:var(--bg-selected);color:var(--text-primary);border-color:var(--border-selected)}

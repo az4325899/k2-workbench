@@ -134,13 +134,13 @@ async function control(kind: 'pause' | 'resume' | 'stop' | 'interrupt') {
 </template>
 
 <style scoped>
-.foot{grid-column:1/-1;height:30px;display:flex;align-items:center;gap:10px;padding:0 12px;overflow:hidden;
-  background:var(--bg-surface);border-top:1px solid var(--border-subtle);font-size:var(--fs-11-5);color:var(--text-group);
-  white-space:nowrap}
-.bar{width:110px;flex:none;height:4px;background:var(--bg-input);border-radius:2px;overflow:hidden}
+.foot{grid-column:1/-1;height:var(--status-h,34px);display:flex;align-items:center;gap:var(--sp3);
+  padding:0 var(--sp3);overflow:hidden;background:var(--bg-surface);border-top:1px solid var(--border-subtle);
+  font-size:var(--fs-status);font-weight:500;color:var(--text-secondary);white-space:nowrap}
+.bar{width:132px;flex:none;height:6px;background:var(--bg-input);border-radius:3px;overflow:hidden}
 .bar i{display:block;height:100%;background:var(--text-secondary);transition:width 140ms var(--ease)}
 .bar.live i{background:var(--accent)}
-.k b{color:var(--text-primary);font-weight:600}
+.k{color:var(--text-secondary)}.k b{color:var(--text-primary);font-weight:600;font-size:var(--fs-value)}
 .k.now{min-width:0;overflow:hidden;text-overflow:ellipsis}
 .k.now b{max-width:22em;overflow:hidden;text-overflow:ellipsis;display:inline-block;vertical-align:bottom}
 .mode.running{color:var(--accent)}
@@ -148,8 +148,8 @@ async function control(kind: 'pause' | 'resume' | 'stop' | 'interrupt') {
 .state-error{color:var(--warning)}
 .ctl{display:flex;align-items:center;gap:2px;flex:none}
 .ctl button{display:inline-flex;align-items:center;gap:4px;padding:1px 7px}
-.foot button{padding:1px 8px;white-space:nowrap}
+.foot button{height:calc(26px * var(--ui-scale));padding:0 10px;font-size:var(--fs-card);white-space:nowrap}
 .danger{color:var(--danger)}
 .grow{flex:1}
-.dim{color:var(--text-group)}
+.dim{color:var(--text-group);font-weight:400}
 </style>

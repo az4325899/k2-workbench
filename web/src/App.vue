@@ -16,11 +16,17 @@ import SettingsPanel from './components/SettingsPanel.vue'
 import MatrixWorkspace from './workspaces/MatrixWorkspace.vue'
 import CommandPalette from './components/CommandPalette.vue'
 import Shortcuts from './components/Shortcuts.vue'
+import Seg from './components/Seg.vue'
 import { S, boot, pullState, say, loadScope, toast, dismissToast } from './stores/useApp'
 import { api } from './api'
 import { connectWS, setClientId } from './stores/useProgress'
-import { ref } from 'vue'
+import { ref, computed } from 'vue'
 const pal = ref(false)
+/* 右侧面板：生成配置 ↔ 作品详情。没有选中作品时详情不可用，回到配置。 */
+const inspMode = computed({
+  get: () => (S.detailId ? S.inspMode : 'config'),
+  set: v => { S.inspMode = (v === 'detail' && !S.detailId ? 'config' : v) as 'config' | 'detail' },
+})
 watch(() => S.ws, v => localStorage.setItem('ks_lastWs', v))
 watch(() => S.batch, v => { if (v) localStorage.setItem('ks_batch', String(v)) })
 
@@ -100,13 +106,13 @@ async function onDrop(e: DragEvent) {
 }
 
 
-/** 2K 屏默认给参数面板更多宽度；用户拖过之后以保存值为准 */
+/** 1080P 下参数面板给 360px；用户拖过之后以保存值为准 */
 function defaultRightW() {
   const vw = typeof window !== 'undefined' ? window.innerWidth : 1920
-  return Math.min(520, Math.max(320, Math.round(vw * 0.17)))
+  return Math.min(400, Math.max(340, Math.round(vw * 0.1875)))
 }
 const savedRightW = Number(localStorage.getItem('ks_rightW') || 0)
-const rightW = ref(savedRightW ? Math.min(560, Math.max(260, savedRightW)) : defaultRightW())
+const rightW = ref(savedRightW ? Math.min(560, Math.max(320, savedRightW)) : defaultRightW())
 
 function syncWidths() {
   document.documentElement.style.setProperty('--right-w', rightW.value + 'px')
@@ -115,7 +121,7 @@ function startDrag(e: PointerEvent) {
   const sx = e.clientX
   const base = rightW.value
   const move = (ev: PointerEvent) => {
-    rightW.value = Math.min(560, Math.max(260, base - (ev.clientX - sx)))
+    rightW.value = Math.min(560, Math.max(320, base - (ev.clientX - sx)))
     syncWidths()
   }
   const up = () => {
@@ -148,8 +154,13 @@ function startDrag(e: PointerEvent) {
     <MatrixWorkspace v-else-if="S.ws === 'matrix'" />
     <template v-if="S.ready && S.ws === 'work' && !S.zen">
       <div class="rz rz-r" @pointerdown="startDrag"></div>
-      <InspectorDetail v-if="S.inspMode === 'detail' && S.detailId" />
-      <Inspector v-else />
+      <section class="rightcol" aria-label="生成配置与作品详情">
+        <div class="rmode">
+          <Seg v-model="inspMode" :options="[{ v: 'config', t: '生成配置' }, { v: 'detail', t: '作品详情' }]" />
+        </div>
+        <InspectorDetail v-if="S.inspMode === 'detail' && S.detailId" />
+        <Inspector v-else />
+      </section>
     </template>
     <Inspector v-else-if="S.ready && S.ws === 'queue' && S.scope === 'task' && S.selTasks.size" task-repair />
     <StatusBar />
@@ -170,11 +181,18 @@ function startDrag(e: PointerEvent) {
 <style scoped>
 .startup{grid-column:2/-1;display:grid;align-content:center;justify-items:center;gap:10px;color:var(--text-secondary)}
 .shell{height:100vh;display:grid;
-  grid-template-columns:var(--nav-w,176px) minmax(0,1fr) var(--right-w,320px);
-  grid-template-rows:44px minmax(0,1fr) 30px}
-.shell.lora,.shell.queue,.shell.matrix,.shell.gallery,.shell.library{grid-template-columns:var(--nav-w,176px) minmax(0,1fr)}
-.shell.queue.task-inspector{grid-template-columns:var(--nav-w,176px) minmax(0,1fr) min(340px,30vw)}
-.shell.zen{grid-template-columns:var(--nav-w,176px) minmax(0,1fr)}
+  grid-template-columns:calc(var(--nav-w,152px) * var(--ui-scale)) minmax(0,1fr)
+    calc(var(--right-w,360px) * var(--ui-scale));
+  grid-template-rows:var(--top-h,46px) minmax(0,1fr) var(--status-h,34px)}
+.shell.lora,.shell.queue,.shell.matrix,.shell.gallery,.shell.library{grid-template-columns:calc(var(--nav-w,152px) * var(--ui-scale)) minmax(0,1fr)}
+.shell.queue.task-inspector{grid-template-columns:calc(var(--nav-w,152px) * var(--ui-scale)) minmax(0,1fr)
+    min(calc(360px * var(--ui-scale)),32vw)}
+.shell.zen{grid-template-columns:calc(var(--nav-w,152px) * var(--ui-scale)) minmax(0,1fr)}
+/* 右侧面板：顶部固定「生成配置 / 作品详情」切换，内容区独立滚动 */
+.rightcol{display:flex;flex-direction:column;min-height:0;min-width:0;
+  background:var(--bg-surface);border-left:1px solid var(--border-subtle)}
+.rightcol>.rmode{padding:var(--sp2);border-bottom:1px solid var(--border-subtle);flex:none}
+.rightcol>:not(.rmode){flex:1 1 auto;min-height:0;border-left:0}
 .toast{position:fixed;right:16px;bottom:42px;z-index:120;display:flex;align-items:center;gap:10px;
   max-width:min(560px,72vw);padding:8px 10px 8px 12px;background:var(--bg-elevated);
   border:1px solid var(--border-default);border-left:2px solid var(--accent);border-radius:6px;
@@ -187,8 +205,8 @@ function startDrag(e: PointerEvent) {
 .toast .tact:hover{background:var(--bg-hover)}
 .toast .tclose{padding:0 4px;background:transparent;border:0;box-shadow:none;color:var(--text-group);flex:none;font-size:var(--fs-13)}
 .toast .tclose:hover{color:var(--text-primary)}
-.rz{position:absolute;top:44px;bottom:30px;width:5px;cursor:col-resize;z-index:20}
-.rz:hover{background:rgba(210,245,120,.25)}
-.rz-l{left:calc(var(--nav-w,176px) + var(--left-w,196px) - 3px)}
-.rz-r{right:calc(var(--right-w,320px) - 3px)}
+.rz{position:absolute;top:var(--top-h,46px);bottom:var(--status-h,34px);width:7px;cursor:col-resize;z-index:20}
+.rz:hover{background:color-mix(in srgb,var(--accent) 30%,transparent)}
+.rz-l{left:calc((var(--nav-w,152px) + var(--left-w,400px)) * var(--ui-scale) - 4px)}
+.rz-r{right:calc(var(--right-w,360px) * var(--ui-scale) - 4px)}
 </style>

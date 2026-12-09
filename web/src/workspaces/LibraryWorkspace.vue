@@ -329,7 +329,7 @@ onMounted(async () => {
 .lh{display:flex;align-items:center;gap:10px;padding:6px 12px;background:var(--bg-surface);
   border-bottom:1px solid var(--border-subtle);flex:0 0 auto;flex-wrap:nowrap;overflow-x:auto;white-space:nowrap}
 .lh > *{flex-shrink:0}
-.ttl{font-size:var(--fs-12-5)}
+.ttl{font-size:var(--fs-page);font-weight:600;letter-spacing:-.015em;color:var(--text-primary)}
 .segv{display:flex;gap:2px;background:var(--bg-input);padding:2px;border-radius:var(--r-sm);
   border:1px solid var(--border-default)}
 .segv button{border:0;background:transparent;padding:3px 9px;box-shadow:none;color:var(--text-group);font-size:var(--fs-11-5)}

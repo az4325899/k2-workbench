@@ -13,7 +13,7 @@ const items = [
   { k: 'queue', n: 'queue', t: '任务中心' },
 ]
 const open = ref(localStorage.getItem('ks_navOpen') === '1')
-const width = ref(Number(localStorage.getItem('ks_navW') || 176))
+const width = ref(Number(localStorage.getItem('ks_navW') || 152))
 
 const w = computed(() => (open.value ? width.value : 54))
 
@@ -32,7 +32,7 @@ function drag(e: PointerEvent) {
   const sx = e.clientX
   const base = width.value
   const move = (ev: PointerEvent) => {
-    width.value = Math.min(240, Math.max(150, base + (ev.clientX - sx)))
+    width.value = Math.min(240, Math.max(144, base + (ev.clientX - sx)))
     open.value = true
     apply()
   }
@@ -47,7 +47,7 @@ function go(k: string) {
 </script>
 
 <template>
-  <nav class="rail" :class="{ open }" :style="{ width: w + 'px' }">
+  <nav class="rail" :class="{ open }" :style="{ width: `calc(${w}px * var(--ui-scale, 1))` }">
     <button class="tgl" :title="open ? '折叠导航' : '展开导航'" @click="toggle">
       <Icon :n="open ? 'list' : 'grid'" :s="16" />
       <span v-if="open" class="txt">折叠</span>
@@ -73,15 +73,17 @@ function go(k: string) {
 
 <style scoped>
 .rail{grid-row:2;background:var(--bg-app);border-right:1px solid var(--border-subtle);
-  display:flex;flex-direction:column;padding:6px 6px 8px;gap:2px;position:relative;transition:width 120ms var(--ease)}
-button{display:flex;align-items:center;gap:10px;height:36px;padding:0 9px;border:0;background:transparent;
-  color:var(--text-group);box-shadow:none;border-radius:var(--r-sm);white-space:nowrap;overflow:hidden}
-button:hover{background:var(--bg-hover);color:var(--text-secondary)}
-button.on{background:var(--bg-selected);color:var(--text-primary);box-shadow:0 0 0 1px var(--border-selected) inset}
-.tgl{color:var(--text-group);font-size:var(--fs-11-5)}
-.txt{font-size:var(--fs-12-5);overflow:hidden;text-overflow:ellipsis}
-.items{display:flex;flex-direction:column;gap:2px;flex:1;margin-top:4px}
-.bottom{display:flex;flex-direction:column;border-top:1px solid var(--border-subtle);padding-top:6px}
-.resizer{position:absolute;top:0;right:-2px;bottom:0;width:4px;cursor:col-resize}
-.resizer:hover{background:rgba(210,245,120,.2)}
+  display:flex;flex-direction:column;padding:var(--sp2) 6px;gap:2px;position:relative;transition:width 120ms var(--ease)}
+button{display:flex;align-items:center;gap:10px;height:calc(40px * var(--ui-scale) * var(--density));padding:0 10px;
+  border:0;background:transparent;color:var(--text-secondary);border-radius:var(--r-sm);
+  white-space:nowrap;overflow:hidden;font-size:var(--fs-nav);font-weight:500;justify-content:flex-start}
+button:hover{background:var(--bg-hover);color:var(--text-primary)}
+button.on{background:var(--bg-selected);color:var(--text-primary);box-shadow:inset 0 0 0 1px var(--border-selected);
+  font-weight:600}
+.tgl{color:var(--text-group);font-size:var(--fs-card);font-weight:400}
+.txt{font-size:var(--fs-nav);overflow:hidden;text-overflow:ellipsis}
+.items{display:flex;flex-direction:column;gap:2px;flex:1;margin-top:var(--sp2)}
+.bottom{display:flex;flex-direction:column;border-top:1px solid var(--border-subtle);padding-top:var(--sp2)}
+.resizer{position:absolute;top:0;right:-3px;bottom:0;width:6px;cursor:col-resize}
+.resizer:hover{background:color-mix(in srgb, var(--accent) 30%, transparent)}
 </style>
