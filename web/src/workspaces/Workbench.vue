@@ -19,7 +19,7 @@ const savedLeftW = Number(localStorage.getItem('ks_wb_leftW') || 0)
 const leftW = ref(savedLeftW ? Math.min(460, Math.max(320, savedLeftW)) : 360)
 const zen = ref(false)
 
-const images = computed(() => S.images.slice(0, 200))
+const images = computed(() => S.images.slice(0, 60))
 const running = computed(() => ['running', 'paused', 'stopping', 'draining'].includes(queueMode.value))
 const runningTask = computed(() => {
   if (!running.value) return null
@@ -66,6 +66,11 @@ function toggleMax() {
 
 /* ---------------- 画布动作（全部显式触发） ---------------- */
 function gotoQueue(filter: string) { openBatchTasks(S.batch, filter) }
+function openGallery() {
+  S.galleryFocus = 0
+  S.galleryFocusViewer = false
+  S.ws = 'gallery'
+}
 const reuseBusy = ref(false)
 const reusableParams = [
   'unet', 'clip', 'clipType', 'vae', 'steps', 'cfg', 'sampler', 'scheduler', 'denoise',
@@ -265,9 +270,9 @@ function focusPrompt() {
         <div class="lresize" role="separator" aria-orientation="vertical" aria-label="调整创作输入区宽度"
              title="拖动调整宽度" @pointerdown="dragLeft"></div>
       </aside>
-      <CanvasStage :images="images" :total="S.images.length" :live="live" :selected-id="selectedId"
+      <CanvasStage :images="images" :total="S.imgTotal || S.images.length" :live="live" :selected-id="selectedId"
                    :maximized="zen" :loading="S.resultsLoading" :error="S.resultsError"
-                   @select="onSelect" @action="onAction" @refresh="refresh"
+                   @select="onSelect" @action="onAction" @gallery="openGallery" @refresh="refresh"
                    @toggle-max="toggleMax" @focus-prompt="focusPrompt" />
     </div>
 

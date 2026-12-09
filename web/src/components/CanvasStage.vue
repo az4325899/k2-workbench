@@ -18,6 +18,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'select', id: number): void
   (e: 'action', key: string, id: number): void
+  (e: 'gallery'): void
   (e: 'toggle-max'): void
   (e: 'focus-prompt'): void
   (e: 'refresh'): void
@@ -121,8 +122,8 @@ const actions = [
   <section class="stage" aria-label="中央图像画布">
     <div class="bar">
       <b class="ttl">本批结果</b>
-      <span class="mono dim">{{ total }} 张</span>
-      <span v-if="cur" class="mono dim loaded">{{ index + 1 }} / {{ images.length }} 已加载</span>
+      <span class="mono dim">共 {{ total }} 张</span>
+      <span v-if="cur" class="mono dim loaded">显示最近 {{ images.length }} 张</span>
       <div class="grow"></div>
       <div class="navg" role="group" aria-label="图片导航">
         <button class="ghost" aria-label="上一张" title="上一张（←）" :disabled="images.length < 2" @click="go(-1)">
@@ -142,6 +143,9 @@ const actions = [
       </div>
       <button class="ghost" :aria-pressed="maximized" title="最大化中央画布（隐藏左右面板）" @click="emit('toggle-max')">
         <Icon :n="maximized ? 'list' : 'grid'" :s="15" />{{ maximized ? '退出最大化' : '最大化' }}
+      </button>
+      <button class="ghost" title="在作品画廊查看本批全部作品" @click="emit('gallery')">
+        <Icon n="image" :s="15" />全部作品
       </button>
       <button class="ghost" title="重新读取本批结果" @click="emit('refresh')">
         <Icon n="layers" :s="15" />刷新

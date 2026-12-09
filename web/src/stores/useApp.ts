@@ -139,6 +139,8 @@ export async function selectBatch(id: number) {
   S.batch = id
   S.tasks = []
   S.images = []
+  S.imgTotal = 0
+  S.imgLoaded = 0
   S.scopeData = null
   S.selTasks.clear()
   if (S.scope === 'task') S.scope = 'batch'
@@ -154,10 +156,15 @@ export async function refresh() {
   try {
     // 列表只需要状态与名称：brief 不带提示词和快照，避免每次轮询搬运几十 MB
     // 工作台只要卡片摘要：完整快照在复用动作时按单张补取，轮询不再搬整批 snapshot
-    const [tasks, images] = await Promise.all([api.tasks(batch, true), api.images(batch, { scope: S.viewScope, compact: 1 })])
+    // 工作台只保留最近 60 张用于画布/缩略图条；全量作品交给作品画廊
+    const [tasks, images] = await Promise.all([
+      api.tasks(batch, true), api.images(batch, { scope: S.viewScope, compact: 1, limit: 60 }),
+    ])
     if (request === refreshRequest && batch === S.batch) {
       S.tasks = tasks.items
       S.images = images.items
+      S.imgTotal = images.total
+      S.imgLoaded = images.items.length
     }
   } catch (error) {
     if (request === refreshRequest && batch === S.batch) S.resultsError = (error as Error).message
