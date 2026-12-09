@@ -6,9 +6,25 @@ import { S, pullState, say, openBatchTasks } from '../stores/useApp'
 import { api } from '../api'
 import { P } from '../stores/useProgress'
 
+/** 正在生成的是另一个批次时，底部计数切到那个批次，避免显示已完成批次的 100% */
+const cross = computed(() => {
+  const id = Number((S.stat as any).run_batch || 0)
+  const counts = (S.stat as any).run_counts
+  if (!id || id === S.batch || !counts) return null
+  const n = (k: string) => Number(counts[k] || 0)
+  const done = n('completed')
+  const fail = n('failed') + n('interrupted')
+  const pending = n('pending') + n('draft')
+  const running = n('running') + n('submitted') + n('saving') + n('submitting')
+  return { id, done, fail, pending, running, total: done + fail + pending + running }
+})
+const scope = computed(() => cross.value
+  ? { done: cross.value.done, fail: cross.value.fail, pending: cross.value.pending, running: cross.value.running, total: cross.value.total }
+  : { done: S.stat.done || 0, fail: S.stat.fail || 0, pending: S.stat.pending || 0,
+      running: S.stat.running || 0, total: S.stat.total || 0 })
 const pct = computed(() => {
-  const t = S.stat.total || 0
-  return t ? Math.round((S.stat.done + S.stat.fail) / t * 100) : 0
+  const t = scope.value.total || 0
+  return t ? Math.round((scope.value.done + scope.value.fail) / t * 100) : 0
 })
 const mode = computed(() => String(S.stat.mode || 'idle'))
 const modeTxt = computed(() => ({ idle: '空闲', running: '运行中', paused: '已暂停', stopping: '收尾中', draining: '收尾中' } as Record<string, string>)[mode.value] || '—')
@@ -83,17 +99,18 @@ async function control(kind: 'pause' | 'resume' | 'stop' | 'interrupt') {
     <span v-if="S.stateError" class="state-error" role="status" :title="S.stateError">状态更新失败 · {{ lastUpdate ? `数据截至 ${lastUpdate}` : '暂无数据' }}</span>
     <span class="k mode mono" :class="mode" :title="'队列模式'">{{ modeTxt }}</span>
     <span v-if="currentTask" class="k now" :title="currentTask">当前 <b>{{ currentTask }}</b>
+      <span v-if="cross" class="mono dim"> · 批次 #{{ cross.id }}</span>
       <span v-if="stageTxt" class="mono dim"> · {{ stageTxt }}</span>
       <span v-if="stepTxt" class="mono dim"> STEP {{ stepTxt }}</span>
     </span>
     <div class="bar" :class="{ live: live && !S.stateError }"><i :style="{ width: pct + '%' }"></i></div>
-    <span class="mono dim">{{ pct }}%</span>
-    <span class="k">完成 <b>{{ S.stat.done || 0 }}</b></span>
-    <span class="k">等待 <b>{{ S.stat.pending || 0 }}</b></span>
-    <span class="k">运行 <b>{{ S.stat.running || 0 }}</b></span>
-    <span class="k">失败 <b>{{ S.stat.fail || 0 }}</b></span>
-    <span class="k mono dim">用时 {{ fmt(S.stat.elapsed) }}</span>
-    <span class="k mono dim">剩余 {{ S.stat.eta ? fmt(S.stat.eta) : '—' }}</span>
+    <span class="mono dim" :title="cross ? `批次 #${cross.id} 的进度` : '当前工作台批次进度'">{{ pct }}%</span>
+    <span class="k">完成 <b>{{ scope.done }}</b></span>
+    <span class="k">等待 <b>{{ scope.pending }}</b></span>
+    <span class="k">运行 <b>{{ scope.running }}</b></span>
+    <span class="k">失败 <b>{{ scope.fail }}</b></span>
+    <span class="k mono dim">用时 {{ cross ? '—' : fmt(S.stat.elapsed) }}</span>
+    <span class="k mono dim">剩余 {{ !cross && S.stat.eta ? fmt(S.stat.eta) : '—' }}</span>
     <div class="grow"></div>
     <div class="ctl" role="group" aria-label="队列控制">
       <button v-if="mode === 'running'" class="ghost" :disabled="busy || !!S.stateError"

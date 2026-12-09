@@ -190,9 +190,21 @@ export async function refresh() {
 export function pullState(): Promise<boolean> {
   const batch = S.batch
   if (stateRequest?.batch === batch) return stateRequest.result
-  const result = api.state(batch).then(state => {
+  const result = api.state(batch).then(async state => {
     if (stateRequest?.result !== result || batch !== S.batch) return false
-    S.stat = state
+    // 正在生成别的批次时补一次那个批次的状态：状态栏要显示真实进度，
+    // 而不是当前工作台批次的 100%（新后端直接带 run_counts，这里兼容旧后端）
+    const runBatch = Number(state.run_batch || state.current_batch || 0)
+    let merged: any = state
+    if (runBatch && runBatch !== batch) {
+      let counts = state.run_counts
+      if (!counts) {
+        try { counts = (await api.state(runBatch)).counts || {} } catch { counts = {} }
+      }
+      merged = { ...state, run_batch: runBatch, run_counts: counts }
+    }
+    if (stateRequest?.result !== result || batch !== S.batch) return false
+    S.stat = merged
     expectPrompt(state.prompt_id || '')
     S.stateUpdatedAt = Date.now()
     S.stateError = ''

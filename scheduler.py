@@ -92,8 +92,18 @@ class Scheduler:
                 row = core.DB.q("SELECT prompt_id,batch_id FROM tasks WHERE id=?", (current,), one=True)
         except Exception:
             pass
+        run_batch = (row or {}).get("batch_id") or 0
+        # 正在生成的是另一个批次时，把那个批次的计数一并带上：
+        # 否则状态栏会显示当前工作台批次的 100%，看起来像卡住不动
+        run_counts = {}
+        if run_batch and run_batch != (batch_id or 0):
+            try:
+                run_counts = {r["status"]: r["n"] for r in core.DB.q(
+                    "SELECT status, COUNT(*) n FROM tasks WHERE batch_id=? GROUP BY status", (run_batch,))}
+            except Exception:
+                run_counts = {}
         return {"mode": self.mode, "batch": self.running_batch, "counts": cnt, "total": total,
-                "current_batch": (row or {}).get("batch_id") or 0,
+                "current_batch": run_batch, "run_batch": run_batch, "run_counts": run_counts,
                 "switch_pending": bool(self.switch_to), "switch_ids": list(self.switch_to or []),
                 "scope_ids": sorted(set(self.scope_ids or []) | self.appended_ids),
                 "prompt_id": (row or {}).get("prompt_id") or "",

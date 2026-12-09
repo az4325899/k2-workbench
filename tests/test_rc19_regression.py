@@ -340,3 +340,22 @@ def test_workbench_tasks_brief_has_no_snapshot_or_prompt(env):
     assert "snapshot" not in brief and "prompt" not in brief
     assert {"id", "name", "status"} <= set(brief)
     assert "prompt" in full
+
+
+def test_status_reports_running_batch_counts(env, monkeypatch):
+    """正在跑别的批次时，状态栏要拿到那个批次的计数，否则会显示当前批次的 100%。"""
+    db, _loras, root = env
+    monkeypatch.setattr(core, "comfy_probe", lambda *a, **k: (_ for _ in ()).throw(OSError("offline")))
+    bid_a, _iid, _p = _seed_image(db, root, "A")           # 已完成 1 条
+    bid_b = db.x("INSERT INTO batches(project_id,name,created_at,updated_at) VALUES(1,'B',0,0)")
+    tid = db.x("INSERT INTO tasks(batch_id,idx,name,prompt,status,created_at)"
+               " VALUES(?,0,'t','p','running',0)", (bid_b,))
+    db.x("INSERT INTO tasks(batch_id,idx,name,prompt,status,created_at) VALUES(?,1,'t','p','pending',0)", (bid_b,))
+    sch = core.Scheduler()
+    sch.current_task = tid
+    st = sch.stats(bid_a)
+    assert st["run_batch"] == bid_b
+    assert st["run_counts"]["running"] == 1 and st["run_counts"]["pending"] == 1
+    assert st["counts"].get("completed") == 1, "请求批次的计数不能被替换"
+    same = sch.stats(bid_b)
+    assert same["run_batch"] == bid_b and same["run_counts"] == {}, "同一批次不必重复统计"

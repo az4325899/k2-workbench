@@ -72,6 +72,8 @@ export type Stat = {
   counts?: Record<string, number>
   vram: { total?: number; free?: number }; comfy: boolean; current: number
   prompt_id?: string; client_id?: string; batch?: number; current_batch?: number
+  /** 正在生成的批次与它的计数：跨批次运行时状态栏用它，而不是当前工作台批次 */
+  run_batch?: number; run_counts?: Record<string, number>
 }
 export type Boot = {
   batches: Batch[]; settings: Settings; notes: Record<string, any>; lib: string[]
