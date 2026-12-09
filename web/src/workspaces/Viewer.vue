@@ -28,7 +28,7 @@ async function delCur() {
   if (!im) return
   if (!confirm('把这张作品移入回收站？（可在画布工具栏「撤销删除」恢复）')) return
   try {
-    await api.deleteImages([im.id], 'trash')
+    await api.deleteImages([im.id], 'trash', im.batch_id)
     emit('close')
   } catch (e: any) { alert('删除失败：' + e.message) }
 }

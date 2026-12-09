@@ -226,6 +226,26 @@ def _sync_note(aid: int):
         print("[note-sync]", e, flush=True)
 
 
+def _check_safetensors(path: str, size: int) -> None:
+    """无官方 SHA256 时校验头部和连续的数据区，避免将错误页当模型安装。"""
+    try:
+        with open(path, "rb") as file:
+            header_size = int.from_bytes(file.read(8), "little")
+            if not 2 <= header_size <= min(size - 8, 100_000_000):
+                raise ValueError
+            header = json.loads(file.read(header_size))
+        ranges = sorted(tuple(tensor["data_offsets"]) for name, tensor in header.items() if name != "__metadata__")
+        end = 0
+        for start, stop in ranges:
+            if type(start) is not int or type(stop) is not int or start != end or stop < start:
+                raise ValueError
+            end = stop
+        if not ranges or end != size - 8 - header_size:
+            raise ValueError
+    except (ValueError, TypeError, AttributeError, KeyError) as exc:
+        raise ValueError("safetensors 文件格式不完整或无效") from exc
+
+
 def sha256_file(path: str) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -600,10 +620,12 @@ class Downloads:
 
     def _stop_thread(self, did: int, wait: float = 2.0):
         """让旧线程立刻退场，避免它把新状态覆盖回 paused/cancelled。"""
-        self.flag.setdefault(did, {})["cancel"] = True
+        self.flag.setdefault(did, {})["stop"] = True
         t = self.threads.get(did)
         if t and t.is_alive():
             t.join(timeout=wait)
+            if t.is_alive():
+                raise ValueError("仍在关闭上次下载，请稍后重试")
         self.gen[did] = self.gen.get(did, 0) + 1
 
     def resume(self, did: int):
@@ -616,11 +638,14 @@ class Downloads:
         return self.get(did)
 
     def cancel(self, did: int):
-        self.flag.setdefault(did, {})["cancel"] = True
-        d = self.get(did)
-        if d and d["status"] not in ("downloading",):
-            self._patch(did, status="cancelled")
-            _rm_part(d)
+        with self.lock:
+            d = self.get(did)
+            if not d or d["status"] in ("done", "installing"):
+                return d
+            self.flag.setdefault(did, {})["cancel"] = True
+            if d["status"] != "downloading":
+                _rm_part(d)
+                self._patch(did, status="cancelled", downloaded=0, speed=0)
         return self.get(did)
 
     def retry(self, did: int):
@@ -637,15 +662,14 @@ class Downloads:
     def _run(self, did: int, gen: int = 0):
         def stale() -> bool:
             return self.gen.get(did, 0) != gen
-        d = self.get(did)
-        if not d:
-            return
-        if d["status"] in ("done", "cancelled"):
-            return
+        with self.lock:
+            d = self.get(did)
+            if not d or d["status"] in ("done", "cancelled") or stale():
+                return
+            self._patch(did, status="downloading", started_at=d.get("started_at") or int(time.time()))
         part = os.path.join(d["dest_dir"], "." + d["filename"] + PART_SUFFIX)
-        os.makedirs(d["dest_dir"], exist_ok=True)
-        self._patch(did, status="downloading", started_at=d.get("started_at") or int(time.time()))
         try:
+            os.makedirs(d["dest_dir"], exist_ok=True)
             have = os.path.getsize(part) if os.path.isfile(part) else 0
             if d["size"] and have > d["size"]:
                 os.remove(part)
@@ -665,9 +689,13 @@ class Downloads:
                 proxies = {"http": proxy, "https": proxy} if proxy else {}
                 session = requests.Session()
                 session.trust_env = False
-                resp = session.get(d["url"], headers=headers, stream=True, timeout=(20, 60),
-                                   proxies=proxies, allow_redirects=True)
-                resp.raise_for_status()
+                try:
+                    resp = session.get(d["url"], headers=headers, stream=True, timeout=(20, 60),
+                                       proxies=proxies, allow_redirects=True)
+                    resp.raise_for_status()
+                except Exception:
+                    session.close()
+                    raise
                 stream = resp.raw
                 status = resp.status_code
                 resp_headers = resp.headers
@@ -681,8 +709,15 @@ class Downloads:
                 resp_headers = r.headers
                 close_stream = getattr(r, "close", None) or (lambda: r.__exit__(None, None, None))
             try:
-                ranged = (status == 206)
-                total = int(resp_headers.get("Content-Length") or 0) + (have if ranged else 0) or d["size"]
+                ranged = status == 206
+                length = int(resp_headers.get("Content-Length") or 0)
+                exact_size = length + (have if ranged else 0) if length else 0
+                if ranged and resp_headers.get("Content-Range"):
+                    match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", resp_headers["Content-Range"])
+                    if not match or int(match[1]) != have or int(match[2]) + 1 != int(match[3]):
+                        raise ValueError("下载返回了错误的续传区间")
+                    exact_size = int(match[3])
+                total = exact_size or d["size"]
                 if have and not ranged:
                     have = 0       # 服务端不支持 Range → 从头下载，并提示
                     self._patch(did, note="服务器不支持断点续传，已从头下载")
@@ -692,17 +727,11 @@ class Downloads:
                 win_start, win_bytes = time.time(), 0
                 with open(part, mode) as f:
                     while True:
-                        if stale():
-                            return
                         cur = self.flag.get(did, {})
-                        if cur.get("cancel"):
-                            self._patch(did, status="cancelled", speed=0)
-                            _rm_part({"dest_dir": d["dest_dir"], "filename": d["filename"]})
+                        if stale() or cur.get("stop"):
                             return
-                        if cur.get("pause"):
-                            if not stale():
-                                self._patch(did, status="paused", downloaded=got, speed=0)
-                            return
+                        if cur.get("cancel") or cur.get("pause"):
+                            break
                         chunk = stream.read(CHUNK)
                         if not chunk:
                             break
@@ -724,33 +753,54 @@ class Downloads:
                     close_stream()
                 except Exception:
                     pass
-            if stale():
+            if stale() or self.flag.get(did, {}).get("stop"):
+                return
+            if self._finish_control(did, d, got):
                 return
             size = os.path.getsize(part)
-            if d["size"] and size < d["size"] * 0.98:
-                raise ValueError(f"文件不完整：{size} / {d['size']}")
-            # 校验
-            sha = ""
+            if (exact_size and size != exact_size) or (d["size"] and size < d["size"] * 0.98):
+                raise ValueError(f"文件不完整：{size} / {exact_size or d['size']}")
             want = (d.get("sha256") or "").upper()
-            if want:
-                sha = sha256_file(part)
-                if sha != want:
-                    os.remove(part)
-                    raise ValueError("SHA256 校验失败（文件损坏或被替换），已删除临时文件")
-            # 原子安装
-            dst = self._install(part, d)
-            # 先登记 + 拉样图，再标 done，避免前端看到「已完成」时资料还没落库
-            self._patch(did, status="installing", downloaded=size, size=size,
-                        sha256=sha or want, filename=os.path.basename(dst), speed=0)
-            self._register(d, dst, sha or want)
+            if not want:
+                try:
+                    _check_safetensors(part, size)
+                except ValueError:
+                    _rm_part(d)
+                    raise
+            sha = sha256_file(part)
+            if want and sha != want:
+                _rm_part(d)
+                raise ValueError("SHA256 校验失败（文件损坏或被替换），已删除临时文件")
+            with self.lock:
+                if stale() or self.flag.get(did, {}).get("stop") or self._finish_control(did, d, size):
+                    return
+                dst = self._install(part, {**d, "sha256": sha})
+                self._patch(did, status="installing", downloaded=size, size=size,
+                            sha256=sha, filename=os.path.basename(dst), speed=0)
+            self._register(d, dst, sha)
             core.lora_lib(force=True)
             self._patch(did, status="done", finished_at=int(time.time()))
         except Exception as e:
-            if stale():
-                return
-            msg = f"{type(e).__name__}: {e}"[:300]
-            self._patch(did, status="failed", error=msg, speed=0)
+            with self.lock:
+                cur = self.flag.get(did, {})
+                if stale() or cur.get("stop"):
+                    return
+                if cur.get("cancel") and self._finish_control(did, d, 0):
+                    return
+                msg = f"{type(e).__name__}: {e}"[:300]
+                self._patch(did, status="failed", error=msg, speed=0)
             print("[download]", did, msg, flush=True)
+
+    def _finish_control(self, did: int, record: dict, downloaded: int) -> bool:
+        flags = self.flag.get(did, {})
+        if flags.get("cancel"):
+            _rm_part(record)
+            self._patch(did, status="cancelled", downloaded=0, speed=0)
+        elif flags.get("pause"):
+            self._patch(did, status="paused", downloaded=downloaded, speed=0)
+        else:
+            return False
+        return True
 
     def _install(self, part: str, d: dict) -> str:
         name = os.path.basename(d["filename"])

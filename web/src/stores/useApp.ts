@@ -139,6 +139,7 @@ export function openBatchTasks(batch: number, filter = 'all') {
 }
 
 let refreshRequest = 0
+let resultsRequest: AbortController | undefined
 let stateRequest: { batch: number; result: Promise<boolean> } | undefined
 let scopeRequest = 0
 
@@ -158,15 +159,16 @@ export async function selectBatch(id: number) {
 export async function refresh() {
   const request = ++refreshRequest
   const batch = S.batch
+  resultsRequest?.abort()
+  const controller = new AbortController()
+  resultsRequest = controller
   S.resultsError = ''
   S.resultsLoading = !!batch
   if (!batch) { await pullState(); return }
   try {
-    // 列表只需要状态与名称：brief 不带提示词和快照，避免每次轮询搬运几十 MB
-    // 工作台只要卡片摘要：完整快照在复用动作时按单张补取，轮询不再搬整批 snapshot
-    // 工作台只保留最近 60 张用于画布/缩略图条；全量作品交给作品画廊
     const [tasks, images] = await Promise.all([
-      api.tasks(batch, true), api.images(batch, { scope: S.viewScope, compact: 1, limit: 60 }),
+      api.tasks(batch, true, true, controller.signal),
+      api.images(batch, { scope: S.viewScope, compact: 1, limit: 60 }, controller.signal),
     ])
     if (request === refreshRequest && batch === S.batch) {
       S.tasks = tasks.items
@@ -177,7 +179,10 @@ export async function refresh() {
   } catch (error) {
     if (request === refreshRequest && batch === S.batch) S.resultsError = (error as Error).message
   } finally {
-    if (request === refreshRequest) S.resultsLoading = false
+    if (request === refreshRequest) {
+      S.resultsLoading = false
+      resultsRequest = undefined
+    }
   }
   if (request === refreshRequest) await pullState()
 }

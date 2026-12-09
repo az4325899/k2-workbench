@@ -247,21 +247,22 @@ watch(() => S.images, list => {
   if (selectedId.value && !list.some(im => im.id === selectedId.value)) selectedId.value = 0
 })
 let tick: number | undefined
-let settle: number[] = []
-function settleRefresh() {
-  settle.forEach(window.clearTimeout)
-  settle = [300, 900, 2200, 4000].map(ms => window.setTimeout(refresh, ms))
+let refreshLater: number | undefined
+let refreshPending = false
+function scheduleRefresh() {
+  if (!S.ready || !S.batch || document.hidden) return
+  if (S.resultsLoading) { refreshPending = true; return }
+  if (refreshLater !== undefined) return
+  refreshLater = window.setTimeout(() => {
+    refreshLater = undefined
+    if (document.hidden || S.resultsLoading) { refreshPending = true; return }
+    refreshPending = false
+    void refresh()
+  }, 180)
 }
-watch(() => S.stat.mode, m => {
-  if (['running', 'paused', 'draining', 'stopping'].includes(String(m))) {
-    if (!tick) tick = window.setInterval(refresh, 2500)
-  } else {
-    if (tick) { clearInterval(tick); tick = undefined }
-    settleRefresh()
-  }
-}, { immediate: true })
-watch(() => S.stat.done, (n, prev) => { if (n !== prev) refresh() })
-function onVisible() { if (document.visibilityState === 'visible') refresh() }
+watch(() => JSON.stringify(S.stat.counts || {}), scheduleRefresh)
+watch(() => S.resultsLoading, loading => { if (!loading && refreshPending) scheduleRefresh() })
+function onVisible() { if (!document.hidden) scheduleRefresh() }
 
 onMounted(() => {
   loadDraft(S.batch)
@@ -269,7 +270,8 @@ onMounted(() => {
   window.addEventListener('ks:wb-focus', focusPrompt as any)
   document.addEventListener('visibilitychange', onVisible)
   window.addEventListener('pagehide', flushDraft)
-  refresh()
+  tick = window.setInterval(scheduleRefresh, 30000)
+  if (Date.now() - S.stateUpdatedAt > 4000) scheduleRefresh()
 })
 onUnmounted(() => {
   batchRevision++
@@ -278,9 +280,8 @@ onUnmounted(() => {
   window.removeEventListener('ks:restore-creation', restoreCreation)
   window.removeEventListener('ks:wb-focus', focusPrompt as any)
   document.removeEventListener('visibilitychange', onVisible)
-  if (tick) clearInterval(tick)
-  settle.forEach(window.clearTimeout)
-  settle = []
+  window.clearInterval(tick)
+  window.clearTimeout(refreshLater)
   S.zen = false
 })
 function focusPrompt() {

@@ -305,7 +305,10 @@ class DBH:
                           (now(), now()))
             # 索引要在补列之后建
             for sql in ("CREATE INDEX IF NOT EXISTS idx_images_rating ON images(rating, id)",
-                        "CREATE INDEX IF NOT EXISTS idx_images_scope ON images(batch_id, id DESC)"):
+                        "CREATE INDEX IF NOT EXISTS idx_images_scope ON images(batch_id, id DESC)",
+                        "CREATE INDEX IF NOT EXISTS idx_tasks_batch_status ON tasks(batch_id, status)",
+                        "CREATE INDEX IF NOT EXISTS idx_images_path ON images(path)",
+                        "CREATE INDEX IF NOT EXISTS idx_images_thumb ON images(thumb)"):
                 try:
                     c.execute(sql)
                 except Exception as e:
@@ -754,6 +757,26 @@ def comfy_alive() -> bool:
         return True
     except Exception:
         return False
+
+
+_PROBE_CACHE = {"at": 0.0, "stats": None, "err": None}
+_PROBE_TTL = 2.0        # 多个页面/客户端同时轮询时，2 秒内复用同一次探测
+
+
+def comfy_system_stats(timeout: float = 3) -> dict:
+    """带短时缓存的 /system_stats：状态栏每 3 秒轮询，不必每次真的打一次 ComfyUI。"""
+    now = time.time()
+    if _PROBE_CACHE["stats"] is not None and now - _PROBE_CACHE["at"] < _PROBE_TTL:
+        return _PROBE_CACHE["stats"]
+    if _PROBE_CACHE["err"] is not None and now - _PROBE_CACHE["at"] < _PROBE_TTL:
+        raise _PROBE_CACHE["err"]
+    try:
+        stats = comfy_probe("/system_stats", timeout=timeout)
+    except Exception as exc:
+        _PROBE_CACHE.update(at=now, stats=None, err=exc)
+        raise
+    _PROBE_CACHE.update(at=now, stats=stats, err=None)
+    return stats
 
 
 # ------------------------------------------------------------------ ComfyUI 启动器

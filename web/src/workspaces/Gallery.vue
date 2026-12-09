@@ -95,6 +95,7 @@ const PAGE = 30
 const PRELOAD_MARGIN = 640
 const moreEl = ref<HTMLElement | null>(null)
 let revision = 0
+let pageRequest = new AbortController()
 let facetsRevision = 0
 let locateRevision = 0
 let offset = 0
@@ -123,14 +124,17 @@ async function pollTotal() {
   const request = revision
   polling = true
   try {
-    const r = await api.images(f.batch, { ...query(0), limit: 1 })
+    const r = await api.images(f.batch, { ...query(0), limit: 1 }, pageRequest.signal)
     if (request !== revision) return
     pendingTotal = r.total !== total.value || offset > pageRows.value.length ? r.total : undefined
     scheduleAutoReload()
   } catch { /* 下次轮询会重新核对总数 */ }
   finally { polling = false }
 }
-onUnmounted(() => clearTimeout(autoTimer))
+onUnmounted(() => {
+  clearTimeout(autoTimer)
+  pageRequest.abort()
+})
 onUnmounted(() => window.clearInterval(pollTimer))
 
 function emptyFacets() { return { models: [], sources: [], ratios: [], tags: [] } }
@@ -154,13 +158,15 @@ function query(offset: number) {
     ...(f.ratio ? { ratio: f.ratio } : {}), ...(f.source ? { source: f.source } : {}),
     ...(f.tag ? { tag: f.tag } : {}), ...(d ? { date_from: d } : {}),
     ...(sort.value ? { sort: sort.value } : {}),
-    scope: f.batch ? 'batch' : 'all', limit: PAGE, offset,
+    scope: f.batch ? 'batch' : 'all', compact: 2, limit: PAGE, offset,
   } as any
 }
 
 function clearSelection() { sel.clear(); lastPick.value = 0 }
 function prepareReload() {
   revision++
+  pageRequest.abort()
+  pageRequest = new AbortController()
   pendingTotal = undefined
   loading.value = true
   loadingMore.value = false
@@ -177,7 +183,7 @@ function prepareReload() {
 }
 
 async function appendPage(request: number) {
-  const r = await api.images(f.batch, query(offset))
+  const r = await api.images(f.batch, query(offset), pageRequest.signal)
   if (request !== revision) return
   const currentId = rows.value[focus.value]?.id ?? locateId.value
   const seen = new Set(pageRows.value.map(x => x.id))
@@ -192,15 +198,31 @@ async function appendPage(request: number) {
 async function refreshLoaded() {
   if (pendingTotal === undefined || loading.value || loadingMore.value || viewerIdx.value >= 0) return
   const request = revision
-  const wanted = Math.max(PAGE, offset + Math.max(0, pendingTotal - total.value))
+  const expectedTotal = pendingTotal
+  const delta = expectedTotal - total.value
+  const wanted = Math.max(PAGE, offset + Math.max(0, delta))
   pendingTotal = undefined
   autoLoading.value = true
   try {
+    const first = pageRows.value[0]
+    if (!sort.value && first && offset === pageRows.value.length && delta > 0 && delta <= PAGE) {
+      const added = await api.images(f.batch, { ...query(0), after_id: first.id }, pageRequest.signal)
+      if (request !== revision) return
+      if (viewerIdx.value >= 0) { pendingTotal = expectedTotal; return }
+      if (added.total === delta && added.items.length === delta && added.items.every(item => item.id > first.id)) {
+        pageRows.value = [...added.items, ...pageRows.value]
+        total.value = expectedTotal
+        offset += delta
+        hasMore.value = offset < expectedTotal
+        focus.value += delta
+        return
+      }
+    }
     const fresh: ImageRow[] = []
     let result
     do {
       const remaining = Math.min(1000, wanted - fresh.length)
-      const next = await api.images(f.batch, { ...query(fresh.length), limit: remaining })
+      const next = await api.images(f.batch, { ...query(fresh.length), limit: remaining }, pageRequest.signal)
       if (request !== revision || (result && result.total !== next.total)) return
       if (viewerIdx.value >= 0) { pendingTotal = next.total; return }
       result = next
@@ -543,16 +565,16 @@ async function doSheet() {
   } finally { bulkBusy.value = '' }
 }
 
-const delBox = ref<{ ids: number[]; mode: 'trash' | 'record' | 'purge' } | null>(null)
+const delBox = ref<{ ids: number[]; batch: number; mode: 'trash' | 'record' | 'purge' } | null>(null)
 function askDelete(ids: number[]) {
   if (!ids.length) return say('先选择作品')
-  delBox.value = { ids, mode: 'trash' }
+  delBox.value = { ids: [...ids], batch: f.batch, mode: 'trash' }
 }
 async function doDelete() {
   const d = delBox.value
   if (!d) return
   try {
-    const r = await api.deleteImages(d.ids, d.mode)
+    const r = await api.deleteImages(d.ids, d.mode, d.batch)
     delBox.value = null
     clearSelection()
     if (d.ids.includes(locateId.value)) dismissLocation()
@@ -1196,7 +1218,7 @@ const ratioOpts = computed(() => {
     <div v-if="delBox" class="mask" @click.self="delBox = null">
       <div ref="deletePanel" class="dlg" role="dialog" aria-modal="true" aria-label="删除作品" tabindex="-1">
         <h4>删除作品</h4>
-        <p class="mono">将处理 {{ delBox.ids.length }} 张作品</p>
+        <p class="mono">{{ delBox.batch ? `批次 #${delBox.batch}` : '全部批次视图' }} · 仅处理选中的 {{ delBox.ids.length }} 张作品</p>
         <label class="opt"><input v-model="delBox.mode" type="radio" value="trash" /> 移入回收站（可恢复，默认）</label>
         <label class="opt"><input v-model="delBox.mode" type="radio" value="record" /> 仅删除记录，保留本地文件</label>
         <label class="opt"><input v-model="delBox.mode" type="radio" value="purge" /> 永久删除记录与文件</label>

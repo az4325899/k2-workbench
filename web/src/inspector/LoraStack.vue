@@ -25,10 +25,21 @@ const recW = (n: string) => {
 }
 
 function commit(next: any[]) {
+  dirty.value = true
   emit('commit', next)
 }
 const local = ref<any[]>([])
-watch(list, v => { local.value = (v || []).map((x: any) => ({ ...x })) }, { immediate: true, deep: true })
+const dirty = ref(false)
+const shape = (rows: any[]) => JSON.stringify((rows || []).map((x: any) =>
+  [x.name, Number(x.weight), Number(x.clipWeight || 0), x.on !== false]))
+watch(list, v => {
+  // 保存回包可能还是上一版：用户刚改的值不能被旧数据覆盖
+  if (dirty.value) {
+    if (shape(v) !== shape(local.value)) return
+    dirty.value = false
+  }
+  local.value = (v || []).map((x: any) => ({ ...x }))
+}, { immediate: true, deep: true })
 function setW(i: number, v: number) {
   local.value[i] = { ...local.value[i], weight: Math.max(0, Math.min(3, +v.toFixed(3))) }
 }

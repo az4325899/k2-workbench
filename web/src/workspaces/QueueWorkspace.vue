@@ -18,7 +18,9 @@ const logs = ref<any[]>([])
 const logError = ref('')
 const logLoading = ref(false)
 let request = 0
+let listRequest: AbortController | undefined
 let timer: number | undefined
+let reloadPending = false
 const STATUS_TEXT: Record<string, string> = {
   draft: '草稿', pending: '等待', submitting: '提交中', submitted: '已提交',
   running: '生成中', saving: '保存中', completed: '完成', failed: '失败',
@@ -111,9 +113,12 @@ async function load(force = false) {
   const batch = batchFilter.value
   if (loading.value && !force) return
   const rid = ++request
+  listRequest?.abort()
+  const controller = new AbortController()
+  listRequest = controller
   loading.value = true
   try {
-    const t = await api.tasks(batch || undefined, true, !batch)
+    const t = await api.tasks(batch || undefined, true, true, controller.signal)
     if (rid !== request || batch !== batchFilter.value) return
     allTasks.value = batch ? t.items.reverse() : t.items
     loaded.value = true
@@ -127,9 +132,20 @@ async function load(force = false) {
   } catch (e) {
     if (rid === request && batch === batchFilter.value) loadError.value = (e as Error).message
   } finally {
-    if (rid === request) loading.value = false
+    if (rid === request) {
+      loading.value = false
+      listRequest = undefined
+      if (reloadPending) refreshVisible()
+    }
   }
 }
+
+function refreshVisible() {
+  if (document.hidden || busy.value) return
+  reloadPending = loading.value
+  if (!loading.value) void load()
+}
+watch(() => [S.stat.current, S.stat.mode, JSON.stringify(S.stat.counts || {})].join(':'), refreshVisible)
 
 watch(() => S.queueTarget, target => {
   if (!target) return
@@ -147,7 +163,8 @@ watch(batchFilter, () => {
 }, { immediate: true })
 let ro: ResizeObserver | undefined
 onMounted(() => {
-  timer = window.setInterval(() => { if (!busy.value) void load() }, 4000)
+  timer = window.setInterval(refreshVisible, 30000)
+  document.addEventListener('visibilitychange', refreshVisible)
   if (bodyEl.value) {
     viewH.value = bodyEl.value.clientHeight
     ro = new ResizeObserver(() => { if (bodyEl.value) viewH.value = bodyEl.value.clientHeight })
@@ -156,6 +173,8 @@ onMounted(() => {
 })
 onUnmounted(() => {
   request++
+  listRequest?.abort()
+  document.removeEventListener('visibilitychange', refreshVisible)
   window.clearInterval(timer)
   ro?.disconnect()
   if (S.selTasks.size) clearSelection()

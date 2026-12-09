@@ -9,32 +9,87 @@ import os
 
 KS = ("KSampler", "KSamplerAdvanced")
 LORA = ("LoraLoader", "LoraLoaderModelOnly")
+UNET = ("UNETLoader", "UnetLoaderGGUF", "CheckpointLoaderSimple")
+LATENT = ("EmptyLatentImage", "EmptySD3LatentImage")
+CLIP = ("CLIPLoader", "CLIPLoaderGGUF")
+TEXT = ("CLIPTextEncode", "TextEncodeQwenImage21", "TextEncodeQwenImage21GH",
+        "TextEncodeQwenImageEditPlus")
+WIDGETS = {
+    "KSampler": ("seed", "steps", "cfg", "sampler_name", "scheduler", "denoise"),
+    "KSamplerAdvanced": ("add_noise", "noise_seed", "steps", "cfg", "sampler_name", "scheduler",
+                         "start_at_step", "end_at_step", "return_with_leftover_noise"),
+    "UNETLoader": ("unet_name", "weight_dtype"), "UnetLoaderGGUF": ("unet_name",),
+    "CheckpointLoaderSimple": ("ckpt_name",),
+    "CLIPLoader": ("clip_name", "type", "device"), "CLIPLoaderGGUF": ("clip_name", "type"),
+    "VAELoader": ("vae_name",),
+    "LoraLoader": ("lora_name", "strength_model", "strength_clip"),
+    "LoraLoaderModelOnly": ("lora_name", "strength_model"),
+    "EmptyLatentImage": ("width", "height", "batch_size"),
+    "EmptySD3LatentImage": ("width", "height", "batch_size"),
+    "CLIPTextEncode": ("text",), "TextEncodeQwenImage21": ("text",),
+    "TextEncodeQwenImage21GH": ("text",), "TextEncodeQwenImageEditPlus": ("prompt",),
+    "ImageScaleBy": ("upscale_method", "scale_by"), "LatentUpscaleBy": ("upscale_method", "scale_by"),
+    "LatentUpscale": ("upscale_method", "width", "height", "crop"),
+}
+
+
+def _widget_inputs(node):
+    values = node.get("widgets_values")
+    if isinstance(values, dict):
+        return values
+    keys = WIDGETS.get(node.get("type"), ())
+    if not isinstance(values, list) or not keys:
+        return {}
+    if node.get("type") in KS:
+        seed_control = 1 if node["type"] == "KSampler" else 2
+        if len(values) > seed_control and values[seed_control] in ("fixed", "increment", "decrement", "randomize"):
+            values = values[:seed_control] + values[seed_control + 1:]
+    return dict(zip(keys, values))
+
+
+def _flatten(nodes: list, links: list, prefix: str, definitions: dict, depth: int = 0) -> tuple[dict, dict]:
+    """把一层 UI 节点/连线展开成 {id: 节点} 与 {link_id: [源节点, 槽位]}。
+
+    子图（definitions.subgraphs）内的节点用 "实例id:" 前缀内联；跨子图边界的连线
+    不还原（只影响提示词等外部输入），内部模型/采样/LoRA 链保持完整，参数仍可提取。
+    """
+    out, mapped = {}, {}
+    for link in links or []:
+        if isinstance(link, dict) and {"id", "origin_id", "origin_slot"} <= link.keys():
+            mapped[link["id"]] = [prefix + str(link["origin_id"]), link["origin_slot"]]
+        elif isinstance(link, (list, tuple)) and len(link) >= 5:
+            mapped[link[0]] = [prefix + str(link[1]), link[2]]
+    for node in nodes or []:
+        if not isinstance(node, dict) or not node.get("type"):
+            continue
+        sub = definitions.get(node["type"]) if depth < 4 else None
+        if sub:
+            inner, inner_links = _flatten(sub.get("nodes"), sub.get("links"),
+                                          prefix + str(node["id"]) + ":", definitions, depth + 1)
+            out.update(inner)
+            mapped.update(inner_links)
+            continue
+        inputs = _widget_inputs(node).copy()
+        for item in node.get("inputs") or []:
+            if not isinstance(item, dict) or not item.get("name"):
+                continue
+            if item.get("link") in mapped:
+                inputs[item["name"]] = mapped[item["link"]]
+            elif "widget" in item:          # 部分导出器把常量放在 inputs[].widget
+                inputs.setdefault(item["name"], item["widget"])
+            elif "default" in item:
+                inputs.setdefault(item["name"], item["default"])
+        out[prefix + str(node["id"])] = {"class_type": node["type"], "inputs": inputs,
+                                         "mode": node.get("mode", 0)}
+    return out, mapped
 
 
 def _norm(wf):
     """统一成 {id: {class_type, inputs}}（兼容 API 格式与 UI 格式）。"""
     if isinstance(wf, dict) and "nodes" in wf and isinstance(wf["nodes"], list):
-        nodes = {}
-        for n in wf["nodes"]:
-            nid = str(n.get("id"))
-            nodes[nid] = {"class_type": n.get("type"), "inputs": {}, "_ui": n, "_links": n.get("inputs") or []}
-        # UI 格式：用 links 表还原输入连线
-        links = {}
-        for l in wf.get("links") or []:
-            if isinstance(l, (list, tuple)) and len(l) >= 5:
-                links[l[0]] = (str(l[1]), l[2])       # link_id -> (origin_node, origin_slot)
-        for nid, n in nodes.items():
-            for inp in n["_ui"].get("inputs") or []:
-                if inp.get("link") is not None and inp["link"] in links:
-                    src, slot = links[inp["link"]]
-                    n["inputs"][inp["name"]] = [src, slot]
-                else:
-                    n["inputs"][inp["name"]] = inp.get("widget") if "widget" in inp else inp.get("default")
-            for k, v in (n["_ui"].get("widgets_values") or {}).items() if isinstance(n["_ui"].get("widgets_values"), dict) else []:
-                n["inputs"][k] = v
-            wv = n["_ui"].get("widgets_values")
-            if isinstance(wv, list):
-                n["_widgets"] = wv
+        definitions = {sg.get("id"): sg for sg in ((wf.get("definitions") or {}).get("subgraphs") or [])
+                       if isinstance(sg, dict) and sg.get("id")}
+        nodes, _links = _flatten(wf["nodes"], wf.get("links"), "", definitions)
         return nodes
     if isinstance(wf, dict) and "prompt" in wf and isinstance(wf["prompt"], dict):
         wf = wf["prompt"]
@@ -80,7 +135,7 @@ def _chain_loras(nodes, sampler_id):
         node = nodes.get(m[0])
         if not node:
             break
-        if node.get("class_type") in LORA:
+        if node.get("class_type") in LORA and node.get("mode", 0) not in (2, 4):
             ins = node.get("inputs", {})
             out.append({
                 "node": m[0],
@@ -94,7 +149,7 @@ def _chain_loras(nodes, sampler_id):
 
 
 def _find(nodes, cls):
-    return [(k, v) for k, v in nodes.items() if v.get("class_type") == cls]
+    return [(k, v) for k, v in nodes.items() if v.get("class_type") == cls and v.get("mode", 0) not in (2, 4)]
 
 
 def parse_workflow(wf: dict, known: dict | None = None) -> dict:
@@ -105,13 +160,10 @@ def parse_workflow(wf: dict, known: dict | None = None) -> dict:
 
     samplers = _find(nodes, "KSampler")
     advanced = _find(nodes, "KSamplerAdvanced")
-    unsupported_nodes = sorted({v.get("class_type") for v in nodes.values()
-                                if v.get("class_type") not in
-                                set(KS) | set(LORA) | {
-                                    "UNETLoader", "CLIPLoader", "VAELoader", "CheckpointLoaderSimple",
-                                    "EmptyLatentImage", "CLIPTextEncode", "ConditioningZeroOut",
-                                    "ImageScaleBy", "LatentUpscale", "LatentUpscaleBy", "VAEDecode",
-                                    "SaveImage", "PreviewImage", "VAEDecodeTiled", "ModelSamplingAuraFlow"}})
+    supported = set(WIDGETS) | {"ConditioningZeroOut", "VAEDecode", "SaveImage", "PreviewImage",
+                               "VAEDecodeTiled", "ModelSamplingAuraFlow", "Note", "MarkdownNote"}
+    unsupported_nodes = sorted({v["class_type"] for v in nodes.values()
+                                if isinstance(v.get("class_type"), str) and v["class_type"] not in supported})
     if unsupported_nodes:
         warnings.append("存在未识别的节点：" + "、".join(unsupported_nodes[:8]))
 
@@ -122,9 +174,9 @@ def parse_workflow(wf: dict, known: dict | None = None) -> dict:
     def first_stage(cands):
         for sid, n in cands:
             lk = _link(n.get("inputs", {}).get("latent_image"))
-            if lk and nodes.get(lk[0], {}).get("class_type") in ("EmptyLatentImage", "EmptySD3LatentImage"):
+            if lk and nodes.get(lk[0], {}).get("class_type") in LATENT:
                 return sid, n
-        return None, None
+        return None
 
     base_id, base = first_stage(samplers) or first_stage(advanced) or (samplers[0] if samplers else advanced[0])
     bi = base.get("inputs", {})
@@ -132,17 +184,17 @@ def parse_workflow(wf: dict, known: dict | None = None) -> dict:
         "steps": bi.get("steps"), "cfg": bi.get("cfg"),
         "sampler": bi.get("sampler_name"), "scheduler": bi.get("scheduler"),
         "denoise": bi.get("denoise"),
-        "seed": bi.get("seed") or bi.get("noise_seed"),
+        "seed": bi.get("seed", bi.get("noise_seed")),
     }
     if not isinstance(params["seed"], int):
         warnings.append("Seed 为随机/动态输入，未记录实际值")
         params["seed"] = None
 
     # 模型链
-    mid, mnode = _upstream(nodes, base_id, {"UNETLoader", "CheckpointLoaderSimple"})
+    _, mnode = _upstream(nodes, base_id, UNET)
     if mnode:
         cls = mnode.get("class_type")
-        if cls == "UNETLoader":
+        if cls != "CheckpointLoaderSimple":
             params["unet"] = mnode["inputs"].get("unet_name")
         else:
             params["unet"] = mnode["inputs"].get("ckpt_name")
@@ -157,7 +209,7 @@ def parse_workflow(wf: dict, known: dict | None = None) -> dict:
     loras = [l for l in loras if l.get("name")]
 
     # CLIP / VAE
-    clips = _find(nodes, "CLIPLoader")
+    clips = [item for cls in CLIP for item in _find(nodes, cls)]
     if clips:
         params["clip"] = clips[0][1]["inputs"].get("clip_name") or clips[0][1]["inputs"].get("clip_name1")
         params["clipType"] = clips[0][1]["inputs"].get("type") or params.get("clipType")
@@ -166,10 +218,11 @@ def parse_workflow(wf: dict, known: dict | None = None) -> dict:
         params["vae"] = vas[0][1]["inputs"].get("vae_name")
 
     # 尺寸
-    lat = _find(nodes, "EmptyLatentImage")
-    if lat:
-        params["bw"] = lat[0][1]["inputs"].get("width")
-        params["bh"] = lat[0][1]["inputs"].get("height")
+    source = _link(bi.get("latent_image"))
+    lat = nodes.get(source[0], {}) if source else {}
+    if lat.get("class_type") in LATENT:
+        params["bw"] = lat["inputs"].get("width")
+        params["bh"] = lat["inputs"].get("height")
     else:
         unsupported.append("size")
 
@@ -183,7 +236,7 @@ def parse_workflow(wf: dict, known: dict | None = None) -> dict:
         if not node:
             return None
         ins = node.get("inputs", {})
-        if node.get("class_type") == "CLIPTextEncode":
+        if node.get("class_type") in TEXT:
             t = ins.get("text")
             return t if isinstance(t, str) else None
         for key in ("conditioning", "conditioning_1", "conditioning_to", "positive", "negative"):

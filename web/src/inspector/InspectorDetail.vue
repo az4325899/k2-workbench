@@ -59,6 +59,16 @@ function allParams() {
               size: [d.value?.image?.w, d.value?.image?.h] }
   copy(JSON.stringify(x, null, 2), '全部参数')
 }
+/** 完整冻结快照（含实际提交给 ComfyUI 的工作流），按需单张取，不随列表下发 */
+async function fullSnapshot() {
+  const id = d.value?.image?.id
+  if (!id || id !== S.detailId) return
+  try {
+    const { snapshot } = await api.imageSnapshot(id)
+    const pretty = JSON.stringify(JSON.parse(snapshot), null, 2)
+    await copy(pretty, `完整生成快照（${Object.keys(JSON.parse(snapshot).workflow || {}).length} 个节点）`)
+  } catch (e: any) { say('读取完整快照失败：' + e.message) }
+}
 async function regen(same: boolean) {
   try {
     const r = await api.regen(S.detailId, same ? 'same' : 'new', S.batch)
@@ -251,6 +261,7 @@ ${p.value.negative || ''}`)
         <div class="acts">
           <button @click="copy(p.final, '最终提示词')">复制提示词</button>
           <button @click="allParams">复制全部参数</button>
+          <button @click="fullSnapshot" title="包含冻结快照与实际提交给 ComfyUI 的工作流">复制完整快照</button>
           <button @click="regen(true)">同参同 Seed</button>
           <button class="primary" @click="regen(false)">同参换 Seed</button>
         </div>

@@ -236,18 +236,26 @@ def test_download_duplicate_version_reuses_record(env, monkeypatch, tmp_path):
     assert again.get("existing") is True and again["id"] == r["id"]
 
 
+def _safetensors(data_bytes: int = 4) -> bytes:
+    """构造最小合法 safetensors：头部 + 连续数据区（无官方哈希时用它校验格式）。"""
+    header = json.dumps({"w": {"dtype": "U8", "shape": [data_bytes],
+                               "data_offsets": [0, data_bytes]}}).encode()
+    return len(header).to_bytes(8, "little") + header + b"\x00" * data_bytes
+
+
 def test_download_existing_file_not_overwritten(env, monkeypatch, tmp_path):
     db, loras, root = env
     dest = tmp_path / "dl"
     dest.mkdir()
     (dest / "m.safetensors").write_bytes(b"OLD-DIFFERENT")
-    payload = b"n" * 32
+    payload = _safetensors()
     monkeypatch.setattr(civitai, "opener", lambda cfg=None: _make_opener(payload))
     d, r = _enqueue(db, root, monkeypatch, payload=payload)
     for _ in range(60):
         time.sleep(0.2)
         if d.get(r["id"])["status"] in ("done", "failed"):
             break
+    assert d.get(r["id"])["status"] == "done", d.get(r["id"])["error"]
     assert (dest / "m.safetensors").read_bytes() == b"OLD-DIFFERENT", "不得静默覆盖已有模型"
     assert any(f.startswith("m_v") for f in os.listdir(dest)), "应另存为版本文件"
 
@@ -256,10 +264,11 @@ def test_download_partial_file_triggers_range_resume(env, monkeypatch, tmp_path)
     db, loras, root = env
     dest = tmp_path / "dl"
     dest.mkdir()
-    (dest / ".m.safetensors.part").write_bytes(b"a" * 10)
+    full = _safetensors()
+    (dest / ".m.safetensors.part").write_bytes(full[:10])
     seen = {}
 
-    payload = b"b" * 22
+    payload = full[10:]
 
     class R:
         status = 206
@@ -291,7 +300,7 @@ def test_download_partial_file_triggers_range_resume(env, monkeypatch, tmp_path)
             return R()
 
     monkeypatch.setattr(civitai, "opener", lambda cfg=None: OP())
-    d, r = _enqueue(db, root, monkeypatch, payload=payload)
+    d, r = _enqueue(db, root, monkeypatch, size=len(full) / 1024.0, payload=payload)
     for _ in range(60):
         time.sleep(0.2)
         if d.get(r["id"])["status"] in ("done", "failed"):

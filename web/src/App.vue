@@ -31,11 +31,14 @@ async function initialize() {
   if (!S.ready) return
   if (S.stat.client_id) setClientId(S.stat.client_id)
   connectWS()
-  if (!timer) timer = window.setInterval(pullState, 3000)
+  if (!timer) timer = window.setInterval(onVisible, 3000)
   api.caps().then(caps => { S.caps = caps as any }).catch(() => {})
 }
 
+function onVisible() { if (!document.hidden) void pullState() }
+
 onMounted(() => {
+  document.addEventListener('visibilitychange', onVisible)
   syncWidths()
   window.addEventListener('keydown', hotkey)
   window.addEventListener('dragover', onDragOver)
@@ -43,6 +46,7 @@ onMounted(() => {
   void initialize()
 })
 onUnmounted(() => {
+  document.removeEventListener('visibilitychange', onVisible)
   if (timer) clearInterval(timer)
   window.removeEventListener('keydown', hotkey)
   window.removeEventListener('dragover', onDragOver)

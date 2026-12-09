@@ -75,7 +75,7 @@ export function connectWS() {
     //   4 = PREVIEW_IMAGE_WITH_METADATA    → [u32 type][u32 meta长度][meta JSON][图片字节]
     // 旧代码只切 4 字节，会把 4 字节图片类型留在 JPEG 前面，浏览器无法解码。
     if (ev.data instanceof ArrayBuffer) {
-      if (expectedPid && P.pid && P.pid !== expectedPid) return
+      if (document.hidden || (expectedPid && P.pid && P.pid !== expectedPid)) return
       const buf = ev.data as ArrayBuffer
       const view = new DataView(buf)
       const put = (start: number, mime: string) => {

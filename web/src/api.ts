@@ -26,6 +26,7 @@ export type ImageRow = {
   id: number; task_id: number; name: string; path: string; thumb: string
   w: number; h: number; seed: number; loras: string; prompt?: string; neg?: string
   rating: number; fav: number; meta_ok: number; created_at: number; snapshot?: string
+  ratio?: string; batch_id?: number
   /** compact 轮询时只回摘要，完整快照按需用 imageSnapshot 取 */
   summary?: ImageSummary
 }
@@ -87,9 +88,9 @@ export class ApiError extends Error {
   }
 }
 
-async function j<T>(p: string, body?: any): Promise<T> {
-  const opt: RequestInit = body === undefined ? {} : {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+async function j<T>(p: string, body?: any, signal?: AbortSignal): Promise<T> {
+  const opt: RequestInit = body === undefined ? { signal } : {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal,
   }
   const r = await fetch(p, opt)
   const d = await r.json().catch(() => ({}))
@@ -111,19 +112,19 @@ async function afterOutputSize<T>(submit: () => Promise<T>): Promise<T> {
 
 export const api = {
   boot: () => j<Boot>('/api/bootstrap'),
-  tasks: (batch?: number, compact = false, brief = false) => {
+  tasks: (batch?: number, compact = false, brief = false, signal?: AbortSignal) => {
     const params = new URLSearchParams()
     if (batch !== undefined) params.set('batch', String(batch))
     if (compact) params.set('compact', '1')
     if (brief) params.set('brief', '1')
-    return j<{ items: Task[]; total: number }>(`/api/tasks?${params}`)
+    return j<{ items: Task[]; total: number }>(`/api/tasks?${params}`, undefined, signal)
   },
   taskDetail: (id: number) => j<{ task: Task }>(`/api/task/detail?id=${id}`),
-  images: (batch: number, f: { rating?: number; fav?: number; lora?: string; ratio?: string; q?: string; scope?: string; sort?: string; limit?: number; offset?: number; unrated?: number; name?: string; unet?: string; source?: string; tag?: string; date_from?: number; date_to?: number; compact?: number } = {}) => {
+  images: (batch: number, f: { rating?: number; fav?: number; lora?: string; ratio?: string; q?: string; scope?: string; sort?: string; limit?: number; offset?: number; unrated?: number; name?: string; unet?: string; source?: string; tag?: string; date_from?: number; date_to?: number; compact?: number; after_id?: number } = {}, signal?: AbortSignal) => {
     const qs = Object.entries(f).filter(([, v]) => v !== '' && v !== undefined && v !== null)
       .map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join('&')
     return j<{ items: ImageRow[]; total: number; limit: number; offset: number; has_more: number }>(
-      `/api/images?batch=${batch}` + (qs ? '&' + qs : ''))
+      `/api/images?batch=${batch}` + (qs ? '&' + qs : ''), undefined, signal)
   },
   imageDetail: (id: number) => j<any>('/api/image/detail?id=' + id),
   imageSnapshot: (id: number) => j<{ snapshot: string }>('/api/image/snapshot?id=' + id),
@@ -146,8 +147,8 @@ export const api = {
         ...(opts.seed != null ? { seed: opts.seed } : {}),
         ...(opts.negDisabled ? { negDisabled: true } : {}),
       })),
-  deleteImages: (ids: number[], mode: 'trash' | 'record' | 'purge' = 'trash') =>
-    j<{ deleted: number; trashed: number; purged: number; failed: any[] }>('/api/image/delete', { ids, mode }),
+  deleteImages: (ids: number[], mode: 'trash' | 'record' | 'purge' = 'trash', batch = 0) =>
+    j<{ deleted: number; trashed: number; purged: number; failed: any[] }>('/api/image/delete', { ids, mode, batch }),
   restoreImages: (ids: number[]) => j<{ restored: number; failed: any[] }>('/api/image/restore', { ids }),
   trashList: () => j<{ items: any[] }>('/api/trash'),
   // ---------------- 模型资源中心（Civitai）

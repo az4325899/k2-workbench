@@ -75,8 +75,10 @@ class Scheduler:
         fin = done + fail
         eta = (elapsed / fin * (total - fin)) if fin and total > fin else 0
         vram = {}
+        online = False
         try:
-            st = core.comfy_probe("/system_stats", timeout=3)
+            st = core.comfy_system_stats(timeout=3)
+            online = True
             for d in st.get("devices", []):
                 vram = {"total": round(d.get("vram_total", 0) / 1024 / 1024),
                         "free": round(d.get("vram_free", 0) / 1024 / 1024)}
@@ -100,7 +102,7 @@ class Scheduler:
                 "running": cnt.get("running", 0) + cnt.get("submitted", 0) + cnt.get("saving", 0),
                 "elapsed": round(max(0, elapsed)), "eta": round(eta), "vram": vram,
                 "current": current, "error": self.last_error,
-                "comfy": core.comfy_alive()}
+                "comfy": online}
 
     # ---- 控制
     def switch_scope(self, task_ids):

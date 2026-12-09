@@ -242,8 +242,8 @@ def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", rati
            scope: str = "batch", sort: str = "", limit: int = 200, offset: int = 0,
            unrated: int = 0, has_more: int = 0, name: str = "", unet: str = "",
            source: str = "", tag: str = "", date_from: int = 0, date_to: int = 0,
-           compact: int = 0):
-    """作品查询：筛选/搜索/排序全部在数据库完成，支持分页与按需加载（不再有隐藏数量上限）。"""
+           compact: int = 0, after_id: int = 0):
+    """作品查询：筛选/排序在数据库完成，支持分页及按作品 ID 读取新增页。"""
     where, args = [], []
     if scope == "all":
         pass
@@ -298,6 +298,9 @@ def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", rati
         ql = "%" + q.strip().lower() + "%"
         where.append("(LOWER(COALESCE(i.prompt,'')) LIKE ? OR LOWER(COALESCE(t.name,'')) LIKE ?)")
         args.extend([ql, ql])
+    if after_id:
+        where.append("i.id > ?")
+        args.append(after_id)
     w = (" WHERE " + " AND ".join(where)) if where else ""
     order = {
         "rating": "COALESCE(i.rating,0) DESC, i.id DESC",
@@ -306,10 +309,15 @@ def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", rati
     }.get(sort, "i.id DESC")
     lim = max(1, min(int(limit or 200), 1000))
     off = max(0, int(offset or 0))
-    total = DB.q(f"SELECT COUNT(*) n FROM images i LEFT JOIN tasks t ON t.id=i.task_id{w}",
-                 tuple(args), one=True)["n"]
-    if compact:
-        # 工作台轮询只要卡片摘要：快照在主线程里解析成几个字段，避免每 2.5 秒搬运整批 JSON
+    join = " LEFT JOIN tasks t ON t.id=i.task_id" if (q or name or source or tag) else ""
+    total = DB.q(f"SELECT COUNT(*) n FROM images i{join}{w}", tuple(args), one=True)["n"]
+    if compact == 2:
+        rows = DB.q(f"SELECT i.id,i.task_id,i.batch_id,i.path,i.thumb,i.w,i.h,i.seed,i.loras,"
+                    f"i.seconds,i.rating,i.fav,i.meta_ok,i.created_at,i.ratio,t.name"
+                    f" FROM images i LEFT JOIN tasks t ON t.id=i.task_id{w}"
+                    f" ORDER BY {order} LIMIT ? OFFSET ?", tuple(args) + (lim, off))
+    elif compact:
+        # 工作台卡片摘要，避免搬运 JSON 快照和提示词。
         rows = DB.q(
             f"SELECT i.id,i.task_id,i.batch_id,i.path,i.thumb,i.w,i.h,i.seed,i.loras,"
             f"i.seconds,i.rating,i.fav,i.meta_ok,i.created_at,t.name,"
@@ -1512,43 +1520,51 @@ def image_delete(p: dict):
     """
     ids = [int(x) for x in (p.get("ids") or [])]
     mode = p.get("mode") or "trash"
+    batch = int(p.get("batch") or 0)
+    if mode not in {"trash", "record", "purge"}:
+        raise HTTPException(400, "未知的作品删除方式")
     if not ids:
         raise HTTPException(400, "未选择作品")
     qs = ",".join("?" * len(ids))
     rows = DB.q(f"SELECT i.*, t.status AS tstatus FROM images i LEFT JOIN tasks t ON t.id=i.task_id "
                 f"WHERE i.id IN ({qs})", tuple(ids))
+    if batch and any(r["batch_id"] != batch for r in rows):
+        raise HTTPException(409, "所选作品包含其他批次，未执行删除")
     saving = [r["id"] for r in rows if r.get("tstatus") == "saving"]
     if saving:
         raise HTTPException(409, f"有 {len(saving)} 张作品正在保存，暂不能删除")
-    failed, trashed, purged = [], 0, 0
-    batch = int(p.get("batch") or 0)
+    failed, trashed, purged, removed = [], 0, 0, 0
+    img_cols = {c["name"] for c in DB.q("PRAGMA table_info(images)")} if mode == "trash" else set()
     for r in rows:
-        img_cols = {c["name"] for c in DB.q("PRAGMA table_info(images)")}
-        if mode == "trash":
-            move = {}
+        moved = {}
+        errors = []
+        if mode in ("trash", "purge"):
             for key in ("path", "thumb"):
                 src = r.get(key)
-                if src and os.path.isfile(src) and _refcount(src, r["id"]) == 0:
-                    try:
-                        move[key] = _move_work_file_to_trash(r["id"], key, src)
-                    except Exception as e:
-                        failed.append({"id": r["id"], "file": src, "error": str(e)})
+                if not src or not os.path.isfile(src) or _refcount(src, r["id"]) != 0:
+                    continue
+                try:
+                    if mode == "trash":
+                        moved[key] = _move_work_file_to_trash(r["id"], key, src)
+                    else:
+                        os.remove(_safe(src))
+                except Exception as e:
+                    errors.append({"id": r["id"], "file": src, "error": str(e)})
+        if errors:
+            # 文件没处理成功就不能删记录：否则界面说「已移入回收站」，磁盘上却还在
+            failed.extend(errors)
+            continue
+        if mode == "trash":
             payload = {k: r[k] for k in r if k in img_cols}
-            DB.x(_INSERT_WORK_TRASH, _work_trash_record(payload, move))
+            DB.x(_INSERT_WORK_TRASH, _work_trash_record(payload, moved))
             trashed += 1
         elif mode == "purge":
-            for key in ("path", "thumb"):
-                src = r.get(key)
-                if src and os.path.isfile(src) and _refcount(src, r["id"]) == 0:
-                    try:
-                        os.remove(_safe(src))
-                    except Exception as e:
-                        failed.append({"id": r["id"], "file": src, "error": str(e)})
             purged += 1
         DB.x("DELETE FROM images WHERE id=?", (r["id"],))
+        removed += 1
     if batch:
         DB.x("UPDATE batches SET updated_at=? WHERE id=?", (now(), batch))
-    return ok(deleted=len(rows), trashed=trashed, purged=purged, failed=failed)
+    return ok(deleted=removed, trashed=trashed, purged=purged, failed=failed)
 
 
 @app.get("/api/trash")
