@@ -1,8 +1,8 @@
-# Studio 工作台 P0 重构交付报告
+# K2 Workbench UI/UX 专项交付报告
 
-分支：`refactor/p0-workbench`（基于 `main` 的 `54305a5`，未推送远端）
-范围：只做 P0。作品画廊、模型资源中心、创作资产库、X/Y 矩阵实验室未做结构性改动。
-测试环境：Windows 10 + Python 3.13 + 本机 ComfyUI（在线）；生产批次仍在跑，本轮未打断。
+分支 `refactor/p0-workbench` 从 `54305a5` 开发，提交保留于本地。本报告包含 P0 工作台重构、P1 矩阵与批量导入、P2 操作效率及专项验收；前几节记录早期交付时的状态，最终结果见 §5.11、§6 和 §9。
+
+实际运行环境为 Windows 10、Python 3.13、本机 ComfyUI 和 8 GB RTX 3060 Ti。验证使用独立 SQLite 副本、隔离客户端和单独输出目录。
 
 ---
 
@@ -121,6 +121,17 @@
  docs/p0-refactor/*.png              | 新增      前后截图
 README.md                             | 测试项数与工作台说明
 ```
+
+后续专项提交还覆盖以下位置。`git diff --name-only 54305a5..eb87ee5` 可列出基线至功能提交的完整文件清单。
+
+| 路径 | 后续改动 |
+|---|---|
+| `app.py`、`core.py`、`workflow_builder.py`、`scheduler.py` | 导入、矩阵计划、快照复用、队列及当前任务状态 |
+| `civitai.py`、`library.py`、`requirements.txt` | 下载、模型封面、收藏与模型资源相关修复 |
+| `tests/test_civitai_download.py`、`tests/test_lora_presets.py`、`tests/test_p0_fixes.py`、`tests/test_p0_review_fixes.py`、`tests/test_rc13.py` | 下载、LoRA、草稿与参数、矩阵、调度和回归用例 |
+| `web/src/components/ImportDrawer.vue`、`CommandPalette.vue`、`Shortcuts.vue` | 批量导入预览、执行入口和快捷键 |
+| `web/src/inspector/InspectorDetail.vue`、`LoraStack.vue`、`web/src/stores/useProgress.ts` | 反向状态、LoRA 控件、按任务跟踪的采样阶段 |
+| `web/src/workspaces/Gallery.vue`、`MatrixWorkspace.vue`、`ModelCenter.vue`、`Viewer.vue` | 批次画廊、矩阵预览与复用、模型挂载范围及 A/B |
 
 ---
 
@@ -253,16 +264,36 @@ README.md                             | 测试项数与工作台说明
 - 画布工具条新增「全部作品」，直接进入作品画廊查看本批全量；画廊继续负责全量浏览、评分、收藏与筛选。
 - 验证：批次 26 工作台缩略图 60 张、总数 1696；「全部作品」可进入画廊；1366×768 工具条保持单行 40px，控制台无错误。
 
+### 5.11 对照专项原文的最终验收（2026-12-09）
+
+- 工作台在离开和浏览器 `pagehide` 时保存未归并的提示词。正常输入后约 150 ms 切往画廊再返回，尾稿完整。刷新回归通过。正、反向编辑区分别实测拖动调整高度。
+- 画布可直接用现有 A/B 查看器对比近期结果，关闭后仍回到工作台配置。缩放、比较或选图未写草稿与批次参数。其他批次正在运行时，当前批次的作品仍可浏览。
+- 底栏利用当前任务的真实工作流和同一个 `prompt_id` 标出采样阶段，实测任务 #9052 出现「第 2 次采样 STEP 8/8」。拖动普通参数时本地显示新值，松手才写入；LoRA 的 CLIP 权重可精确输入、拖动和重置，模型资源中心显示目标批次与作用域。
+- 矩阵支持工作台草稿与已有作品快照来源、固定 Seed、4×3 预设、创建前的只读布局和固定变量摘要。预览及创建共用后端冻结逻辑，配置变化时要求重新预览。选中实际成图并回工作台后，确认应用才写入所选批次，取消或只浏览不改生产参数。画廊的普通复用也先交接再明确应用。
+- 新增一个后端用例覆盖 12 格、Seed 0、预览无写入、计划变化阻止创建、尺寸和非实验阶段冻结。最终 `pytest` **282 passed**，`vue-tsc` 及 Vite 构建通过。真实 Chromium 已覆盖两种主题、1366×768／1920×1080／2560×1440／3840×2160、125%／150% 等效 CSS 视口以及画布最大化。
+
+#### 真实 GPU 及本机数据验收
+
+| 场景 | 实测证据 |
+|---|---|
+| 长篇英文生图、负面条件和固定 Seed | 隔离任务 #8401–#8403 输出三张 512×512 PNG，模型为 Krea 2 Turbo，12 步、CFG 1.7。前两张 Seed 0、反向禁用，解码像素 SHA-256 一致。第三张使用 Seed 41 和自定义反向，正常成图。 |
+| CFG × Steps 预设 | 隔离批次 #49、任务 #8404–#8415，12 张 384×384 PNG，CFG 1.5/1.6/1.7/1.8 × Steps 8/12/16，Seed 均为 3004。逐格检查真实 ComfyUI 历史、任务归属、尺寸与 `krea_studio` PNG 文本。用首格回工作台，确认前配置未变，确认后 CFG 从 1.6 变为 1.5，Seed 3004 与禁用反向同步恢复。 |
+| 固定 LoRA 与队列焦点 | 任务 #9036、#9037 的两份 LoRA 使用模型权重 0.42/0.58 和 CLIP 权重 0.12/−0.17，CFG 1.75，真实出图。运行时暂停保留当前成图，继续派发下一张，停止派发后 #9038 仍待生成。运行过程中修改另一个批次，旧任务仍为 CFG 1.75；另一个批次按新的 CFG 1.8 成图。 |
+| 分组随机 LoRA | 初次挑选的文件未达到当前模型兼容阈值，因此未挂载。改用本机兼容接口确认的两个候选组后，任务 #9079 各抽一款并实际成图，额外禁用的候选未被抽中。 |
+| 2K 与 4K | #9052 双阶段以 832×2048 落盘，#9065 三阶段以 1280×3840 落盘。两者均核对了快照、真实工作流、尺寸和 PNG。4K 样片的构图缺陷单列于 §6。 |
+| 运行中重启 | #9065 与 #9080 在隔离 Studio 重启后沿用原 `prompt_id`、`client_id` 和 `attempt_id`，两张均只尝试一次、各保存一张原图。#9080 数据库记录了「重启后仍在 ComfyUI 队列」，ComfyUI 历史均为 `success`。 |
+| 批量文件格式 | 真实 FastAPI/SQLite 用 360、160、100 条同结构样本分别入队 360、160、100 条，重复解析识别相同数量。验收样本包含中文标题、英文正文、统一前后缀和比例。 |
+
+证据在本机 `../test-results/p012-finish-hbwpuaeb/`，含 [矩阵预览](../test-results/p012-finish-hbwpuaeb/matrix-preview-seed0.png)、[12 格真实成图](../test-results/p012-finish-hbwpuaeb/matrix-12-real.jpg)、[实时采样底栏](../test-results/p012-finish-hbwpuaeb/live-sampling.png)、[2K 原图](../test-results/p012-finish-hbwpuaeb/output/001_A_documentary_architectural_photograph_o_9052_a1.png)、[4K 原图](../test-results/p012-finish-hbwpuaeb/output/001_A_documentary_architectural_photograph_o_9065_a1.png) 和 [512×1536 首采原图](../test-results/p012-finish-hbwpuaeb/output/001_A_documentary_architectural_photograph_o_9081_a1.png)。
+
 ---
 
-## 6. 未完成事项与后续（P1/P2）
+## 6. 剩余验收范围
 
-1. ~~批量导入解析预览与立即开始~~（P1，已完成，见 5.5）。
-2. ~~矩阵实验室使用流程与工作台复用衔接~~（P1，已完成，见 5.5）。
-3. ~~画廊与工作台职责边界~~（已完成：工作台 60 张 + 全部作品入口，见 5.10）。
-4. ~~快捷键面板与操作效率~~（P2，快捷键面板已完成，见 5.7）。
-5. ~~图片轮询仍带快照~~（P2，已完成 `compact=1`，见 5.6）。
-6. ~~反向「禁用」详情页不可见~~（P2，已完成，见 5.6）。
+- **4K 的 1:3 样片画质未通过。** #9065 的上、下两段分别重复月台、灯列和山景。#9081 使用同一提示词、Seed 7003、CFG 1.7 和 8 步仅跑首采，节点 1–8 逐项一致，512×1536 原图中已经有相同的上下重复构图。这把该样片的问题定位到首采阶段。哪个因素触发重复仍待验证，其他画幅和工作流的画质需单独验证。
+- 原始 360／160／100 条 Markdown 文件未随任务提供。真实服务已验证同规模、含中文标题与英文提示词的验收样本，原始文件为 `NOT_TESTED`。
+- 完整在线大模型下载落盘为 `NOT_TESTED`。真实网络链路已验证 `307 → 206`、1,024 字节传输及跨域认证处理。下载重试另有后端用例。
+- 最终专项构建在隔离实例已验证。生产 8788 的启动任务已取消，最终版本在生产端加载和浏览器验收为 `NOT_TESTED`。
 
 ---
 
@@ -278,28 +309,26 @@ README.md                             | 测试项数与工作台说明
 
 ## 8. 回滚方法
 
-```bash
-cd studio
-git checkout main                 # 回到重构前
-# 或只撤销工作区改动：
-git checkout -- web/src
-```
-
-- 数据库无需回滚：本轮没有结构变更，`PRAGMA user_version` 仍为 4。
-- 若已部署 `dist/`，回到 `main` 后重新 `cd web && npm run build` 即可恢复旧界面。
-- 生产进程未重启，本轮所有验证都在隔离实例（`127.0.0.1:8794`，生产库只读副本）完成。
+- 前端入口回退：将 `../test-results/p012-finish-hbwpuaeb/production-index.before.html` 复制回 `dist/index.html`，旧入口引用的资源仍保留在 `dist/assets/`。
+- 整体回退：从独立工作树签出 `54305a5`，或在保留本地改动之后切回 `main`，于 `web/` 执行 `npm run build`，再用对应版本的 `launcher.py` 启动。
+- 数据库结构仍为版本 4。此次实跑使用生产库的独立副本，生产库无需迁移或回滚。
 
 ---
 
 ## 9. 本地提交记录
 
-本轮改动在分支 `refactor/p0-workbench`，**未推送 GitHub**（按约定先审查再合并）。
+分支 `refactor/p0-workbench` 基于 `54305a5`（`main` / `v2.1.4`）继续开发。本轮提交保留于本地。
 
-- 提交：`e55a8a6` — `Refactor workbench into three-pane canvas layout (P0)`
-- 基于：`54305a5`（`main` / `v2.1.4`）
-- 变更：22 files changed, 1489 insertions(+), 826 deletions(-)
+| 提交 | 范围 |
+|---|---|
+| `e55a8a6`、`de91e15` | P0 三栏工作台及初次验收报告 |
+| `3093fa9` | 草稿隔离、参数写入、Seed 0、队列与复用审查修复 |
+| `d67a450`、`b55c93d`、`3a0155c` | 导入预览、矩阵交接、轮询精简、反向标识和快捷键 |
+| `69a0416`、`d4de068` | 模型下载、收藏、封面与样图 |
+| `daa98d5`、`c660970` | 近期作品条、画廊入口和复用回归修复 |
+| `eb87ee5` | 最终专项功能及矩阵回归用例 |
 
-生产工作台（`127.0.0.1:8788`）在批次 46 全部完成后（pending 0 / running 0）重启一次，加载了本轮后端：`/api/openapi.json` 已能读到 `ComposeReq.seed` 与 `negDisabled`，界面 200 张缩略图与主图正常、无控制台错误。若需回退，执行第 8 节并重启即可。
+最终专项客户端与真实 GPU 验收在隔离实例 8794 完成。8788 的历史验收对应早期提交，最终专项版本的生产启动任务已取消。重新构建后逐字节比对 Chromium 已验收的 5 个文件，结果一致。本机 `dist/index.html` 已离线切到该构建，入口 SHA-256 为 `7c2535cf657c51c9dcf98b7a96508cb2d6731f0cdf1e0eed029e41d010d3ca01`。
 
 截图见 `docs/p0-refactor/`：
 
