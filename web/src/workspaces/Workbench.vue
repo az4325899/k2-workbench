@@ -74,8 +74,10 @@ const reusableParams = [
   'pxScale', 'outW', 'outH', 'ratio', 'pre', 'post', 'injectTrigger', 'sharpen',
   'loraExclude', 'loraDisabled', 'loraMode', 'loraFixed', 'universalNeg',
 ]
-function snapshotOf(im: ImageRow) {
-  const raw = im.snapshot || S.tasks.find(task => task.id === im.task_id)?.snapshot
+async function snapshotOf(im: ImageRow) {
+  let raw = im.snapshot || S.tasks.find(task => task.id === im.task_id)?.snapshot
+  // compact 轮询不带快照；复用动作发生时再补这一张
+  if (!raw) raw = (await api.imageSnapshot(im.id)).snapshot
   const snap = raw ? JSON.parse(raw) : null
   if (!snap?.unet || !snap.sampler || !snap.steps || !Array.isArray(snap.loras)) {
     throw new Error('这张作品没有完整的生成快照，无法按原参数出图')
@@ -128,7 +130,7 @@ async function onAction(key: string, id: number) {
   reuseBusy.value = true
   try {
     if (key.startsWith('reuse')) {
-      const snap = snapshotOf(im)
+      const snap = await snapshotOf(im)
       const { prompt, neg } = promptOf(im, snap)
       if (key !== 'reuse-params' && !prompt.trim()) throw new Error('快照中没有可用的正向提示词')
       if (key === 'reuse-params') {

@@ -18,10 +18,16 @@ export type Task = {
   save_error?: string | null; recovery_reason?: string | null; prompt_id?: string | null
   snapshot?: string | null; locked?: string; overrides?: string
 }
+export type ImageSummary = {
+  unet?: string; steps?: number; cfg?: number; sampler?: string; scheduler?: string
+  upMode?: string; up?: number; loras?: number
+}
 export type ImageRow = {
   id: number; task_id: number; name: string; path: string; thumb: string
-  w: number; h: number; seed: number; loras: string; prompt: string; neg: string
+  w: number; h: number; seed: number; loras: string; prompt?: string; neg?: string
   rating: number; fav: number; meta_ok: number; created_at: number; snapshot?: string
+  /** compact 轮询时只回摘要，完整快照按需用 imageSnapshot 取 */
+  summary?: ImageSummary
 }
 export type MatrixAxis = { key: string; values: (string | number)[]; lora?: string }
 export type MatrixCell = { x: number; y: number; task: number }
@@ -101,13 +107,14 @@ export const api = {
     return j<{ items: Task[]; total: number }>(`/api/tasks?${params}`)
   },
   taskDetail: (id: number) => j<{ task: Task }>(`/api/task/detail?id=${id}`),
-  images: (batch: number, f: { rating?: number; fav?: number; lora?: string; ratio?: string; q?: string; scope?: string; sort?: string; limit?: number; offset?: number; unrated?: number; name?: string; unet?: string; source?: string; tag?: string; date_from?: number; date_to?: number } = {}) => {
+  images: (batch: number, f: { rating?: number; fav?: number; lora?: string; ratio?: string; q?: string; scope?: string; sort?: string; limit?: number; offset?: number; unrated?: number; name?: string; unet?: string; source?: string; tag?: string; date_from?: number; date_to?: number; compact?: number } = {}) => {
     const qs = Object.entries(f).filter(([, v]) => v !== '' && v !== undefined && v !== null)
       .map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join('&')
     return j<{ items: ImageRow[]; total: number; limit: number; offset: number; has_more: number }>(
       `/api/images?batch=${batch}` + (qs ? '&' + qs : ''))
   },
   imageDetail: (id: number) => j<any>('/api/image/detail?id=' + id),
+  imageSnapshot: (id: number) => j<{ snapshot: string }>('/api/image/snapshot?id=' + id),
   imageUpscale: (id: number, target: 3 | 4, batch: number) =>
     j<{ ok: boolean; task: number; batch: number; target: number; error?: string }>(
       '/api/image/upscale', { id, target, batch }),

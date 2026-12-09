@@ -241,7 +241,8 @@ def gallery_facets(batch: int = 0, scope: str = "batch"):
 def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", ratio: str = "", q: str = "",
            scope: str = "batch", sort: str = "", limit: int = 200, offset: int = 0,
            unrated: int = 0, has_more: int = 0, name: str = "", unet: str = "",
-           source: str = "", tag: str = "", date_from: int = 0, date_to: int = 0):
+           source: str = "", tag: str = "", date_from: int = 0, date_to: int = 0,
+           compact: int = 0):
     """作品查询：筛选/搜索/排序全部在数据库完成，支持分页与按需加载（不再有隐藏数量上限）。"""
     where, args = [], []
     if scope == "all":
@@ -307,8 +308,31 @@ def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", rati
     off = max(0, int(offset or 0))
     total = DB.q(f"SELECT COUNT(*) n FROM images i LEFT JOIN tasks t ON t.id=i.task_id{w}",
                  tuple(args), one=True)["n"]
-    rows = DB.q(f"SELECT i.*, t.name FROM images i LEFT JOIN tasks t ON t.id=i.task_id{w}"
-                f" ORDER BY {order} LIMIT ? OFFSET ?", tuple(args) + (lim, off))
+    if compact:
+        # 工作台轮询只要卡片摘要：快照在主线程里解析成几个字段，避免每 2.5 秒搬运整批 JSON
+        rows = DB.q(
+            f"SELECT i.id,i.task_id,i.batch_id,i.path,i.thumb,i.w,i.h,i.seed,i.loras,"
+            f"i.seconds,i.rating,i.fav,i.meta_ok,i.created_at,t.name,"
+            f"CASE WHEN json_valid(i.snapshot) THEN json_extract(i.snapshot,'$.unet') END AS s_unet,"
+            f"CASE WHEN json_valid(i.snapshot) THEN json_extract(i.snapshot,'$.steps') END AS s_steps,"
+            f"CASE WHEN json_valid(i.snapshot) THEN json_extract(i.snapshot,'$.cfg') END AS s_cfg,"
+            f"CASE WHEN json_valid(i.snapshot) THEN json_extract(i.snapshot,'$.sampler') END AS s_sampler,"
+            f"CASE WHEN json_valid(i.snapshot) THEN json_extract(i.snapshot,'$.scheduler') END AS s_scheduler,"
+            f"CASE WHEN json_valid(i.snapshot) THEN json_extract(i.snapshot,'$.upMode') END AS s_upmode,"
+            f"CASE WHEN json_valid(i.snapshot) THEN json_extract(i.snapshot,'$.up') END AS s_up,"
+            f"CASE WHEN json_valid(i.snapshot) THEN json_array_length(i.snapshot,'$.loras') ELSE 0 END AS s_loras"
+            f" FROM images i LEFT JOIN tasks t ON t.id=i.task_id{w}"
+            f" ORDER BY {order} LIMIT ? OFFSET ?", tuple(args) + (lim, off))
+        for row in rows:
+            row["summary"] = {
+                "unet": row.pop("s_unet"), "steps": row.pop("s_steps"), "cfg": row.pop("s_cfg"),
+                "sampler": row.pop("s_sampler"), "scheduler": row.pop("s_scheduler"),
+                "upMode": row.pop("s_upmode"), "up": row.pop("s_up"),
+                "loras": row.pop("s_loras") or 0,
+            }
+    else:
+        rows = DB.q(f"SELECT i.*, t.name FROM images i LEFT JOIN tasks t ON t.id=i.task_id{w}"
+                    f" ORDER BY {order} LIMIT ? OFFSET ?", tuple(args) + (lim, off))
     more = 1 if (off + len(rows)) < total else 0
     if has_more:
         more = 1 if more else 0
@@ -1610,6 +1634,7 @@ def image_detail(id: int):
         "loras": snap.get("loras") or file_meta.get("loras") or [],
         "workflow": snap.get("workflow") or {},
         "created_from": created_from,
+        "disableNeg": bool(snap.get("disableNeg")),
         "meta_ok": im.get("meta_ok"),
         "file_meta": _fm,
         "snapshot_source": snap_src,
@@ -1619,6 +1644,19 @@ def image_detail(id: int):
         }.items() if v in (None, "", 0)]),
     }
     return detail
+
+
+@app.get("/api/image/snapshot")
+def image_snapshot(id: int):
+    """按需取单张完整快照：工作台 compact 轮询后，复用参数时再补这一张。"""
+    row = DB.q("SELECT i.snapshot, t.snapshot AS task_snapshot FROM images i "
+               "LEFT JOIN tasks t ON t.id=i.task_id WHERE i.id=?", (id,), one=True)
+    if not row:
+        raise HTTPException(404, "作品不存在")
+    raw = row.get("snapshot") or row.get("task_snapshot")
+    if not raw:
+        raise HTTPException(404, "该作品没有参数快照")
+    return {"snapshot": raw}
 
 
 REVIEW_CATEGORIES = tuple(f"{stars}星" for stars in range(1, 6)) + ("喜欢",)

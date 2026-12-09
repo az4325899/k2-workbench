@@ -175,6 +175,7 @@ ${p.value.negative || ''}`)
       <section>
         <div class="grp">
           最终生效提示词
+          <span v-if="d.disableNeg" class="tagwarn" title="该任务主动禁用了反向条件，未使用通用/系统默认负面">反向已禁用</span>
           <div class="grow"></div>
           <button class="ghost tiny" @click="openPrompt">大窗口</button>
           <button class="ghost tiny" @click="copy(p.final, '最终提示词')">复制</button>
@@ -303,6 +304,8 @@ section{border-bottom:1px solid var(--border-subtle);padding:10px 12px}
 .acts{display:flex;gap:6px;flex-wrap:wrap}
 .acts button{font-size:var(--fs-11-5);padding:4px 8px}
 .warn{color:var(--warning);padding:6px 12px}
+.tagwarn{font-size:var(--fs-10-5);line-height:16px;padding:0 5px;border:1px solid rgba(214,180,119,.5);
+  border-radius:3px;color:var(--warning);font-weight:500}
 .small{font-size:var(--fs-10-5)}
 .ledit{display:flex;flex-direction:column;gap:5px;margin-top:8px;padding:8px;background:var(--bg-input);border-radius:var(--r-sm)}
 .lerow{display:grid;grid-template-columns:1fr 58px 58px;gap:6px;align-items:center;font-size:var(--fs-11)}

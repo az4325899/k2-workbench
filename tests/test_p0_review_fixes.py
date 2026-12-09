@@ -102,6 +102,35 @@ def test_regen_preserves_seed_zero(env):
     assert json.loads(task["snapshot"])["seed"] == 0
 
 
+def test_images_compact_returns_summary_and_snapshot_on_demand(env):
+    """工作台轮询只拿摘要；完整快照用 image/snapshot 单张补取。"""
+    bid, (tid,) = _batch(env, 1)
+    snap = {"unet": "u.safetensors", "steps": 8, "cfg": 1.5, "sampler": "euler",
+            "scheduler": "simple", "upMode": "direct", "up": 1,
+            "loras": [{"name": "A.safetensors", "weight": 0.6, "clipWeight": 0}]}
+    iid = env.x("INSERT INTO images(batch_id,task_id,path,thumb,w,h,seed,prompt,neg,snapshot,created_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,0)",
+                (bid, tid, "x.png", "x.png", 512, 512, 3, "secret prompt", "bad", json.dumps(snap)))
+    row = app_mod.images(batch=bid, compact=1)["items"][0]
+    assert "snapshot" not in row and "prompt" not in row and "neg" not in row
+    assert row["summary"]["steps"] == 8 and row["summary"]["loras"] == 1
+    assert row["summary"]["upMode"] == "direct"
+    full = app_mod.image_snapshot(iid)
+    assert json.loads(full["snapshot"])["unet"] == "u.safetensors"
+
+
+def test_image_detail_exposes_disabled_negative(env):
+    bid, (tid,) = _batch(env, 1)
+    snap = {"unet": "u", "clip": "c", "vae": "v", "steps": 8, "cfg": 1, "sampler": "euler",
+            "scheduler": "simple", "disableNeg": True, "rawPrompt": "a girl",
+            "finalPrompt": "a girl", "loras": []}
+    iid = env.x("INSERT INTO images(batch_id,task_id,path,w,h,seed,prompt,neg,snapshot,created_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?,0)",
+                (bid, tid, "missing.png", 512, 512, 1, "a girl", "", json.dumps(snap)))
+    detail = app_mod.image_detail(iid)
+    assert detail["disableNeg"] is True
+
+
 def test_regen_none_seed_is_random(env):
     bid, (tid,) = _batch(env, 1)
     core.freeze_batch(bid, [tid])

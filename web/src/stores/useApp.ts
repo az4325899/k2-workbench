@@ -152,7 +152,8 @@ export async function refresh() {
   if (!batch) { await pullState(); return }
   try {
     // 列表只需要状态与名称：brief 不带提示词和快照，避免每次轮询搬运几十 MB
-    const [tasks, images] = await Promise.all([api.tasks(batch, true), api.images(batch, { scope: S.viewScope })])
+    // 工作台只要卡片摘要：完整快照在复用动作时按单张补取，轮询不再搬整批 snapshot
+    const [tasks, images] = await Promise.all([api.tasks(batch, true), api.images(batch, { scope: S.viewScope, compact: 1 })])
     if (request === refreshRequest && batch === S.batch) {
       S.tasks = tasks.items
       S.images = images.items

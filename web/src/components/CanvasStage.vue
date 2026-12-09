@@ -44,17 +44,20 @@ const summary = computed(() => {
   if (!im) return null
   let snap: any = {}
   try { snap = JSON.parse(im.snapshot || '{}') } catch { snap = {} }
+  // compact 轮询只有 summary；完整快照只在复用动作时按单张取
+  const s = im.summary || {}
   const base = (v: string) => String(v || '').split(/[\\/]/).pop()?.replace(/\.(safetensors|gguf|ckpt)$/i, '') || '—'
+  const loras = Array.isArray(snap.loras) ? snap.loras.length : (s.loras ?? 0)
   return {
-    unet: base(snap.unet),
-    steps: snap.steps ?? '—',
-    cfg: snap.cfg ?? '—',
-    sampler: snap.sampler || '—',
-    scheduler: snap.scheduler || '—',
+    unet: base(snap.unet || s.unet || ''),
+    steps: snap.steps ?? s.steps ?? '—',
+    cfg: snap.cfg ?? s.cfg ?? '—',
+    sampler: snap.sampler || s.sampler || '—',
+    scheduler: snap.scheduler || s.scheduler || '—',
     seed: im.seed ?? '—',
     size: `${im.w} × ${im.h}`,
-    up: String(snap.upMode || 'latent') === 'direct' ? '单阶段直出' : `二阶段 ×${snap.up ?? 2}`,
-    loras: (snap.loras || []).length,
+    up: String(snap.upMode || s.upMode || 'latent') === 'direct' ? '单阶段直出' : `二阶段 ×${snap.up ?? s.up ?? 2}`,
+    loras,
   }
 })
 
