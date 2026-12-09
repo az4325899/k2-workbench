@@ -241,6 +241,21 @@ function toggleFavOnline(id: number, model?: any) {
 }
 
 const detailCache = new Map<number, any>()
+const detailInflight = new Map<number, Promise<any>>()
+/** 样图放大预览：只点开时才取大图，平时列表用小图，避免切换时同时解码多张大图 */
+const imagePreview = ref<{ src: string; label: string } | null>(null)
+function openImage(url: string, label = '') {
+  if (!url) return
+  imagePreview.value = { src: img(url, 1400), label }
+}
+function openAssetImage(path: string, label = '') {
+  if (!path) return
+  imagePreview.value = { src: assetImg(path), label }
+}
+function closeImage() { imagePreview.value = null }
+function onPreviewKey(e: KeyboardEvent) {
+  if (e.key === 'Escape' && imagePreview.value) { e.stopPropagation(); closeImage() }
+}
 function rememberDetail(id: number, model: any) {
   detailCache.set(id, model)
   if (detailCache.size > 60) detailCache.delete(detailCache.keys().next().value as number)
@@ -259,6 +274,7 @@ function cancelPrefetch() { clearTimeout(prefetchTimer) }
 
 async function openModel(m: any) {
   const request = ++detailRequest
+  cancelPrefetch()
   const cached = detailCache.get(m.id)
   sel.value = cached || m
   selVer.value = 0
@@ -266,11 +282,17 @@ async function openModel(m: any) {
   if (cached) { detailLoading.value = false; return }
   detailLoading.value = true
   try {
-    const r = await api.civModel(m.id)
+    let pending = detailInflight.get(m.id)
+    if (!pending) {
+      pending = api.civModel(m.id)
+      detailInflight.set(m.id, pending)
+    }
+    const r = await pending
     if (request === detailRequest) { sel.value = r.model; rememberDetail(m.id, r.model) }
   } catch (e: any) {
     if (request === detailRequest) detailError.value = e.message || '未知错误'
   } finally {
+    detailInflight.delete(m.id)
     if (request === detailRequest) detailLoading.value = false
   }
 }
@@ -643,6 +665,7 @@ async function mountToWork(a: any, useAuthorWeight = false) {
 
 /* ---------------- 生命周期 ---------------- */
 onMounted(() => {
+  window.addEventListener('keydown', onPreviewKey)
   search()
   loadAssets()
   loadDls()
@@ -654,6 +677,7 @@ onMounted(() => {
   }, 1200)
 })
 onUnmounted(() => {
+  window.removeEventListener('keydown', onPreviewKey)
   onlineRequest++
   detailRequest++
   assetsRequest++
@@ -787,6 +811,7 @@ onUnmounted(() => {
         <div v-else-if="detailError" class="hint" role="alert">
           读取详情失败（{{ detailError }}） <button class="ghost tiny" @click="openModel(sel)">重试</button>
         </div>
+        <template v-if="!detailLoading && !detailError">
         <div class="chips">
           <span class="chip">{{ sel.type }}</span>
           <span class="chip" :class="{ bad: sel.nsfw }">{{ sel.nsfw ? '含成人内容' : '安全' }}</span>
@@ -816,8 +841,11 @@ onUnmounted(() => {
           <button class="ghost" @click="openUrl(sel.url)">在浏览器打开</button>
         </div>
         <div class="samples">
-          <figure v-for="(im, i) in (cv?.images || [])" :key="i">
-            <img v-if="im.url && !isVideo(im) && !broken.has(img(im.url, 420))" :src="img(im.url, 420)" loading="lazy" alt="" @error="recordImageError" />
+          <figure v-for="(im, i) in (cv?.images || [])" :key="i"
+                  :class="{ zoomable: im.url && !isVideo(im) }" :title="im.url && !isVideo(im) ? '点击放大样图' : ''"
+                  @click="im.url && !isVideo(im) && openImage(im.url, sel.name)">
+            <img v-if="im.url && !isVideo(im) && !broken.has(img(im.url, 320))" :src="img(im.url, 320)"
+                 loading="lazy" decoding="async" alt="" @error="recordImageError" />
             <div v-else class="noimg small">{{ isVideo(im) ? '视频样图' : '样图不可用' }}</div>
           </figure>
         </div>
@@ -828,6 +856,7 @@ onUnmounted(() => {
           <summary>作者原始介绍</summary>
           <div class="html" v-html="sel.description || '未提供'"></div>
         </details>
+        </template>
       </aside>
     </div>
 
@@ -919,7 +948,9 @@ onUnmounted(() => {
 
         <div class="samples">
           <figure v-for="im in aSel.images" :key="im.id" class="sa">
-            <img v-if="im.path && !broken.has(assetImg(im.path))" :src="assetImg(im.path)" loading="lazy" alt="" @error="recordImageError" />
+            <img v-if="im.path && !broken.has(assetImg(im.path))" :src="assetImg(im.path)" loading="lazy" decoding="async"
+                 alt="" class="zoomable" title="点击放大样图"
+                 @click="openAssetImage(im.path, aSel.zh || aSel.name || aSel.file)" @error="recordImageError" />
             <div v-else class="noimg">样图不可用</div>
             <div class="ops">
               <button class="mini" :class="{ on: im.is_cover }" :disabled="busyAsset === aSel.id" @click="setCover(im.id)">封面</button>
@@ -1066,6 +1097,11 @@ onUnmounted(() => {
       </div>
     </div>
 
+    <div v-if="imagePreview" class="imgmask" role="dialog" aria-modal="true" aria-label="样图预览"
+         @click.self="closeImage">
+      <button class="imgclose" @click="closeImage">关闭</button>
+      <img :src="imagePreview.src" :alt="imagePreview.label || '样图预览'" />
+    </div>
   </main>
 </template>
 
@@ -1173,6 +1209,13 @@ figcaption i.dim{color:var(--text-group)}
 .samples{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
 .samples figure{position:relative;aspect-ratio:3/4;overflow:hidden;border-radius:3px;background:#111;margin:0}
 .samples img{width:100%;height:100%;object-fit:cover;display:block}
+.samples figure.zoomable{cursor:zoom-in}
+.samples img.zoomable{cursor:zoom-in}
+.imgmask{position:fixed;inset:0;z-index:96;display:grid;place-items:center;padding:24px;background:rgba(4,4,5,.9)}
+.imgmask img{max-width:94vw;max-height:90vh;object-fit:contain;border-radius:4px;box-shadow:0 18px 60px #000c}
+.imgclose{position:fixed;right:18px;top:16px;height:30px;padding:0 12px;border:1px solid rgba(255,255,255,.22);
+  border-radius:4px;background:#1b1c1f;color:#e6e7ea;cursor:pointer;font-size:var(--fs-11-5)}
+.imgclose:hover{background:#26272b}
 .samples .ops{position:absolute;left:0;right:0;bottom:0;display:flex;gap:2px;padding:2px;background:#000000a0}
 .mini{font-size:var(--fs-9);padding:1px 4px;border-radius:2px;border:1px solid rgba(255,255,255,.2);background:#000000c0;color:#ddd}
 .mini.on{border-color:var(--accent);color:var(--accent)}
