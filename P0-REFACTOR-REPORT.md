@@ -1,6 +1,6 @@
 # K2 Workbench UI/UX 专项交付报告
 
-分支 `refactor/p0-workbench` 从 `54305a5` 开发，提交保留于本地。本报告包含 P0 工作台重构、P1 矩阵与批量导入、P2 操作效率及专项验收；前几节记录早期交付时的状态，最终结果见 §5.11、§6 和 §9。
+分支 `refactor/p0-workbench` 从 `54305a5` 开发，提交保留于本地。本报告涵盖 P0 工作台重构、P1 矩阵与批量导入、P2 操作效率及专项验收。§5.11 记录专项验收，§5.12 记录后续的 Krea 2 超长构图修复与实图对照，§6 列出尚未验收的项目。
 
 实际运行环境为 Windows 10、Python 3.13、本机 ComfyUI 和 8 GB RTX 3060 Ti。验证使用独立 SQLite 副本、隔离客户端和单独输出目录。
 
@@ -280,20 +280,33 @@ README.md                             | 测试项数与工作台说明
 | CFG × Steps 预设 | 隔离批次 #49、任务 #8404–#8415，12 张 384×384 PNG，CFG 1.5/1.6/1.7/1.8 × Steps 8/12/16，Seed 均为 3004。逐格检查真实 ComfyUI 历史、任务归属、尺寸与 `krea_studio` PNG 文本。用首格回工作台，确认前配置未变，确认后 CFG 从 1.6 变为 1.5，Seed 3004 与禁用反向同步恢复。 |
 | 固定 LoRA 与队列焦点 | 任务 #9036、#9037 的两份 LoRA 使用模型权重 0.42/0.58 和 CLIP 权重 0.12/−0.17，CFG 1.75，真实出图。运行时暂停保留当前成图，继续派发下一张，停止派发后 #9038 仍待生成。运行过程中修改另一个批次，旧任务仍为 CFG 1.75；另一个批次按新的 CFG 1.8 成图。 |
 | 分组随机 LoRA | 初次挑选的文件未达到当前模型兼容阈值，因此未挂载。改用本机兼容接口确认的两个候选组后，任务 #9079 各抽一款并实际成图，额外禁用的候选未被抽中。 |
-| 2K 与 4K | #9052 双阶段以 832×2048 落盘，#9065 三阶段以 1280×3840 落盘。两者均核对了快照、真实工作流、尺寸和 PNG。4K 样片的构图缺陷单列于 §6。 |
+| 2K 与 4K | #9052 双阶段以 832×2048 落盘，#9065 三阶段以 1280×3840 落盘。两者均核对了快照、真实工作流、尺寸和 PNG。4K 原始样片曾出现重复构图，修复与对照见 §5.12。 |
 | 运行中重启 | #9065 与 #9080 在隔离 Studio 重启后沿用原 `prompt_id`、`client_id` 和 `attempt_id`，两张均只尝试一次、各保存一张原图。#9080 数据库记录了「重启后仍在 ComfyUI 队列」，ComfyUI 历史均为 `success`。 |
 | 批量文件格式 | 真实 FastAPI/SQLite 用 360、160、100 条同结构样本分别入队 360、160、100 条，重复解析识别相同数量。验收样本包含中文标题、英文正文、统一前后缀和比例。 |
 
 证据在本机 `../test-results/p012-finish-hbwpuaeb/`，含 [矩阵预览](../test-results/p012-finish-hbwpuaeb/matrix-preview-seed0.png)、[12 格真实成图](../test-results/p012-finish-hbwpuaeb/matrix-12-real.jpg)、[实时采样底栏](../test-results/p012-finish-hbwpuaeb/live-sampling.png)、[2K 原图](../test-results/p012-finish-hbwpuaeb/output/001_A_documentary_architectural_photograph_o_9052_a1.png)、[4K 原图](../test-results/p012-finish-hbwpuaeb/output/001_A_documentary_architectural_photograph_o_9065_a1.png) 和 [512×1536 首采原图](../test-results/p012-finish-hbwpuaeb/output/001_A_documentary_architectural_photograph_o_9081_a1.png)。
 
+### 5.12 Krea 2 超长画幅构图修复（`5844998`）
+
+原 4K 样片 #9065 上下重复了月台、灯列和山景。节点 1–8 一致的 512×1536 首采 #9081 已复现。保持提示词、Seed 7003、CFG 1.7 和 8 步，384×1152 的 1:3 样本仍出现重复，而 512×1152 的首采得到连续的单幅场景。
+
+Krea 2 的 1:3、3:1 及更极端画幅会先用约 4:9 或 9:4 的画幅首采，首采长边上限为 1152，再居中取景到目标画幅。取景会裁掉两侧或上下边缘，保留最终宽高；多阶段继续按所选参数重绘。工作台显示实际首采尺寸。原 Seed 复现继续使用作品已冻结的工作流。
+
+| 实测场景 | 修复前 | 修复后 |
+|---|---|---|
+| 单阶段 512×1536 | [首采原图](../test-results/p012-finish-hbwpuaeb/output/001_A_documentary_architectural_photograph_o_9081_a1.png)出现上下重复 | [修复后原图](../test-results/p012-finish-hbwpuaeb/aspect-fixed-first.png)为连续的单一月台场景，尺寸保持 512×1536 |
+| 三阶段 1280×3840 | [旧版 4K 原图](../test-results/p012-finish-hbwpuaeb/output/001_A_documentary_architectural_photograph_o_9065_a1.png)上下重复 | [修复后 4K 原图](../test-results/p012-finish-hbwpuaeb/aspect-fixed-4k.png)保持 1280×3840，三阶段输出为连续构图 |
+
+12 项定向测试通过，覆盖超长画幅工作流、原 Seed 兼容和普通画幅回归。TypeScript 检查与 Vite 构建通过。此次实图复验限于原缺陷样本及尺寸对照。
+
 ---
 
 ## 6. 剩余验收范围
 
-- **4K 的 1:3 样片画质未通过。** #9065 的上、下两段分别重复月台、灯列和山景。#9081 使用同一提示词、Seed 7003、CFG 1.7 和 8 步仅跑首采，节点 1–8 逐项一致，512×1536 原图中已经有相同的上下重复构图。这把该样片的问题定位到首采阶段。哪个因素触发重复仍待验证，其他画幅和工作流的画质需单独验证。
+- Krea 2 其他提示词、画幅和模型组合的画质为 `NOT_TESTED`。原 1:3 样片的重复构图已修复并用真实 ComfyUI 复验。
 - 原始 360／160／100 条 Markdown 文件未随任务提供。真实服务已验证同规模、含中文标题与英文提示词的验收样本，原始文件为 `NOT_TESTED`。
 - 完整在线大模型下载落盘为 `NOT_TESTED`。真实网络链路已验证 `307 → 206`、1,024 字节传输及跨域认证处理。下载重试另有后端用例。
-- 最终专项构建在隔离实例已验证。生产 8788 的启动任务已取消，最终版本在生产端加载和浏览器验收为 `NOT_TESTED`。
+- `eb87ee5` 的专项构建在隔离实例已验证。`5844998` 的前端已构建并更新本机静态入口。按用户要求暂缓整体验收，生产 8788 加载及最新版浏览器验收为 `NOT_TESTED`。
 
 ---
 
@@ -309,8 +322,8 @@ README.md                             | 测试项数与工作台说明
 
 ## 8. 回滚方法
 
-- 前端入口回退：将 `../test-results/p012-finish-hbwpuaeb/production-index.before.html` 复制回 `dist/index.html`，旧入口引用的资源仍保留在 `dist/assets/`。
-- 整体回退：从独立工作树签出 `54305a5`，或在保留本地改动之后切回 `main`，于 `web/` 执行 `npm run build`，再用对应版本的 `launcher.py` 启动。
+- 单独回退构图修复：使用 `e4d2be4` 的源码构建，或通过 `git revert 5844998` 撤销该功能提交后重建。修复前的静态入口另存为 `../test-results/p012-finish-hbwpuaeb/aspect-production-index.before.html`，引用的资源仍在 `dist/assets/`。
+- 回退整个专项：从独立工作树签出 `54305a5`，或在保留本地改动之后切回 `main`，于 `web/` 执行 `npm run build`，再用对应版本的 `launcher.py` 启动。专项静态入口更新前的入口另存为 `../test-results/p012-finish-hbwpuaeb/production-index.before.html`。
 - 数据库结构仍为版本 4。此次实跑使用生产库的独立副本，生产库无需迁移或回滚。
 
 ---
@@ -326,9 +339,10 @@ README.md                             | 测试项数与工作台说明
 | `d67a450`、`b55c93d`、`3a0155c` | 导入预览、矩阵交接、轮询精简、反向标识和快捷键 |
 | `69a0416`、`d4de068` | 模型下载、收藏、封面与样图 |
 | `daa98d5`、`c660970` | 近期作品条、画廊入口和复用回归修复 |
-| `eb87ee5` | 最终专项功能及矩阵回归用例 |
+| `eb87ee5`、`e4d2be4` | 专项功能、矩阵回归用例与验收报告 |
+| `5844998` | Krea 2 超长首采构图、检查器尺寸和原 Seed 兼容 |
 
-最终专项客户端与真实 GPU 验收在隔离实例 8794 完成。8788 的历史验收对应早期提交，最终专项版本的生产启动任务已取消。重新构建后逐字节比对 Chromium 已验收的 5 个文件，结果一致。本机 `dist/index.html` 已离线切到该构建，入口 SHA-256 为 `7c2535cf657c51c9dcf98b7a96508cb2d6731f0cdf1e0eed029e41d010d3ca01`。
+`eb87ee5` 的 Chromium 验收在隔离实例 8794 完成。`5844998` 的修复用真实 ComfyUI 单独复验，5 个前端构建文件已复制到本机 `dist/` 并逐字节校验，旧入口保留。8788 的既有验收记录对应早期提交，本轮未重启生产服务。
 
 截图见 `docs/p0-refactor/`：
 
