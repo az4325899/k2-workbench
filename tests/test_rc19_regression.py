@@ -341,7 +341,7 @@ def test_refine_steps_follow_batch_instead_of_hardcoded_16(env):
     assert app_mod._refine_params(bid, None, None) == (6, 0.25)
 
 
-def test_refine_plan_uses_requested_steps_single_pass(env):
+def _refine_fixture(env):
     db, _loras, root = env
     bid, iid, path = _seed_image(db, root, "A")
     workflow = {
@@ -356,10 +356,16 @@ def test_refine_plan_uses_requested_steps_single_pass(env):
         "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["5", 0]}},
     }
     snap = {"unet": "u.safetensors", "clip": "c.safetensors", "vae": "v.safetensors",
-            "steps": 8, "seed": 7, "ratio": "1:1", "workflow": workflow}
+            "steps": 8, "seed": 7, "ratio": "1:1", "workflow": workflow,
+            "loras": [{"name": "A.safetensors", "weight": 0.5}], "cfg": 1.0}
     Image.new("RGB", (128, 192), (7, 7, 7)).save(path)      # 精修要求源图 ≥64px
     db.x("UPDATE images SET snapshot=?, w=128, h=192 WHERE id=?", (json.dumps(snap), iid))
-    im = dict(db.q("SELECT * FROM images WHERE id=?", (iid,), one=True))
+    return dict(db.q("SELECT * FROM images WHERE id=?", (iid,), one=True))
+
+
+def test_refine_plan_uses_requested_steps_single_pass(env):
+    root = env[2]
+    im = _refine_fixture(env)
     plan, _key, _name, _source, _stage, _digest = app_mod._favorite_refine_plan(
         im, 1920, [str(root)], 8, 0.25)
     sampler = next(n["inputs"] for n in plan["workflow"].values() if n["class_type"] == "KSampler")
@@ -367,7 +373,28 @@ def test_refine_plan_uses_requested_steps_single_pass(env):
     assert plan["upMode"] == "direct" and plan["up"] == 1, "精修必须是单次直出，不能改成二采"
     assert plan["outW"] == 1920 or plan["outH"] == 1920
     assert plan["refine"]["steps"] == 8 and plan["refine"]["denoise"] == 0.25
-    assert plan["steps"] == 8 and plan["denoise"] == 0.25
+    assert plan["refine"]["mode"] == "refine"
+    classes = {n["class_type"] for n in plan["workflow"].values()}
+    assert "LoadImage" in classes and "VAEEncodeTiled" in classes
+
+
+def test_regen_mode_generates_from_empty_latent(env):
+    """同参重绘：不读原图，用原 seed/LoRA/CFG/提示词在目标尺寸从零出图。"""
+    root = env[2]
+    im = _refine_fixture(env)
+    plan, _key, _name, _source, stage, _digest = app_mod._favorite_refine_plan(
+        im, 1920, [str(root)], 8, 0.25, "regen")
+    assert stage is None, "从零重绘不需要把原图送进 ComfyUI"
+    classes = [n["class_type"] for n in plan["workflow"].values()]
+    assert "EmptyLatentImage" in classes
+    assert "LoadImage" not in classes and "VAEEncodeTiled" not in classes
+    sampler = next(n["inputs"] for n in plan["workflow"].values() if n["class_type"] == "KSampler")
+    assert sampler["steps"] == 8 and sampler["denoise"] == 1.0
+    assert sampler["cfg"] == 1.0 and sampler["seed"] == im["seed"], "必须沿用原 CFG 与种子"
+    latent = next(n["inputs"] for n in plan["workflow"].values() if n["class_type"] == "EmptyLatentImage")
+    assert max(latent["width"], latent["height"]) == 1920
+    assert plan["refine"]["mode"] == "regen"
+    assert plan["outW"] == 1920 or plan["outH"] == 1920
 
 
 def test_workbench_tasks_brief_has_no_snapshot_or_prompt(env):

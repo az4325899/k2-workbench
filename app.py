@@ -120,6 +120,8 @@ class RefineFavoritesReq(BaseModel):
     # 留空时沿用目标批次的步数（再退到全局设置），不再固定 16 步
     steps: int | None = Field(default=None, ge=1, le=80)
     denoise: float | None = Field(default=None, gt=0, le=1)
+    # refine=以原图为起点放大重绘；regen=同一套参数在目标尺寸从零重绘
+    mode: Literal["refine", "regen"] = "refine"
 
 
 class ExportReq(BaseModel):
@@ -3480,7 +3482,8 @@ def _refine_params(batch_id: int, steps: int | None, denoise: float | None) -> t
 
 
 def _favorite_refine_plan(im: dict, edge: int, roots: list[str],
-                          steps: int = 16, denoise: float = 0.25):
+                          steps: int = 16, denoise: float = 0.25, mode: str = "refine"):
+    """mode='refine' 以原图为起点放大重绘；mode='regen' 用同一套参数在目标尺寸从零重绘。"""
     snapshot = json.loads(im.get("snapshot") or "{}")
     source = snapshot.get("workflow") if isinstance(snapshot, dict) else None
     if not isinstance(source, dict) or not source or any(not snapshot.get(k) for k in ("unet", "clip", "vae")):
@@ -3503,15 +3506,17 @@ def _favorite_refine_plan(im: dict, edge: int, roots: list[str],
     scale = max(common, edge // max(unit_w, unit_h))
     fw, fh = unit_w * scale, unit_h * scale
     digest = _review_digest(path)
-    stage = f"studio_refine/{digest}{extension}"
-    name = f"精修 · 作品{im['id']} · {im.get('name') or ''}"[:100]
-    steps, denoise = int(steps), float(denoise)
+    regen = mode == "regen"
+    stage = None if regen else f"studio_refine/{digest}{extension}"
+    name = f"{'重绘' if regen else '精修'} · 作品{im['id']} · {im.get('name') or ''}"[:100]
+    steps = int(steps)
+    denoise = 1.0 if regen else float(denoise)
     graph = build_refine_workflow(source, stage, seed, fw, fh, steps, denoise,
-                                  f"studio/refine_{im['id']}_{max(fw, fh)}")
+                                  f"studio/{'regen' if regen else 'refine'}_{im['id']}_{max(fw, fh)}")
     cfg_hash = core.sha(json.dumps([im["id"], graph], sort_keys=True))
     ratio = snapshot.get("ratio") or im.get("ratio") or f"{unit_w}:{unit_h}"
     refine = {"sourceImageId": im["id"], "sha256": digest, "sourceSteps": snapshot.get("steps"),
-              "steps": steps, "denoise": denoise}
+              "steps": steps, "denoise": denoise, "mode": "regen" if regen else "refine"}
     snapshot.update(seed=seed, bw=width, bh=height, fw=fw, fh=fh, stage2w=fw, stage2h=fh,
                     outW=fw, outH=fh, ratio=ratio, workflow=graph, frozen_at=now(),
                     derived_from_image=im["id"], steps=steps, denoise=denoise,
@@ -3538,10 +3543,12 @@ def refine_favorites(r: RefineFavoritesReq):
             skipped.append({"id": iid, "reason": "作品不存在或未收藏"})
             continue
         try:
-            snap, key, name, source, stage, digest = _favorite_refine_plan(im, r.edge, roots, steps, denoise)
-            folder = _review_dir(comfy_input, "studio_refine")
-            os.makedirs(folder, exist_ok=True)
-            _review_copy(source, os.path.join(comfy_input, stage), digest)
+            snap, key, name, source, stage, digest = _favorite_refine_plan(
+                im, r.edge, roots, steps, denoise, r.mode)
+            if stage:                      # 从零重绘不需要把原图送进 ComfyUI input
+                folder = _review_dir(comfy_input, "studio_refine")
+                os.makedirs(folder, exist_ok=True)
+                _review_copy(source, os.path.join(comfy_input, stage), digest)
             candidates.append((iid, snap, key, name))
         except HTTPException as e:
             skipped.append({"id": iid, "reason": str(e.detail)})
@@ -3561,7 +3568,7 @@ def refine_favorites(r: RefineFavoritesReq):
             if found:
                 existing.append(found["id"])
                 continue
-            source_info = {"origin": "refine", **snap["refine"]}
+            source_info = {"origin": "regen" if r.mode == "regen" else "refine", **snap["refine"]}
             created.append(c.execute(
                 "INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,seed,w,h,status,snapshot,cfg_hash,creation_source,created_at) "
                 "VALUES(?,?,?,?,?,?,?,?,?,'pending',?,?,?,?)",

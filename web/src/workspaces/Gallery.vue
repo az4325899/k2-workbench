@@ -470,7 +470,7 @@ const sheetBox = ref<{ cols: number } | null>(null)
 const bulkBusy = ref<'' | 'regen' | 'sheet'>('')
 /** 画廊可能停在「全部批次」上，取当前可写入的目标批次 */
 const targetBatch = computed(() => S.batch || f.batch || 0)
-const refineBox = ref<{ ids: number[]; batch: number; edge: number; steps: number; denoise: number }>()
+const refineBox = ref<{ ids: number[]; batch: number; edge: number; steps: number; denoise: number; mode: 'refine' | 'regen' }>()
 const refineBusy = ref(false)
 const selectingFavorites = ref(false)
 const refineResult = ref<Awaited<ReturnType<typeof api.refineFavorites>>>()
@@ -507,7 +507,7 @@ async function askRefine(allFavorites = false) {
   if (!batch) return say('请先创建一个可用的目标批次')
   refineError.value = ''
   refineResult.value = undefined
-  refineBox.value = { ids, batch, edge: 2160, steps: Number(S.settings.steps) || 8, denoise: 0.25 }
+  refineBox.value = { ids, batch, edge: 2160, steps: Number(S.settings.steps) || 8, denoise: 0.25, mode: 'refine' }
   void syncRefineSteps(batch)
 }
 
@@ -528,7 +528,8 @@ async function doRefine() {
   refineBusy.value = true
   refineError.value = ''
   try {
-    refineResult.value = await api.refineFavorites(box.ids, box.batch, box.edge, box.steps, box.denoise)
+    refineResult.value = await api.refineFavorites(box.ids, box.batch, box.edge, box.steps,
+      box.mode === 'regen' ? 1 : box.denoise, box.mode)
     if (refineResult.value.tasks.length) say(`已创建 ${refineResult.value.tasks.length} 个精修任务`)
   } catch (error) {
     refineError.value = error instanceof ApiError && error.status === 404 && error.message === 'Not Found'
@@ -1155,8 +1156,20 @@ const ratioOpts = computed(() => {
 
     <div v-if="refineBox" class="mask" @click.self="!refineBusy && (refineBox = undefined)">
       <div ref="refinePanel" class="dlg" role="dialog" aria-modal="true" aria-labelledby="refine-title" tabindex="-1">
-        <h4 id="refine-title">批量精修 {{ refineBox.ids.length }} 张收藏</h4>
+        <h4 id="refine-title">{{ refineBox.mode === 'regen' ? '按原参数重绘' : '批量精修' }} {{ refineBox.ids.length }} 张收藏</h4>
         <p>按原图低强度重绘，保留画幅、种子、提示词、模型和 LoRA。每张创建一个独立任务。</p>
+        <div class="modes" role="radiogroup" aria-label="精修方式">
+          <label :class="{ on: refineBox.mode === 'refine' }">
+            <input v-model="refineBox.mode" type="radio" value="refine" :disabled="refineBusy || !!refineResult" />
+            <b>放大重绘</b>
+            <small>以原图为起点，保留构图与五官，只补放大后的细节</small>
+          </label>
+          <label :class="{ on: refineBox.mode === 'regen' }">
+            <input v-model="refineBox.mode" type="radio" value="regen" :disabled="refineBusy || !!refineResult" />
+            <b>同参重绘</b>
+            <small>不读原图，用同一 seed / LoRA / CFG / 提示词在该尺寸从零出图</small>
+          </label>
+        </div>
         <label class="opt refine-field"><span>目标批次</span>
           <select v-model.number="refineBox.batch" :disabled="refineBusy || !!refineResult"
                   @change="syncRefineSteps(refineBox.batch)">
@@ -1169,11 +1182,15 @@ const ratioOpts = computed(() => {
         </label>
         <label class="opt refine-field"><span>重绘强度</span>
           <input v-model.number="refineBox.denoise" class="mono" type="number" min="0.05" max="1" step="0.05"
-                 :disabled="refineBusy || !!refineResult" aria-label="精修重绘强度" />
+                 :disabled="refineBusy || !!refineResult || refineBox.mode === 'regen'" aria-label="精修重绘强度" />
         </label>
         <p class="mono dim refine-note">
           单次直出 {{ refineBox.edge }} px，无二次采样；实际采样 ≈
-          {{ Math.max(1, Math.round(refineBox.steps * refineBox.denoise)) }} 步（步数 × 强度）
+          {{ refineBox.mode === 'regen'
+            ? refineBox.steps
+            : Math.max(1, Math.round(refineBox.steps * refineBox.denoise)) }} 步
+          <template v-if="refineBox.mode === 'regen'">（从满噪声跑满 {{ refineBox.steps }} 步，同等尺寸下约为放大重绘的数倍耗时）</template>
+          <template v-else>（步数 × 强度；强度越低越贴近原图）</template>
         </p>
         <label class="opt refine-field"><span>精修长边</span>
           <select v-model.number="refineBox.edge" :disabled="refineBusy || !!refineResult">
@@ -1193,7 +1210,7 @@ const ratioOpts = computed(() => {
         </template>
         <div class="acts">
           <button class="ghost" :disabled="refineBusy" @click="refineBox = undefined">{{ refineResult ? '关闭' : '取消' }}</button>
-          <button v-if="!refineResult" class="primary" :disabled="refineBusy" @click="doRefine">{{ refineBusy ? '创建中…' : '创建精修任务' }}</button>
+          <button v-if="!refineResult" class="primary" :disabled="refineBusy" @click="doRefine">{{ refineBusy ? '创建中…' : (refineBox.mode === 'regen' ? '创建重绘任务' : '创建精修任务') }}</button>
           <button v-else-if="refineResult.tasks.length || refineResult.existing.length" class="primary"
                   @click="openBatchTasks(refineBox.batch, 'pending'); refineBox = undefined">去任务中心</button>
         </div>
@@ -1404,6 +1421,12 @@ const ratioOpts = computed(() => {
 .refine-field select{width:100%;min-width:0}
 .refine-field input{width:100%;min-width:0}
 .refine-note{margin:2px 0 0;font-size:var(--fs-11);color:var(--text-group)}
+.modes{display:grid;gap:6px;margin:8px 0}
+.modes label{display:grid;grid-template-columns:auto 1fr;gap:2px 8px;align-items:center;padding:7px 9px;
+  border:1px solid var(--border-subtle);border-radius:var(--r-sm);cursor:pointer;background:var(--bg-input)}
+.modes label.on{border-color:var(--border-selected);background:var(--bg-selected)}
+.modes b{font-size:var(--fs-12);font-weight:600;color:var(--text-primary)}
+.modes small{grid-column:2;color:var(--text-group);font-size:var(--fs-11)}
 .refine-skipped{max-height:120px;overflow:auto;margin:0;padding-left:20px;color:var(--text-secondary);font-size:var(--fs-12)}
 .reuse{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
 .reuse button{font-size:var(--fs-11-5);padding:4px 9px}

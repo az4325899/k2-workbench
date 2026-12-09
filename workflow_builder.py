@@ -137,9 +137,12 @@ def build_workflow(snap: dict, prompt: str, neg: str, seed: int, w: int, h: int,
     g["9"]["inputs"]["images"] = head
     return g
 
-def build_refine_workflow(source: dict, image: str, seed: int, width: int, height: int,
+def build_refine_workflow(source: dict, image: str | None, seed: int, width: int, height: int,
                           steps: int, denoise: float, prefix: str) -> dict:
-    """复用作品工作流实际的模型、LoRA 与条件链，仅替换采样起点和精修参数。"""
+    """复用作品工作流实际的模型、LoRA 与条件链。
+
+    image 有值 → 以原图为起点放大重绘（img2img）；image 为 None → 同参数在该尺寸重新出图（txt2img）。
+    """
     sampler = next((node["inputs"] for node in source.values() if node.get("class_type") == "KSampler"), None)
     decoder = next((node["inputs"] for node in source.values()
                     if node.get("class_type") in ("VAEDecode", "VAEDecodeTiled")), None)
@@ -176,9 +179,13 @@ def build_refine_workflow(source: dict, image: str, seed: int, width: int, heigh
     sample_w, sample_h = (max(8, round(n / 8) * 8) for n in (width, height))
     scale = {"upscale_method": "bicubic", "crop": "disabled"}
     tile = {"tile_size": 512, "overlap": 64, "temporal_size": 64, "temporal_overlap": 8}
-    pixels = add("LoadImage", {"image": image})
-    pixels = add("ImageScale", {**scale, "image": pixels, "width": sample_w, "height": sample_h})
-    latent = add("VAEEncodeTiled", {**tile, "pixels": pixels, "vae": vae})
+    if image:
+        pixels = add("LoadImage", {"image": image})
+        pixels = add("ImageScale", {**scale, "image": pixels, "width": sample_w, "height": sample_h})
+        latent = add("VAEEncodeTiled", {**tile, "pixels": pixels, "vae": vae})
+    else:
+        # 从零生成：与工作台常规出图一致，空 latent 起步，原图只提供画幅
+        latent = add("EmptyLatentImage", {"width": sample_w, "height": sample_h, "batch_size": 1})
     latent = add("KSampler", {**sampler, "latent_image": latent, "seed": seed, "steps": steps, "denoise": denoise})
     pixels = add("VAEDecodeTiled", {**tile, "samples": latent, "vae": vae})
     if (sample_w, sample_h) != (width, height):
