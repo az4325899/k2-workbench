@@ -40,6 +40,8 @@ export const S = reactive({
   detailId: 0,
   // 画廊 → 创作工作台的交接（复用后等用户确认再生成，不静默提交）
   handoff: null as null | { prompt?: string; neg?: string; seed?: number | null; label: string },
+  // 从工作台打开本批作品时，只覆盖这次进入画廊的初始筛选。
+  galleryBatch: null as number | null,
   // 画廊定位：从工作台当前结果点进来时要聚焦的作品
   galleryFocus: 0,
   galleryFocusViewer: false,

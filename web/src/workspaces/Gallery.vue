@@ -15,13 +15,16 @@ const LS = (k: string) => 'ks_g_' + k
 
 /* ---------------- 持久化状态（画廊独立于工作台） ---------------- */
 const saved = (() => { try { return JSON.parse(localStorage.getItem(LS('filters')) || '{}') } catch { return {} } })()
-// 默认看全部批次：只有用户在画廊里主动选过批次才停在该批次，不被工作台批次带偏
+const requestedBatch = S.galleryBatch
+S.galleryBatch = null
+const emptyFilters = { q: '', name: '', lora: '', unet: '', rating: 0, fav: false, ratio: '', source: '', tag: '', days: 0 }
+// 常规入口恢复画廊的筛选。从工作台进入时先显示目标批次的全部作品。
 const savedBatch = saved.picked === true && saved.batch != null ? Number(saved.batch) : 0
-const f = reactive({
+const f = reactive(requestedBatch === null ? {
   q: saved.q || '', name: saved.name || '', lora: saved.lora || '', unet: saved.unet || '',
   batch: savedBatch, rating: Number(saved.rating || 0), fav: !!saved.fav,
   ratio: saved.ratio || '', source: saved.source || '', tag: saved.tag || '', days: Number(saved.days || 0),
-})
+} : { ...emptyFilters, batch: requestedBatch })
 const layout = ref<Layout>((localStorage.getItem(LS('layout')) as Layout) || 'auto')
 const cardW = ref(Math.min(460, Math.max(140, Number(localStorage.getItem(LS('cardW')) || 220))))
 const gap = ref(Math.min(28, Math.max(0, Number(localStorage.getItem(LS('gap')) || 10))))
@@ -36,8 +39,10 @@ function defaultDetailW() {
 const savedDetailW = Number(localStorage.getItem(LS('detailW')) || 0)
 const detailW = ref(savedDetailW ? Math.min(560, Math.max(280, savedDetailW)) : defaultDetailW())
 
-watch([f, layout, cardW, gap, crop, sort, colsFixed], () => {
+watch(f, () => {
   localStorage.setItem(LS('filters'), JSON.stringify({ ...f, picked: true }))
+})
+watch([layout, cardW, gap, crop, sort, colsFixed], () => {
   localStorage.setItem(LS('layout'), layout.value)
   localStorage.setItem(LS('cardW'), String(cardW.value))
   localStorage.setItem(LS('gap'), String(gap.value))
@@ -94,7 +99,7 @@ let facetsRevision = 0
 let locateRevision = 0
 let offset = 0
 let timer: number | undefined
-let restoreInitialScroll = true
+let restoreInitialScroll = requestedBatch === null
 let autoTimer: number | undefined
 let pollTimer: number | undefined
 let pendingTotal: number | undefined
@@ -830,7 +835,7 @@ onUnmounted(() => {
 })
 
 function clearFilters() {
-  Object.assign(f, { q: '', name: '', lora: '', unet: '', rating: 0, fav: false, ratio: '', source: '', tag: '', days: 0 })
+  Object.assign(f, emptyFilters)
 }
 const moreCount = computed(() => [f.name, f.lora, f.ratio, f.source, f.tag, f.days].filter(Boolean).length)
 const activeFilters = computed(() => [f.q, f.name, f.lora, f.unet, f.rating, f.fav, f.ratio, f.source, f.tag, f.days]

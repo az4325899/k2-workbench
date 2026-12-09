@@ -67,11 +67,14 @@ function toggleMax() {
 /* ---------------- 画布动作（全部显式触发） ---------------- */
 function gotoQueue(filter: string) { openBatchTasks(S.batch, filter) }
 function openGallery() {
+  S.galleryBatch = S.batch || null
   S.galleryFocus = 0
   S.galleryFocusViewer = false
   S.ws = 'gallery'
 }
 const reuseBusy = ref(false)
+let batchRevision = 0
+watch(() => S.batch, () => { batchRevision++ }, { flush: 'sync' })
 const reusableParams = [
   'unet', 'clip', 'clipType', 'vae', 'steps', 'cfg', 'sampler', 'scheduler', 'denoise',
   'up', 'upMode', 'upSteps', 'upDen', 'upCfg', 'upSampler', 'upScheduler', 'upMax',
@@ -94,7 +97,8 @@ function promptOf(im: ImageRow, snap: any) {
   const neg = snap.rawNegative ?? snap.finalNegative ?? snap.negative ?? im.neg ?? ''
   return { prompt: String(prompt || ''), neg: String(neg || '') }
 }
-async function applyParams(snap: any) {
+async function applyParams(batch: number, snap: any, isCurrent: () => boolean) {
+  if (!isCurrent()) throw new Error('目标批次已切换，请重新选择作品复用')
   const patch: Record<string, any> = Object.fromEntries(
     reusableParams.filter(key => snap[key] != null).map(key => [key, snap[key]]))
   Object.assign(patch, {
@@ -115,11 +119,12 @@ async function applyParams(snap: any) {
     upCfg: snap.upCfg ?? snap.cfg, upSampler: snap.upSampler ?? snap.sampler,
     upScheduler: snap.upScheduler ?? snap.scheduler,
   })
-  await api.batchOverrides(S.batch, patch)
+  await api.batchOverrides(batch, patch)
+  if (!isCurrent()) return
   S.scope = 'batch'
   S.selTasks.clear()
   await loadScope()
-  S.inspMode = 'config'
+  if (isCurrent()) S.inspMode = 'config'
 }
 
 async function onAction(key: string, id: number) {
@@ -132,29 +137,33 @@ async function onAction(key: string, id: number) {
     S.ws = 'gallery'
     return
   }
+  const batch = S.batch
+  const revision = batchRevision
+  const isCurrent = () => S.ws === 'work' && S.batch === batch && batchRevision === revision
   reuseBusy.value = true
   try {
     if (key.startsWith('reuse')) {
       const snap = await snapshotOf(im)
+      if (!isCurrent()) throw new Error('目标批次已切换，请重新选择作品复用')
       const { prompt, neg } = promptOf(im, snap)
       if (key !== 'reuse-params' && !prompt.trim()) throw new Error('快照中没有可用的正向提示词')
       if (key === 'reuse-params') {
-        await applyParams(snap)
-        say('已复用生成参数（写入本批次覆盖）')
+        await applyParams(batch, snap, isCurrent)
+        if (isCurrent()) say('已复用生成参数（写入本批次覆盖）')
         return
       }
       // 提示词与参数一起复用时，参数必须等草稿确认后才写：点「保留当前」不能动批次配置
-      const params = key === 'reuse-all' ? () => applyParams(snap) : undefined
+      const params = key === 'reuse-all' ? () => applyParams(batch, snap, isCurrent) : undefined
       const applied = requestFill(prompt, neg, `作品 #${id}`, { origin: 'result', imageId: id }, params)
       if (!applied) {
         say('已读取该作品；当前草稿非空，请在左侧确认替换')
         return
       }
       if (params) await params()
-      say(key === 'reuse-prompt' ? '已复用提示词' : '已复用提示词与生成参数')
+      if (isCurrent()) say(key === 'reuse-prompt' ? '已复用提示词' : '已复用提示词与生成参数')
     } else if (key === 'same-seed' || key === 'new-seed') {
-      const r = await api.regen(id, key === 'same-seed' ? 'same' : 'new', S.batch)
-      const run = await api.run(S.batch, [r.task])
+      const r = await api.regen(id, key === 'same-seed' ? 'same' : 'new', batch)
+      const run = await api.run(batch, [r.task])
       if (!run.ok) say(`已创建任务 #${r.task}，但没有开始：${run.error || '队列未接受'}`)
       else say(`已按${key === 'same-seed' ? `原 Seed ${r.seed}` : '新 Seed'}创建任务 #${r.task} 并开始生成`)
       await refresh()
@@ -227,6 +236,7 @@ onMounted(() => {
   refresh()
 })
 onUnmounted(() => {
+  batchRevision++
   window.removeEventListener('ks:restore-creation', restoreCreation)
   window.removeEventListener('ks:wb-focus', focusPrompt as any)
   document.removeEventListener('visibilitychange', onVisible)

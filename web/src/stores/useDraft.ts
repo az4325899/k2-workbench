@@ -63,14 +63,20 @@ function flushHistory() {
 export const canUndo = () => past.length > 0 || !!pendingBefore
 export const canRedo = () => future.length > 0
 
+function restoreHistory(value: Snapshot) {
+  const restoredNegative = D.neg !== value.neg && value.neg.trim().length > 0
+  assignSnapshot(value.prompt, value.neg)
+  // 文字历史不会撤销用户显式选择的「禁用」。恢复了反向文字时才需要切到自定义。
+  if (D.negMode === 'inherit' && restoredNegative) D.negMode = 'custom'
+  saveDraft()
+}
+
 export function undo() {
   flushHistory()
   const prev = past.pop()
   if (!prev) return
   future.push(snap())
-  assignSnapshot(prev.prompt, prev.neg)
-  syncNegMode()
-  saveDraft()
+  restoreHistory(prev)
 }
 
 export function redo() {
@@ -79,9 +85,7 @@ export function redo() {
   const next = future.pop()
   if (!next) return
   past.push(snap())
-  assignSnapshot(next.prompt, next.neg)
-  syncNegMode()
-  saveDraft()
+  restoreHistory(next)
 }
 
 /** 输入停顿 600ms 归并成一步，避免每个字符都占一层撤销 */
@@ -97,14 +101,11 @@ watch(() => JSON.stringify(snap()), (value, previous) => {
   }, 600)
 }, { flush: 'sync' })
 
-function syncNegMode() {
-  if (D.negMode === 'off') D.negMode = D.neg.trim() ? 'custom' : 'inherit'
-  else if (D.negMode === 'inherit' && D.neg.trim()) D.negMode = 'custom'
-}
-
 const draftKey = (batch: number) => `ks_draft_${batch}`
+let draftRevision = 0
 
 export function loadDraft(batch: number) {
+  draftRevision++
   // 切批前先把旧批次的最新输入落盘：600ms 归并窗口内切走也不会丢尾稿
   if (D.batch && D.batch !== batch) {
     if (coalesceTimer) { clearTimeout(coalesceTimer); coalesceTimer = undefined }
@@ -170,7 +171,6 @@ export function applyFill(prompt: string, neg: string, origin: any = null) {
   assignSnapshot(prompt, neg || '')
   D.negMode = D.neg ? 'custom' : 'inherit'
   D.source = origin
-  syncNegMode()
   if (JSON.stringify(before) !== JSON.stringify(snap())) pushPast(before)
   saveDraft()
 }
@@ -178,13 +178,17 @@ export function applyFill(prompt: string, neg: string, origin: any = null) {
 export async function confirmFill() {
   const p = D.pendingFill
   if (!p) return
+  const batch = D.batch
+  const revision = draftRevision
+  const isCurrent = () => S.ws === 'work' && S.batch === batch && draftRevision === revision
   D.pendingFill = null
   try {
     if (p.after) await p.after()
+    if (!isCurrent()) return
     applyFill(p.prompt, p.neg, p.origin)
     say(`已载入${p.label ? '「' + p.label + '」' : ''}，确认参数后生成`)
   } catch (e: any) {
-    D.pendingFill = p
+    if (isCurrent() && !D.pendingFill) D.pendingFill = p
     say('载入失败：' + (e?.message || e))
   }
 }
