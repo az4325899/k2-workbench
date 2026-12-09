@@ -32,6 +32,7 @@ export const S = reactive({
   loraOpen: false,
   ws: (WS_LIST.includes(LAST_WS || '') ? LAST_WS : 'work') as Ws,
   settingsOpen: false,
+  shortcutsOpen: false,
   assets: [] as any[],
   imgTotal: 0,
   imgLoaded: 0,

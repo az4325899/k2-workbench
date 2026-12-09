@@ -15,6 +15,7 @@ import QueueWorkspace from './workspaces/QueueWorkspace.vue'
 import SettingsPanel from './components/SettingsPanel.vue'
 import MatrixWorkspace from './workspaces/MatrixWorkspace.vue'
 import CommandPalette from './components/CommandPalette.vue'
+import Shortcuts from './components/Shortcuts.vue'
 import { S, boot, pullState, say, loadScope, toast, dismissToast } from './stores/useApp'
 import { api } from './api'
 import { connectWS, setClientId } from './stores/useProgress'
@@ -53,6 +54,9 @@ function hotkey(e: KeyboardEvent) {
   const meta = e.ctrlKey || e.metaKey
   const tag = (e.target as HTMLElement)?.tagName
   const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)
+  if ((e.key === '?' || (e.key === '/' && e.shiftKey)) && !typing && !pal.value && !S.settingsOpen && !S.drawer && !S.picker) {
+    e.preventDefault(); S.shortcutsOpen = !S.shortcutsOpen; return
+  }
   if (meta && e.key.toLowerCase() === 'k') { e.preventDefault(); pal.value = !pal.value; return }
   if (meta && e.key.toLowerCase() === 'i' && S.ready && S.batch && !pal.value && !S.settingsOpen && !S.picker) {
     e.preventDefault(); S.drawer = 'import'; return
@@ -156,6 +160,7 @@ function startDrag(e: PointerEvent) {
   <LoraPicker v-if="S.picker" @close="S.picker = false" />
   <SettingsPanel v-if="S.settingsOpen" />
   <CommandPalette v-if="pal" @close="pal = false" />
+  <Shortcuts v-if="S.shortcutsOpen" />
 </template>
 
 <style scoped>

@@ -18,6 +18,7 @@ const cmds = computed<Cmd[]>(() => [
   { id: 'ws-queue', t: '切换到 任务中心', hint: 'Q', run: () => (S.ws = 'queue') },
   { id: 'ws-matrix', t: '切换到 X/Y 矩阵实验室', hint: 'M', run: () => (S.ws = 'matrix') },
   { id: 'import', t: '导入提示词', hint: 'Ctrl+I', run: () => (S.drawer = 'import') },
+  { id: 'shortcuts', t: '快捷键一览', hint: '?', run: () => (S.shortcutsOpen = true) },
   { id: 'run', t: '运行当前批次队列', run: async () => { const r = await api.run(S.batch); say(r.ok ? '已启动队列' : '无法开始：' + r.error); await pullState() } },
   { id: 'pause', t: '暂停派发', run: async () => { await api.pause(); say('暂停派发'); await pullState() } },
   { id: 'resume', t: '继续派发', run: async () => { await api.resume(); say('继续'); await pullState() } },
