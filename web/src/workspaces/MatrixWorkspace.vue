@@ -3,8 +3,9 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import Icon from '../components/Icon.vue'
 import { S, say, refresh, pullState } from '../stores/useApp'
+import { draftForBatch } from '../stores/useDraft'
 import Viewer from './Viewer.vue'
-import { api, type ImageRow, type Matrix, type MatrixAxis } from '../api'
+import { api, type ImageRow, type Matrix, type MatrixInput, type MatrixPreview } from '../api'
 
 type Axis = { key: string; values: string; lora: string }
 const AXES = [
@@ -20,7 +21,13 @@ const AXES = [
 const axisX = ref<Axis>({ key: 'cfg', values: '1,2,3', lora: '' })
 const axisY = ref<Axis>({ key: 'loraWeight', values: '0.4,0.6,0.8', lora: '' })
 const promptId = ref<number | null>(null)
+const imageId = ref<number | undefined>()
 const custom = ref('')
+const negative = ref('')
+const negDisabled = ref(false)
+const draftLoaded = ref(false)
+const seedText = ref('')
+const preview = ref<MatrixPreview | null>(null)
 const busy = ref(false)
 const restoring = ref(false)
 const stateLoading = ref(false)
@@ -48,6 +55,40 @@ let timer: number | undefined
 const xVals = computed(() => split(axisX.value.values))
 const yVals = computed(() => split(axisY.value.values))
 const count = computed(() => xVals.value.length * yVals.value.length)
+const draftAvailable = computed(() => !!draftForBatch(S.batch)?.prompt?.trim())
+const seedVaries = computed(() => axisX.value.key === 'seed' || axisY.value.key === 'seed')
+const axisTitle = (key: string) => AXES.find(axis => axis.k === key)?.t || key
+const variableKeys = computed(() => new Set([axisX.value.key, axisY.value.key]))
+const fixedSummary = computed(() => {
+  if (!preview.value) return []
+  const { base, baseSize } = preview.value
+  const fields = [
+    ['unet', '底模', String(base.unet || '未配置').split(/[\\/]/).pop()],
+    ['cfg', 'CFG', base.cfg], ['steps', 'Steps', base.steps],
+    ['sampler', '采样器', base.sampler], ['scheduler', '调度器', base.scheduler],
+    ['upDen', '二段 denoise', base.upMode === 'direct' ? '直出' : base.upDen],
+    ['ratio', '输出尺寸', baseSize.join(' × ')],
+  ]
+  return fields.filter(([key, , value]) => !variableKeys.value.has(key) && value != null)
+})
+watch([axisX, axisY, promptId, imageId, custom, negative, negDisabled, seedText], () => { preview.value = null }, { deep: true, flush: 'sync' })
+
+function usePreset() {
+  axisX.value = { key: 'cfg', values: '1.5,1.6,1.7,1.8', lora: '' }
+  axisY.value = { key: 'steps', values: '8,12,16', lora: '' }
+}
+
+function loadWorkDraft() {
+  const draft = draftForBatch(S.batch)
+  if (!draft?.prompt?.trim()) return
+  imageId.value = undefined
+  promptId.value = null
+  custom.value = draft.prompt
+  negative.value = draft.negMode === 'custom' ? draft.neg : ''
+  negDisabled.value = draft.negMode === 'off'
+  seedText.value = draft.seedMode === 'fixed' && draft.seed !== '' && Number.isSafeInteger(draft.seed) ? String(draft.seed) : ''
+  draftLoaded.value = true
+}
 
 function split(s: string) {
   return s.split(/[,，\s]+/).map(x => x.trim()).filter(Boolean)
@@ -79,6 +120,15 @@ async function restore() {
   viewing.value = -1
   selected.value = null
   promptId.value = null
+  const incoming = S.matrixSource
+  S.matrixSource = null
+  imageId.value = incoming?.batch === batch ? incoming.imageId : undefined
+  custom.value = ''
+  negative.value = ''
+  negDisabled.value = false
+  draftLoaded.value = false
+  seedText.value = ''
+  preview.value = null
   busy.value = false
   stateLoading.value = false
   loadError.value = ''
@@ -134,20 +184,43 @@ async function act(label: string, work: (epoch: number, batch: number) => Promis
   }
 }
 
+function input(batch: number): MatrixInput {
+  if (!count.value || count.value > 64) throw new Error('矩阵需要 1–64 格')
+  const x = { key: axisX.value.key, values: xVals.value, lora: axisX.value.lora }
+  const y = { key: axisY.value.key, values: yVals.value, lora: axisY.value.lora }
+  if ([x, y].some(axis => axis.key === 'loraWeight' && !axis.lora)) throw new Error('每个 LoRA 权重轴都需要选择 LoRA')
+  const seed = seedText.value.trim() ? Number(seedText.value) : undefined
+  if (seed !== undefined && (!Number.isSafeInteger(seed) || seed < 0)) throw new Error('固定 Seed 必须为非负安全整数')
+  const fromDraft = !imageId.value && promptId.value === null
+  return { batch, promptId: imageId.value ? null : promptId.value, imageId: imageId.value, prompt: custom.value,
+           neg: fromDraft ? negative.value : undefined, negDisabled: fromDraft ? negDisabled.value : undefined,
+           seed, axisX: x, axisY: y }
+}
+
+function previewMatrix() {
+  void act('预览矩阵', async (epoch, batch) => {
+    const request = input(batch)
+    preview.value = null
+    const plan = await api.matrixPreview(request)
+    if (epoch === version && JSON.stringify(request) === JSON.stringify(input(batch))) preview.value = plan
+    return `已预览 ${plan.count} 格，可检查实验轴和固定条件。`
+  })
+}
+
 function run() {
   void act('创建矩阵', async (epoch, batch) => {
-    if (!count.value) throw new Error('先填轴取值')
-    const x: MatrixAxis = { key: axisX.value.key, values: xVals.value, lora: axisX.value.lora }
-    const y: MatrixAxis = { key: axisY.value.key, values: yVals.value, lora: axisY.value.lora }
-    if ([x, y].some(axis => axis.key === 'loraWeight' && !axis.lora)) throw new Error('每个 LoRA 权重轴都需要选择 LoRA')
-    const r = await api.matrixCreate({ batch, promptId: promptId.value, prompt: custom.value, axisX: x, axisY: y })
+    const request = input(batch)
+    const plan = preview.value || await api.matrixPreview(request)
+    if (epoch !== version || JSON.stringify(request) !== JSON.stringify(input(batch))) throw new Error('实验输入已变化，请重新预览')
+    const r = await api.matrixCreate({ ...request, seed: plan.seed, expectedPlan: plan.planHash })
     if (!r.ok) throw new Error(r.error || '服务未创建矩阵')
     if (epoch === version && batch === S.batch) {
       clearTimer()
-      matrix.value = { id: r.id, axisX: x, axisY: y, cells: r.cells }
+      matrix.value = { id: r.id, axisX: request.axisX, axisY: request.axisY, cells: r.cells }
       statusByTask.value = Object.fromEntries(r.cells.map(c => [c.task, 'pending']))
       imgRows.value = []
       viewing.value = -1
+      selected.value = null
       await loadState()
       void refresh().catch(() => {})
     }
@@ -218,29 +291,34 @@ function selectCell(x: number, y: number) {
 function openSelected() {
   openCell(selectedTask.value)
 }
-/** 把该格真实快照写回当前批次，再交给工作台确认提示词；不直接创建任务 */
+/** 只准备交接，正式批次等工作台确认后再写入。 */
 async function reuseSelected() {
   const imageId = selectedImage.value
   const task = selectedTask.value
+  const batch = S.batch
+  const epoch = version
   if (!imageId || reuseBusy.value) return say('该单元格还没有成图')
-  if (!S.batch) return say('先选择批次')
+  if (!batch) return say('先选择批次')
   reuseBusy.value = true
   try {
-    const [detail, r] = await Promise.all([
-      api.imageDetail(imageId),
-      api.reuse(imageId, 'batch', S.batch, ['params', 'loras', 'prompt']),
-    ])
-    S.scope = 'batch'
+    const detail = await api.imageDetail(imageId)
+    if (epoch !== version || batch !== S.batch) return
     S.handoff = {
-      prompt: detail?.prompts?.raw || detail?.prompts?.final || r.prompt || '',
-      neg: detail?.prompts?.negative || r.negative || '',
-      seed: r.seed ?? null,
-      label: `矩阵 #${task} · 参数`,
+      prompt: detail.prompts?.raw || detail.prompts?.final || '',
+      neg: detail.prompts?.negative || '',
+      seed: detail.image?.seed ?? null,
+      negDisabled: detail.disableNeg,
+      label: `矩阵 #${task} · 提示词、参数、LoRA 与 Seed`,
+      batch,
+      source: 'matrix',
+      applyParams: async target => {
+        const outcome = await api.reuse(imageId, 'batch', target, ['params', 'loras'])
+        if (!Object.keys(outcome.applied || {}).length) throw new Error('该作品没有可复用的参数')
+      },
     }
     S.ws = 'work'
-    say('已把该格参数写回本批次；回工作台确认提示词后生成')
   } catch (e: any) {
-    say('复用矩阵参数失败：' + e.message)
+    say('读取矩阵参数失败：' + e.message)
   } finally {
     reuseBusy.value = false
   }
@@ -294,11 +372,13 @@ function refreshMatrix() {
         <input v-model.number="cellSize" type="range" min="110" max="320" step="10" />
       </label>
       <span class="mono">新矩阵 {{ count }} 格</span>
+      <button class="ghost" :disabled="busy || restoring || !S.batch" @click="usePreset">Krea 2 画质参数对照</button>
       <button class="ghost" :disabled="busy || restoring || stateLoading || !S.batch" @click="refreshMatrix">刷新</button>
       <button :disabled="busy || restoring || !!loadError || !pending" @click="gen">
         <Icon n="play" :s="14" /> 生成当前矩阵<span v-if="pending">（{{ pending }}）</span>
       </button>
-      <button class="primary" :disabled="busy || restoring || !S.batch" @click="run">创建矩阵</button>
+      <button class="ghost" :disabled="busy || restoring || !S.batch || !count || count > 64" @click="previewMatrix">预览矩阵</button>
+      <button class="primary" :disabled="busy || restoring || !S.batch || !count || count > 64" @click="run">创建矩阵</button>
     </div>
     <p v-if="loadError" class="notice bad" role="alert">读取矩阵失败：{{ loadError }}</p>
     <p v-if="actionError" class="notice bad" role="alert">{{ actionError }}</p>
@@ -328,15 +408,59 @@ function refreshMatrix() {
         </select>
       </div>
       <div class="col wide">
-        <label class="lbl">基础提示词</label>
-        <select v-model.number="promptId">
-          <option :value="null">— 手写 —</option>
-          <option v-for="t in S.tasks.slice(0, 200)" :key="t.id" :value="t.id">#{{ t.idx + 1 }} {{ t.name }}</option>
-        </select>
-        <textarea v-model="custom" rows="3" placeholder="或直接写一条提示词"
-                  :disabled="promptId !== null" style="margin-top:6px" />
+        <label class="lbl" for="matrix-prompt-source">基础提示词与参数</label>
+        <div v-if="imageId" class="base-actions">
+          <span>作品 #{{ imageId }} · 冻结快照</span>
+          <button class="ghost tiny" @click="imageId = undefined">换用当前批次配置</button>
+        </div>
+        <template v-else>
+          <select id="matrix-prompt-source" v-model.number="promptId">
+            <option :value="null">{{ draftLoaded ? '工作台草稿 · 当前批次参数' : '手写 · 当前批次参数' }}</option>
+            <option v-for="t in S.tasks.slice(0, 200)" :key="t.id" :value="t.id">#{{ t.idx + 1 }} {{ t.name }}</option>
+          </select>
+          <div class="base-actions">
+            <button class="ghost tiny" :disabled="!draftAvailable" @click="loadWorkDraft">载入工作台草稿</button>
+            <label v-if="promptId === null"><input v-model="negDisabled" type="checkbox" /> 禁用反向</label>
+          </div>
+        </template>
+        <textarea v-model="custom" rows="2" aria-label="实验正向提示词" placeholder="输入基础提示词"
+                  :disabled="promptId !== null || !!imageId" />
+        <textarea v-if="!imageId && promptId === null && !negDisabled" v-model="negative" rows="1"
+                  aria-label="实验反向提示词" placeholder="反向提示词（留空继承）" />
+        <label v-if="!seedVaries" class="seed-field">固定 Seed
+          <input v-model="seedText" inputmode="numeric" placeholder="留空优先用来源 Seed" />
+        </label>
       </div>
     </div>
+
+    <section v-if="preview" class="plan" aria-label="矩阵布局预览">
+      <div class="base-actions">
+        <b>{{ preview.count }} 格 · X {{ axisTitle(axisX.key) }} / Y {{ axisTitle(axisY.key) }}</b>
+        <span v-if="!seedVaries" class="mono">固定 Seed {{ preview.seed }}</span>
+        <span v-else>采样 Seed 按实验轴变化，提示词展开使用同一个 Seed</span>
+        <button class="ghost tiny" @click="preview = null">关闭预览</button>
+      </div>
+      <div class="base-actions">
+        <span v-for="[key, label, value] in fixedSummary" :key="key">{{ label }} {{ value }}</span>
+        <span>{{ preview.negativeDisabled ? '反向已禁用' : '反向条件固定' }}</span>
+        <span :title="preview.baseLoras.map(lora => `${lora.name} ${lora.weight} / CLIP ${lora.clipWeight}`).join('\n')">
+          基础 LoRA {{ preview.baseLoras.length }} 个{{ variableKeys.has('loraWeight') ? ' · 指定权重按轴变化' : ' · 固定' }}
+        </span>
+      </div>
+      <div class="plan-scroll">
+        <table class="plan-grid">
+          <thead><tr><th scope="col">Y / X</th><th v-for="(x, index) in xVals" :key="index" scope="col">{{ x }}</th></tr></thead>
+          <tbody>
+            <tr v-for="(y, yi) in yVals" :key="yi">
+              <th scope="row">{{ y }}</th>
+              <td v-for="cell in preview.cells.filter(item => item.y === yi)" :key="cell.x">
+                {{ cell.w }}×{{ cell.h }}<span v-if="seedVaries"> · {{ cell.seed }}</span>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
 
     <div v-if="selected" class="picked">
       <span class="mono">选中 #{{ selectedTask || '—' }}</span>
@@ -409,6 +533,12 @@ function refreshMatrix() {
   border-bottom:1px solid var(--border-subtle)}
 .col{display:flex;flex-direction:column;gap:6px}
 .lbl{font-size:var(--fs-11);color:var(--text-group)}
+.base-actions{display:flex;gap:8px 12px;align-items:center;flex-wrap:wrap;color:var(--text-secondary)}
+.seed-field{display:flex;align-items:center;gap:8px}
+.plan{padding:8px 12px;display:grid;gap:6px;border-bottom:1px solid var(--border-subtle);background:var(--bg-surface)}
+.plan-scroll{overflow:auto;max-height:160px}
+.plan-grid{border-collapse:collapse;font-size:var(--fs-11-5);white-space:nowrap}
+.plan-grid th,.plan-grid td{padding:3px 8px;text-align:center;border:1px solid var(--border-subtle)}
 .gridwrap{flex:1;overflow:auto;padding:16px}
 .empty{display:flex;flex-direction:column;align-items:center;gap:6px;padding:60px 0;color:var(--text-group)}
 .empty b{color:var(--text-secondary);font-size:var(--fs-14)}

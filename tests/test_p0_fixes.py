@@ -157,6 +157,38 @@ def test_matrix_same_seed_and_axis_only(tmp_db, monkeypatch):
     assert {s["pxScale"] for s in snaps} == {0.7}
 
 
+def test_matrix_preview_checks_plan_and_keeps_non_axis_settings(tmp_db):
+    import app as app_mod
+    from fastapi.testclient import TestClient
+    client = TestClient(app_mod.app)
+    bid, _ = _add_batch(tmp_db, 0)
+    tmp_db.x("UPDATE batches SET overrides=? WHERE id=?", (
+        json.dumps({"cfg": 1.7, "outW": 512, "outH": 768, "upMode": "latent", "up": 2,
+                    "upSteps": 8, "upDen": .42, "loraMode": "none"}), bid))
+    req = {"batch": bid, "prompt": "{coast|forest}", "seed": 0, "negDisabled": True,
+           "axisX": {"key": "cfg", "values": [1.5, 1.6, 1.7, 1.8]},
+           "axisY": {"key": "steps", "values": [8, 12, 16]}}
+    response = client.post("/api/matrix/run", json={**req, "dryRun": True})
+    assert response.status_code == 200, response.text
+    plan = response.json()
+    assert plan["count"] == 12 and plan["seed"] == 0 and plan["baseSize"] == [512, 768]
+    assert tmp_db.q("SELECT COUNT(*) n FROM tasks", one=True)["n"] == 0
+    assert tmp_db.q("SELECT COUNT(*) n FROM matrices", one=True)["n"] == 0
+    changed = {**req, "axisY": {"key": "steps", "values": [8]}}
+    rejected = client.post("/api/matrix/run", json={**changed, "expectedPlan": plan["planHash"]})
+    assert rejected.status_code == 409
+    assert tmp_db.q("SELECT COUNT(*) n FROM tasks", one=True)["n"] == 0
+    created = client.post("/api/matrix/run", json={**req, "expectedPlan": plan["planHash"]})
+    assert created.status_code == 200, created.text
+    snaps = [json.loads(row["snapshot"]) for row in tmp_db.q("SELECT snapshot FROM tasks")]
+    assert {(snap["cfg"], snap["steps"]) for snap in snaps} == {
+        (cfg, steps) for cfg in (1.5, 1.6, 1.7, 1.8) for steps in (8, 12, 16)}
+    assert {snap["seed"] for snap in snaps} == {0}
+    assert {snap["workflow"]["13"]["inputs"]["cfg"] for snap in snaps} == {1.7}
+    assert len({snap["finalPrompt"] for snap in snaps}) == 1
+    assert all(snap["disableNeg"] and snap["workflow"]["5"]["class_type"] == "ConditioningZeroOut" for snap in snaps)
+
+
 def test_matrix_rejects_same_axis(tmp_db, monkeypatch):
     import app as app_mod
     from fastapi.testclient import TestClient

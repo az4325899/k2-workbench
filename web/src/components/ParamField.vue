@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 模型感知的数值控件：单击直接输入 / 拖动超过 4px 才改值
-import { computed, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 
 export type ParamCfg = {
   min: number; max: number; step: number; precision?: number
@@ -19,6 +19,10 @@ const wide = ref(false)
 const editing = ref(false)
 const hover = ref(false)
 const txt = ref('')
+const draftValue = ref<number>()
+const shownValue = computed(() => draftValue.value ?? props.modelValue)
+let endDrag: (() => void) | undefined
+onUnmounted(() => endDrag?.())
 
 const lo = computed(() => (wide.value || !props.cfg.common ? props.cfg.min : props.cfg.common[0]))
 const hi = computed(() => (wide.value || !props.cfg.common ? props.cfg.max : props.cfg.common[1]))
@@ -27,7 +31,7 @@ const fmt = (v: number) => Number(v.toFixed(prec.value))
 
 const pct = computed(() => {
   const span = hi.value - lo.value || 1
-  return Math.max(0, Math.min(100, ((props.modelValue - lo.value) / span) * 100))
+  return Math.max(0, Math.min(100, ((shownValue.value - lo.value) / span) * 100))
 })
 const outOfCommon = computed(() => !!props.cfg.common && (props.modelValue < props.cfg.common[0] || props.modelValue > props.cfg.common[1]))
 
@@ -40,29 +44,34 @@ function set(v: number) { emit('update:modelValue', clamp(v)) }
 
 /** 按下先不动作；移动超过 4px 才算拖拽，否则抬手进入精确输入 */
 function down(e: PointerEvent) {
-  if (props.disabled || editing.value) return
+  if (props.disabled || editing.value || e.button !== 0 || endDrag) return
   const el = e.currentTarget as HTMLElement
   const r = el.getBoundingClientRect()
-  const x0 = e.clientX, y0 = e.clientY
-  let dragging = false
-  const apply = (cx: number) => {
-    const k = Math.max(0, Math.min(1, (cx - r.left) / (r.width || 1)))
-    set(lo.value + k * (hi.value - lo.value))
-  }
+  const { clientX: x0, clientY: y0, pointerId } = e
   const move = (ev: PointerEvent) => {
-    if (!dragging) {
-      if (Math.abs(ev.clientX - x0) < 4 && Math.abs(ev.clientY - y0) < 4) return
-      dragging = true
-    }
-    apply(ev.clientX)
+    if (ev.pointerId !== pointerId) return
+    if (draftValue.value === undefined && Math.abs(ev.clientX - x0) < 4 && Math.abs(ev.clientY - y0) < 4) return
+    const k = Math.max(0, Math.min(1, (ev.clientX - r.left) / (r.width || 1)))
+    draftValue.value = clamp(lo.value + k * (hi.value - lo.value))
   }
-  const up = () => {
+  const up = (ev: PointerEvent) => {
+    if (ev.pointerId !== pointerId) return
+    const value = draftValue.value
+    endDrag?.()
+    if (value === undefined) begin()
+    else if (value !== props.modelValue) set(value)
+  }
+  const cancel = (ev: PointerEvent) => { if (ev.pointerId === pointerId) endDrag?.() }
+  endDrag = () => {
     window.removeEventListener('pointermove', move)
     window.removeEventListener('pointerup', up)
-    if (!dragging) begin()
+    window.removeEventListener('pointercancel', cancel)
+    draftValue.value = undefined
+    endDrag = undefined
   }
   window.addEventListener('pointermove', move)
   window.addEventListener('pointerup', up)
+  window.addEventListener('pointercancel', cancel)
 }
 function begin() { editing.value = true; txt.value = String(props.modelValue) }
 function commit() {
@@ -99,12 +108,13 @@ watch(() => props.modelValue, () => { if (!editing.value) txt.value = String(pro
       </span>
     </label>
 
-    <div class="track" tabindex="0" @pointerdown="down" @keydown="key">
+    <div class="track" role="slider" :tabindex="disabled ? -1 : 0" :aria-label="label" :aria-disabled="!!disabled"
+         :aria-valuemin="cfg.min" :aria-valuemax="cfg.max" :aria-valuenow="shownValue" @pointerdown="down" @keydown="key">
       <i class="fill" :style="{ width: pct + '%' }"></i>
       <i v-if="cfg.common" class="mark" :style="{ left: ((cfg.recommended as number) !== undefined ? ((Number(cfg.recommended) - lo) / (hi - lo) * 100) : 0) + '%' }"></i>
       <input v-if="editing" class="num mono" v-model="txt" @blur="commit" @keyup.enter="commit"
              @keydown.esc="editing = false" @keydown.stop autofocus />
-      <span v-else class="val mono">{{ modelValue }}<i v-if="unit">{{ unit }}</i></span>
+      <span v-else class="val mono">{{ shownValue }}<i v-if="unit">{{ unit }}</i></span>
     </div>
   </div>
 </template>

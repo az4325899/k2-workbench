@@ -26,6 +26,7 @@ export const D = reactive({
   pendingFill: null as null | {
     prompt: string; neg: string; label: string; origin: any
     after?: () => Promise<void>
+    onFilled?: () => void
   },
 })
 
@@ -104,6 +105,19 @@ watch(() => JSON.stringify(snap()), (value, previous) => {
 const draftKey = (batch: number) => `ks_draft_${batch}`
 let draftRevision = 0
 
+export function flushDraft() {
+  if (!pendingBefore) return
+  flushHistory()
+  saveDraft()
+}
+
+export function draftForBatch(batch: number) {
+  if (D.batch === batch) return D
+  try {
+    return JSON.parse(localStorage.getItem(draftKey(batch)) || 'null') as Pick<typeof D, 'prompt' | 'neg' | 'negMode' | 'seedMode' | 'seed'> | null
+  } catch { return null }
+}
+
 export function loadDraft(batch: number) {
   draftRevision++
   // 切批前先把旧批次的最新输入落盘：600ms 归并窗口内切走也不会丢尾稿
@@ -154,14 +168,15 @@ watch([() => D.negMode, () => D.count, () => D.seedMode, () => D.seed, () => D.s
 /** 载入外部内容：当前有草稿时先请求确认，不静默覆盖 */
 export function requestFill(
   prompt: string, neg: string, label: string, origin: any = null,
-  after?: () => Promise<void>,
+  after?: () => Promise<void>, onFilled?: () => void, alwaysConfirm = false,
 ) {
   const same = D.prompt === prompt && D.neg === (neg || '')
-  if (!same && (D.prompt.trim() || D.neg.trim())) {
-    D.pendingFill = { prompt, neg: neg || '', label, origin, after }
+  if (alwaysConfirm || !same && (D.prompt.trim() || D.neg.trim())) {
+    D.pendingFill = { prompt, neg: neg || '', label, origin, after, onFilled }
     return false
   }
   applyFill(prompt, neg, origin)
+  onFilled?.()
   return true
 }
 
@@ -186,6 +201,7 @@ export async function confirmFill() {
     if (p.after) await p.after()
     if (!isCurrent()) return
     applyFill(p.prompt, p.neg, p.origin)
+    p.onFilled?.()
     say(`已载入${p.label ? '「' + p.label + '」' : ''}，确认参数后生成`)
   } catch (e: any) {
     if (isCurrent() && !D.pendingFill) D.pendingFill = p

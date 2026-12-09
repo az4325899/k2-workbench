@@ -985,9 +985,10 @@ onUnmounted(() => {
           <button @click="saveAsset">保存资料</button>
         </div>
 
-        <div class="acts">
-          <button class="primary" :disabled="mounting" @click="mountToWork(aSel, true)">{{ mounting ? '挂载中…' : '按推荐权重挂载' }}</button>
-          <button class="ghost" :disabled="mounting" @click="mountToWork(aSel, false)">用默认权重挂载</button>
+        <div class="acts" aria-label="挂载 LoRA">
+          <span class="hint">目标：{{ S.batches.find(batch => batch.id === S.batch)?.name || '未选择批次' }} · 批次参数</span>
+          <button class="primary" :disabled="mounting || !S.batch" @click="mountToWork(aSel, true)">{{ mounting ? '挂载中…' : '按推荐权重挂载' }}</button>
+          <button class="ghost" :disabled="mounting || !S.batch" @click="mountToWork(aSel, false)">用默认权重挂载</button>
         </div>
 
         <div class="acts delzone">

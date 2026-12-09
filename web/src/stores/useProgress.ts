@@ -49,23 +49,27 @@ function wsUrl() {
 
 export function connectWS() {
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return
+  let socket: WebSocket
   try {
-    ws = new WebSocket(wsUrl())
+    socket = new WebSocket(wsUrl())
+    ws = socket
   } catch {
     return
   }
-  ws.binaryType = 'arraybuffer'
+  socket.binaryType = 'arraybuffer'
 
-  ws.onopen = () => { P.online = true; retry = 0 }
-  ws.onclose = () => {
+  socket.onopen = () => { if (ws === socket) { P.online = true; retry = 0 } }
+  socket.onclose = () => {
+    if (ws !== socket) return
     P.online = false
     ws = null
     const wait = Math.min(15000, 1000 * 2 ** Math.min(retry++, 4))
     setTimeout(connectWS, wait)
   }
-  ws.onerror = () => { try { ws?.close() } catch { /* ignore */ } }
+  socket.onerror = () => { try { socket.close() } catch { /* ignore */ } }
 
-  ws.onmessage = ev => {
+  socket.onmessage = ev => {
+    if (ws !== socket) return
     // 二进制帧（实测 2026-11-28，本机 ComfyUI）：
     //   1 = PREVIEW_IMAGE                  → [u32 type][u32 图片类型][图片字节]
     //   4 = PREVIEW_IMAGE_WITH_METADATA    → [u32 type][u32 meta长度][meta JSON][图片字节]
@@ -99,19 +103,26 @@ export function connectWS() {
     let msg: any
     try { msg = JSON.parse(ev.data) } catch { return }
     const { type, data } = msg
-    if (type === 'execution_start') { P.pid = data?.prompt_id || ''; P.step = 0; P.total = 0; clearPreview() }
+    if (type === 'execution_start') { P.pid = data?.prompt_id || ''; resetProgress() }
     if (type === 'progress') {
+      if (data?.prompt_id && P.pid !== data.prompt_id) {
+        P.pid = data.prompt_id
+        resetProgress()
+      }
       P.step = data?.value ?? 0
       P.total = data?.max ?? P.total
-      P.node = data?.node ?? P.node
+      P.node = String(data?.node ?? P.node)
     }
     if (type === 'executing') {
       if (data?.prompt_id) P.pid = data.prompt_id
-      P.node = data?.node ?? ''
-      if (data?.node === null) { P.step = 0; P.total = 0; clearPreview() }
+      if (data?.node === null) resetProgress()
+      else if (String(data?.node ?? '') !== P.node) {
+        P.step = 0; P.total = 0
+        P.node = String(data?.node ?? '')
+      }
     }
     if (type === 'execution_cached' && data?.prompt_id) P.pid = data.prompt_id
-    if (type === 'execution_success' || type === 'execution_error') { P.step = 0; clearPreview() }
+    if (['execution_success', 'execution_error', 'execution_interrupted'].includes(type)) resetProgress()
     listeners.forEach(fn => fn(msg))
   }
 }
@@ -124,6 +135,6 @@ export function clearPreview() {
 }
 
 export function resetProgress() {
-  P.step = 0; P.total = 0
+  P.step = 0; P.total = 0; P.node = ''
   clearPreview()
 }

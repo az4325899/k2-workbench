@@ -344,12 +344,14 @@ defineExpose({ focusPrompt })
   background:var(--bg-input);border-bottom:1px solid var(--border-subtle);font-size:var(--fs-11-5);color:var(--text-secondary)}
 .confirm-acts{display:flex;gap:var(--sp1);justify-content:flex-end}
 .promptwrap{flex:1;min-height:0;display:flex;flex-direction:column;gap:var(--sp1);
-  padding:var(--sp2) var(--studio-gutter);overflow:hidden}
+  padding:var(--sp2) var(--studio-gutter);overflow:auto}
 .ph{display:flex;align-items:center;gap:var(--sp2);flex:0 0 auto}
 .plabel{font-size:var(--fs-12);color:var(--text-secondary)}
 .ta{width:100%;resize:none;font-size:var(--fs-12-5);line-height:1.55}
-.pos{flex:1;min-height:120px}
-.neg{flex:0 0 auto;min-height:56px;max-height:22vh}
+.pos{flex:1 0 auto;min-height:120px;max-height:70vh}
+.pos[style*="height"]{flex-grow:0}
+.neg{flex:0 0 auto;min-height:56px;max-height:40vh}
+.promptwrap > .ta{resize:vertical}
 .prompttools{display:flex;flex-wrap:wrap;gap:var(--sp1);flex:0 0 auto}
 .neghead{display:flex;align-items:center;gap:var(--sp2);flex:0 0 auto;flex-wrap:wrap;
   padding-top:var(--sp1);border-top:1px solid var(--border-subtle);margin-top:var(--sp1)}

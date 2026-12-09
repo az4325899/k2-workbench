@@ -31,6 +31,15 @@ export type ImageRow = {
 }
 export type MatrixAxis = { key: string; values: (string | number)[]; lora?: string }
 export type MatrixCell = { x: number; y: number; task: number }
+export type MatrixInput = {
+  batch: number; promptId?: number | null; imageId?: number; prompt?: string; neg?: string
+  negDisabled?: boolean; ratio?: string; seed?: number; axisX: MatrixAxis; axisY: MatrixAxis
+}
+export type MatrixPreview = {
+  planHash: string; count: number; seed: number; base: Settings; baseSize: [number, number]
+  baseLoras: LoraPresetItem[]; negativeDisabled: boolean
+  cells: { x: number; y: number; vx: string | number; vy: string | number; seed: number; w: number; h: number }[]
+}
 export type Matrix = { id: number; axisX: MatrixAxis; axisY: MatrixAxis; cells: MatrixCell[] }
 export type RunResult = {
   ok: boolean; error?: string; switching?: number[]; note?: string; appended?: number
@@ -58,7 +67,7 @@ export type Stat = {
   pending: number; running: number; elapsed: number; eta: number
   counts?: Record<string, number>
   vram: { total?: number; free?: number }; comfy: boolean; current: number
-  prompt_id?: string; client_id?: string
+  prompt_id?: string; client_id?: string; batch?: number; current_batch?: number
 }
 export type Boot = {
   batches: Batch[]; settings: Settings; notes: Record<string, any>; lib: string[]
@@ -240,8 +249,10 @@ export const api = {
   settings: (patch: Settings) => j('/api/settings', patch),
   run: (batch: number, ids?: number[], mode: 'append' | 'switch' = 'append') =>
     afterOutputSize(() => j<RunResult>('/api/run', { batch, ids, mode })),
-  matrixCreate: (body: { batch: number; promptId: number | null; prompt?: string; axisX: MatrixAxis; axisY: MatrixAxis }) =>
-    j<{ ok: boolean; id: number; cells: MatrixCell[]; count: number; error?: string }>('/api/matrix/run', body),
+  matrixPreview: (body: MatrixInput) =>
+    afterOutputSize(() => j<MatrixPreview>('/api/matrix/run', { ...body, dryRun: true })),
+  matrixCreate: (body: MatrixInput & { expectedPlan?: string }) =>
+    afterOutputSize(() => j<{ ok: boolean; id: number; cells: MatrixCell[]; count: number; error?: string }>('/api/matrix/run', body)),
   matrixLatest: (batch: number) => j<{ items: Matrix | null }>(`/api/matrix/latest?batch=${batch}`),
   matrixState: (batch: number, id: number) =>
     j<{ tasks: Pick<Task, 'id' | 'status'>[]; images: ImageRow[] }>(`/api/matrix/state?batch=${batch}&id=${id}`),

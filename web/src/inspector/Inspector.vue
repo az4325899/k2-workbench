@@ -443,9 +443,14 @@ const readout = computed(() => ({
 const passFlow = computed(() => {
   const p = plan.value
   if (p.direct) return `单阶段直出 ${p.fw} × ${p.fh} · 一次采样`
-  const parts = [`首次 ${p.bw} × ${p.bh}`, `放大 ×${p.up}`, `二次 ${p.stageW} × ${p.stageH}`]
-  if (p.fw !== p.stageW || p.fh !== p.stageH) parts.push(`最终 ${p.fw} × ${p.fh}`)
-  return parts.join(' → ')
+  const dimensions = [`${p.bw} × ${p.bh}`]
+  if (p.up > 1) dimensions.push(`${p.stageW} × ${p.stageH}`)
+  for (let i = 1; i <= passExtra.value; i++) {
+    const multiplier = passFactor.value ** i
+    dimensions.push(i === passExtra.value ? `${p.fw} × ${p.fh}` :
+      `${r8(p.stageW * multiplier)} × ${r8(p.stageH * multiplier)}`)
+  }
+  return dimensions.map((size, index) => `${index + 1} 采 ${size}${index === dimensions.length - 1 ? '（最终）' : ''}`).join(' → ')
 })
 </script>
 
@@ -830,7 +835,7 @@ const passFlow = computed(() => {
     <WorkflowPanel v-if="wfOpen" @close="wfOpen = false" />
 
     <div v-if="!taskRepair" class="genbar">
-      <div class="genstate" :class="queueMode">{{ primaryAction.hint }}</div>
+      <div class="genstate" :class="queueMode" role="status">{{ paramWrite.saving ? '正在保存生成参数…' : primaryAction.hint }}</div>
       <div class="genrow">
         <label class="num">张数
           <input v-model.number="D.count" class="mono countin" type="number" min="1" max="32"

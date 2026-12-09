@@ -7,9 +7,9 @@ import Composer from '../components/Composer.vue'
 import CanvasStage from '../components/CanvasStage.vue'
 import InspirationDrawer from '../components/InspirationDrawer.vue'
 import { S, say, refresh, loadScope, openBatchTasks } from '../stores/useApp'
-import { loadDraft, pendingCount, queueMode, requestFill } from '../stores/useDraft'
+import { D, loadDraft, pendingCount, queueMode, requestFill, flushDraft, confirmFill } from '../stores/useDraft'
 import { api, type ImageRow } from '../api'
-import { resetProgress, expectPrompt, P } from '../stores/useProgress'
+import { P } from '../stores/useProgress'
 
 const composer = ref<InstanceType<typeof Composer> | null>(null)
 const creation = ref<InstanceType<typeof InspirationDrawer> | null>(null)
@@ -22,15 +22,17 @@ const zen = ref(false)
 const images = computed(() => S.images.slice(0, 60))
 const running = computed(() => ['running', 'paused', 'stopping', 'draining'].includes(queueMode.value))
 const runningTask = computed(() => {
-  if (!running.value) return null
-  const id = S.stat.current
-  return (id ? S.tasks.find(x => x.id === id) : null)
-    || S.tasks.find(x => ['running', 'submitted', 'saving'].includes(x.status))
-    || { id: 0, name: '正在生成', ratio: '2:3', prompt: '' }
+  if (!running.value || !S.stat.current) return null
+  const match = S.tasks.find(task => task.id === S.stat.current && task.batch_id === S.batch)
+  if (match) return match
+  if ((S.stat.current_batch || S.stat.batch) !== S.batch) return null
+  return { id: S.stat.current, name: '正在生成', ratio: '2:3' }
 })
 const live = computed(() => runningTask.value ? {
   ratio: String((runningTask.value as any).ratio || '2:3'),
-  step: P.step, total: P.total, preview: P.preview,
+  step: S.stat.prompt_id === P.pid ? P.step : 0,
+  total: S.stat.prompt_id === P.pid ? P.total : 0,
+  preview: S.stat.prompt_id === P.pid ? P.preview : '',
   label: String((runningTask.value as any).name || '正在生成'),
 } : null)
 const draftN = computed(() => S.tasks.filter(t => t.status === 'draft').length)
@@ -131,6 +133,11 @@ async function onAction(key: string, id: number) {
   const im = S.images.find(x => x.id === id)
   if (!im) return
   if (reuseBusy.value) return
+  if (key === 'matrix') {
+    S.matrixSource = { batch: S.batch, imageId: id }
+    S.ws = 'matrix'
+    return
+  }
   if (key === 'gallery') {
     S.galleryFocus = id
     S.galleryFocusViewer = true
@@ -190,9 +197,44 @@ function openPanel(kind: 'ai' | 'draw' | 'recipe') { creation.value?.show(kind, 
 function applyHandoff() {
   const h = S.handoff
   if (!h) return
-  const applied = requestFill(h.prompt || '', h.neg || '', h.label || '画廊作品', { origin: 'gallery', label: h.label })
-  if (applied) { S.handoff = null; say('已填入左侧编辑器，确认参数后生成') }
-  else { S.handoff = null }
+  const batch = S.batch
+  if (h.batch !== undefined && h.batch !== batch) return say('请切回交接时的批次后再应用')
+  S.handoff = null
+  const prompt = h.prompt || ''
+  const neg = h.negDisabled ? '' : h.neg || ''
+  const origin = { origin: h.source || 'gallery', label: h.label }
+  const onFilled = () => {
+    if (h.negDisabled) { D.neg = ''; D.negMode = 'off' }
+    if (h.seed != null) { D.seedMode = 'fixed'; D.seed = h.seed }
+  }
+  const applyParams = h.applyParams
+  if (!applyParams) {
+    if (requestFill(prompt, neg, h.label, origin, undefined, onFilled)) say('已填入左侧编辑器，确认参数后生成')
+    return
+  }
+  const revision = batchRevision
+  const isCurrent = () => revision === batchRevision && S.ws === 'work' && S.batch === batch
+  const write = async () => {
+    if (!isCurrent()) throw new Error('目标批次已切换')
+    await applyParams(batch)
+    if (!isCurrent()) return
+    S.scope = 'batch'
+    S.selTasks.clear()
+    S.inspMode = 'config'
+    await loadScope()
+  }
+  if (h.prompt === undefined) {
+    void write().then(() => {
+      if (isCurrent()) say('已应用到本批次参数')
+    }).catch(e => {
+      if (isCurrent() && !S.handoff) S.handoff = h
+      say('应用失败：' + e.message)
+    })
+    return
+  }
+  const conflicts = (D.prompt !== prompt || D.neg !== neg) && !!(D.prompt.trim() || D.neg.trim())
+  requestFill(prompt, neg, h.label, origin, write, onFilled, true)
+  if (!conflicts) void confirmFill()
 }
 
 function onSelect(id: number) {
@@ -204,12 +246,6 @@ watch(() => S.batch, batch => { loadDraft(batch); selectedId.value = 0; S.detail
 watch(() => S.images, list => {
   if (selectedId.value && !list.some(im => im.id === selectedId.value)) selectedId.value = 0
 })
-watch(() => runningTask.value?.id, () => {
-  expectPrompt(String((runningTask.value as any)?.prompt_id || ''))
-  resetProgress()
-})
-watch(() => (runningTask.value as any)?.prompt_id, pid => { expectPrompt(String(pid || '')) })
-
 let tick: number | undefined
 let settle: number[] = []
 function settleRefresh() {
@@ -219,7 +255,6 @@ function settleRefresh() {
 watch(() => S.stat.mode, m => {
   if (['running', 'paused', 'draining', 'stopping'].includes(String(m))) {
     if (!tick) tick = window.setInterval(refresh, 2500)
-    expectPrompt(String((runningTask.value as any)?.prompt_id || ''))
   } else {
     if (tick) { clearInterval(tick); tick = undefined }
     settleRefresh()
@@ -233,10 +268,13 @@ onMounted(() => {
   window.addEventListener('ks:restore-creation', restoreCreation)
   window.addEventListener('ks:wb-focus', focusPrompt as any)
   document.addEventListener('visibilitychange', onVisible)
+  window.addEventListener('pagehide', flushDraft)
   refresh()
 })
 onUnmounted(() => {
   batchRevision++
+  flushDraft()
+  window.removeEventListener('pagehide', flushDraft)
   window.removeEventListener('ks:restore-creation', restoreCreation)
   window.removeEventListener('ks:wb-focus', focusPrompt as any)
   document.removeEventListener('visibilitychange', onVisible)
@@ -266,12 +304,12 @@ function focusPrompt() {
     </header>
 
     <div v-if="S.handoff" class="handoff">
-      <b>来自画廊</b>
+      <b>{{ S.handoff.source === 'matrix' ? '来自矩阵' : '来自画廊' }}</b>
       <span class="mono ell">{{ S.handoff.label }}</span>
       <div class="grow"></div>
-      <span class="mono dim">不会静默覆盖草稿</span>
+      <span v-if="S.handoff.applyParams" class="mono dim">应用到 {{ S.batches.find(batch => batch.id === S.handoff?.batch)?.name || '目标批次' }}</span>
       <button class="ghost tiny" @click="S.handoff = null">丢弃</button>
-      <button class="primary tiny" @click="applyHandoff">填入编辑器</button>
+      <button class="primary tiny" @click="applyHandoff">{{ S.handoff.applyParams ? '应用到工作台' : '填入编辑器' }}</button>
     </div>
 
     <div class="wb-body">

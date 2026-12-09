@@ -665,29 +665,29 @@ async function reuse(parts: Part[], seedMode: 'none' | 'same' | 'new' = 'none') 
   const id = [...sel][0] ?? rows.value[focus.value]?.id ?? S.detailId
   reuseOpen.value = false
   if (!id) return say('先选择一张作品')
+  const batch = S.batch
+  if (!batch) return say('请先选择工作台目标批次')
   try {
-    const d = await api.imageDetail(id)
-    const prompt = d.prompts?.raw || d.prompts?.final || ''
-    const label = [
-      parts.includes('prompt') ? '提示词' : '', parts.includes('loras') ? 'LoRA' : '',
-      parts.includes('params') ? '参数' : '',
-    ].filter(Boolean).join(' + ') || '全部配置'
-    if (parts.includes('params') || parts.includes('loras')) {
-      const r = await api.reuse(id, 'batch', S.batch, parts)
-      if (!r.applied || !Object.keys(r.applied).length) say('该作品没有可复用的参数快照')
-    }
     if (seedMode !== 'none') {
-      const r = seedMode === 'same'
-        ? await api.regen(id, 'same', S.batch)
-        : await api.regen(id, 'new', S.batch)
-      say(seedMode === 'same'
-        ? `已按原 Seed 创建待生成任务 #${r.task}（未开始，等你确认）`
-        : `已按新 Seed 创建待生成任务 #${r.task}（未开始，等你确认）`)
+      const r = await api.regen(id, seedMode, batch)
+      say(`已按${seedMode === 'same' ? '原 Seed' : '新 Seed'}创建待生成任务 #${r.task}（未开始）`)
+      return
     }
+    const wantsPrompt = parts.includes('prompt')
+    const config = parts.filter(part => part !== 'prompt')
+    const d = wantsPrompt ? await api.imageDetail(id) : null
+    if (S.ws !== 'gallery' || S.batch !== batch) return
+    const label = parts.map(part => ({ prompt: '提示词', loras: 'LoRA', params: '参数' })[part]).join(' + ')
     S.handoff = {
-      prompt: parts.includes('prompt') || seedMode !== 'none' ? prompt : undefined,
-      neg: parts.includes('prompt') || seedMode !== 'none' ? (d.prompts?.negative || '') : undefined,
-      label: `#${id} · ${label}${seedMode !== 'none' ? ' · ' + (seedMode === 'same' ? '原 Seed' : '新 Seed') : ''}`,
+      prompt: wantsPrompt ? d?.prompts?.raw || d?.prompts?.final || '' : undefined,
+      neg: wantsPrompt ? d?.prompts?.negative || '' : undefined,
+      negDisabled: wantsPrompt && d?.disableNeg,
+      label: `作品 #${id} · ${label}`,
+      batch,
+      applyParams: config.length ? async target => {
+        const r = await api.reuse(id, 'batch', target, config)
+        if (!Object.keys(r.applied || {}).length) throw new Error('该作品没有可复用的参数快照')
+      } : undefined,
     }
     S.ws = 'work'
   } catch (e: any) { say('复用失败：' + e.message) }
@@ -1080,6 +1080,7 @@ const ratioOpts = computed(() => {
       <button v-if="reviewFolder" @click="openFile(ctx.im, true)">打开原图位置</button>
       <button @click="chooseSample(ctx.im)">设为 LoRA 样图…</button>
       <button @click="clearSelection(); sel.add(ctx.im.id); reuseOpen = true; ctx = null">复用配置…</button>
+      <button :disabled="!S.batch" @click="S.matrixSource = { batch: S.batch, imageId: ctx.im.id }; S.ws = 'matrix'; ctx = null">用作矩阵基础</button>
       <button @click="askDelete([ctx.im.id]); ctx = null">移到回收站</button>
       <button class="danger" @click="askDelete([ctx.im.id]); if (delBox) delBox.mode = 'purge'; ctx = null">永久删除</button>
     </div>

@@ -7,7 +7,8 @@ import Icon from '../components/Icon.vue'
 const props = defineProps<{ list: any[] }>()
 const emit = defineEmits<{ (e: 'add'): void; (e: 'commit', v: any[]): void }>()
 const dragIdx = ref(-1)
-const advanced = ref(false)
+const clipVisible = ref(localStorage.getItem('ks_loraClipVisible') !== '0')
+watch(clipVisible, value => localStorage.setItem('ks_loraClipVisible', value ? '1' : '0'))
 
 const list = computed(() => props.list || [])
 const sumOn = computed(() => local.value.filter((l: any) => l.on !== false)
@@ -33,9 +34,12 @@ function setW(i: number, v: number) {
 }
 function commitW() { commit(local.value.slice()) }
 function resetW(i: number) {
-  const next = local.value.slice()
-  next[i] = { ...next[i], weight: recW(next[i].name) }
-  commit(next)
+  setW(i, recW(local.value[i].name))
+  commitW()
+}
+function resetClip(i: number) {
+  setClip(i, 0)
+  commitW()
 }
 function setClip(i: number, v: number) {
   // CLIP 强度允许负值（真实节点支持），不截断为 0
@@ -89,7 +93,7 @@ function key(i: number, e: KeyboardEvent) {
         <div class="top" draggable="false" @dragstart.stop.prevent>
           <span class="nm" :title="l.name">{{ S.notes[l.name]?.zh || l.name.replace('.safetensors', '') }}</span>
           <button class="ghost tiny" title="恢复推荐权重" @click="resetW(i)">↺</button>
-          <input class="w mono" type="number" min="-1" max="3" step="0.01" :value="l.weight"
+          <input class="w mono" type="number" min="0" max="3" step="0.01" :value="l.weight" :aria-label="`${l.name} 模型权重`"
                  @input="setW(i, +($event.target as HTMLInputElement).value)" @change="commitW"
                  @keydown="key(i, $event)" />
           <button class="dot" :class="{ on: l.on !== false }" :title="l.on === false ? '已旁路' : '已启用'"
@@ -100,12 +104,13 @@ function key(i: number, e: KeyboardEvent) {
           <input type="range" min="0" max="3" step="0.01" :value="l.weight" :disabled="l.on === false"
                  @input="setW(i, +($event.target as HTMLInputElement).value)" @change="commitW" />
         </div>
-        <div v-if="advanced" class="adv">
+        <div v-if="clipVisible" class="adv">
           <span class="mono">CLIP</span>
           <input class="w mono" type="number" min="-1" max="3" step="0.01" :value="l.clipWeight || 0"
-                 @input="setClip(i, +($event.target as HTMLInputElement).value)" @change="commitW" />
+                 :aria-label="`${l.name} CLIP 权重`" @input="setClip(i, +($event.target as HTMLInputElement).value)" @change="commitW" />
           <input class="advrange" type="range" min="-1" max="3" step="0.01" :value="l.clipWeight || 0"
-                 @input="setClip(i, +($event.target as HTMLInputElement).value)" @change="commitW" />
+                 :aria-label="`${l.name} CLIP 权重滑块`" @input="setClip(i, +($event.target as HTMLInputElement).value)" @change="commitW" />
+          <button class="ghost tiny" :title="`${l.name} 重置 CLIP 权重`" @click="resetClip(i)">重置</button>
         </div>
       </div>
     </div>
@@ -115,7 +120,7 @@ function key(i: number, e: KeyboardEvent) {
     <div class="foot">
       <button class="add" @click="emit('add')">+ 添加 LoRA</button>
       <span class="mono sum" :class="{ hot: sumOn > 1.5 }">合计 {{ sumOn.toFixed(2) }}</span>
-      <button class="ghost tiny" :class="{ on: advanced }" @click="advanced = !advanced">高级</button>
+      <button class="ghost tiny" :aria-expanded="clipVisible" @click="clipVisible = !clipVisible">{{ clipVisible ? '收起 CLIP' : '显示 CLIP' }}</button>
     </div>
   </div>
 </template>

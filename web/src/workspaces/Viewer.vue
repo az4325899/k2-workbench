@@ -8,6 +8,7 @@ import { api } from '../api'
 const props = defineProps<{
   images: ImageRow[]; start: number; total?: number; hasMore?: boolean
   loadingMore?: boolean; moreError?: string; loadNextPage?: () => Promise<void>
+  initialCompare?: boolean; readOnly?: boolean
 }>()
 const emit = defineEmits<{ (e: 'close'): void }>()
 
@@ -18,7 +19,7 @@ const zoom = ref(1)
 const panX = ref(0)
 const panY = ref(0)
 const bg = ref<'black' | 'gray' | 'mid'>('black')
-const compare = ref(false)
+const compare = ref(!!props.initialCompare)
 const split = ref(50)          // A/B 分割位置 %
 const dragging = ref(false)
 const showDiff = ref(false)
@@ -166,12 +167,12 @@ watch(() => props.start, selectImage)
       <slot v-if="cur" name="review" :image="cur" />
       <button class="ghost" :class="{ on: compare }" title="A/B 对比 (C)" @click="compare = !compare">A/B</button>
       <button class="ghost" :class="{ on: showDiff }" title="参数差异 (D)" @click="toggleDiff">差异</button>
-      <button class="ghost" title="移入回收站 (Delete)" @click="delCur">删除</button>
+      <button v-if="!readOnly" class="ghost" title="移入回收站 (Delete)" @click="delCur">删除</button>
       <button class="ghost" title="背景亮度 (B)" @click="bg = bg === 'black' ? 'gray' : bg === 'gray' ? 'mid' : 'black'">亮度</button>
       <span class="mono">{{ Math.round(zoom * 100) }}%</span>
       <button class="ghost" @click="zoom = Math.max(0.4, zoom - 0.25)">−</button>
       <button class="ghost" @click="zoom = Math.min(6, zoom + 0.25)">+</button>
-      <button class="ghost" @click="emit('close')"><Icon n="x" /></button>
+      <button class="ghost" aria-label="关闭大图" @click="emit('close')"><Icon n="x" /></button>
     </header>
 
     <div class="stage" @wheel="onWheel">

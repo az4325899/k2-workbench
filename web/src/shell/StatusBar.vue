@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 底部状态栏：全局唯一的队列控制台，明确区分「暂停派发 / 停止派发 / 中断当前任务」。
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import Icon from '../components/Icon.vue'
 import { S, pullState, say, openBatchTasks } from '../stores/useApp'
 import { api } from '../api'
@@ -23,7 +23,42 @@ const currentTask = computed(() => {
   const t = S.tasks.find(x => x.id === id)
   return t ? `#${t.id} ${t.name}` : `#${id}`
 })
-const stepTxt = computed(() => (P.total ? `${P.step}/${P.total}` : ''))
+type ActiveNode = { class_type: string; inputs: Record<string, unknown> }
+const graph = ref<Record<string, ActiveNode>>({})
+watch(() => S.stat.current, async (id, _, onCleanup) => {
+  graph.value = {}
+  if (!id) return
+  let active = true
+  onCleanup(() => { active = false })
+  try {
+    const { task } = await api.taskDetail(id)
+    if (active) graph.value = JSON.parse(task.snapshot || '{}').workflow || {}
+  } catch { /* 当前任务暂不可读时，只显示实际步数 */ }
+}, { immediate: true })
+const currentProgress = computed(() => !!S.stat.prompt_id && P.pid === S.stat.prompt_id)
+const stepTxt = computed(() => currentProgress.value && P.total ? `${P.step}/${P.total}` : '')
+const stageTxt = computed(() => {
+  if (!currentProgress.value) return ''
+  const node = graph.value[P.node]
+  if (!node) return stepTxt.value ? '采样中' : ''
+  if (node.class_type.startsWith('VAE')) return node.class_type.startsWith('VAEDecode') ? '解码' : '编码'
+  if (node.class_type === 'SaveImage') return '保存'
+  if (node.class_type.includes('Upscale')) return '放大'
+  if (!node.class_type.startsWith('KSampler')) return stepTxt.value ? '采样中' : ''
+  const visited = new Set<string>()
+  let samplingPass = 0
+  const visit = (id: string) => {
+    const item = graph.value[id]
+    if (!item || visited.has(id)) return
+    visited.add(id)
+    if (item.class_type.startsWith('KSampler')) samplingPass++
+    for (const value of Object.values(item.inputs)) {
+      if (Array.isArray(value) && typeof value[0] === 'string' && typeof value[1] === 'number') visit(value[0])
+    }
+  }
+  visit(P.node)
+  return `第 ${samplingPass} 次采样`
+})
 
 async function sync() {
   syncing.value = true
@@ -48,7 +83,8 @@ async function control(kind: 'pause' | 'resume' | 'stop' | 'interrupt') {
     <span v-if="S.stateError" class="state-error" role="status" :title="S.stateError">状态更新失败 · {{ lastUpdate ? `数据截至 ${lastUpdate}` : '暂无数据' }}</span>
     <span class="k mode mono" :class="mode" :title="'队列模式'">{{ modeTxt }}</span>
     <span v-if="currentTask" class="k now" :title="currentTask">当前 <b>{{ currentTask }}</b>
-      <span v-if="stepTxt" class="mono dim">STEP {{ stepTxt }}</span>
+      <span v-if="stageTxt" class="mono dim"> · {{ stageTxt }}</span>
+      <span v-if="stepTxt" class="mono dim"> STEP {{ stepTxt }}</span>
     </span>
     <div class="bar" :class="{ live: live && !S.stateError }"><i :style="{ width: pct + '%' }"></i></div>
     <span class="mono dim">{{ pct }}%</span>

@@ -4,6 +4,7 @@
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import Icon from './Icon.vue'
 import Viewfinder from './Viewfinder.vue'
+import Viewer from '../workspaces/Viewer.vue'
 import type { ImageRow } from '../api'
 
 const props = defineProps<{
@@ -38,6 +39,9 @@ const cur = computed<ImageRow | undefined>(() => {
 const showLive = computed(() => !!props.live && !props.selectedId)
 const index = computed(() => (cur.value ? props.images.findIndex(im => im.id === cur.value!.id) : -1))
 const zoomPct = computed(() => Math.round(zoom.value * 100))
+const compareId = ref(0)
+const compareIndex = computed(() => props.images.findIndex(image => image.id === compareId.value))
+watch(compareIndex, index => { if (index < 0) compareId.value = 0 })
 
 /** 参数摘要：直接来自作品快照，不做任何推断 */
 const summary = computed(() => {
@@ -99,6 +103,7 @@ function scrollStrip() {
 watch(() => cur.value?.id, () => void nextTick(scrollStrip))
 
 function key(e: KeyboardEvent) {
+  if (compareId.value) return
   const tag = (e.target as HTMLElement)?.tagName
   if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) return
   if (e.key === 'ArrowLeft') { e.preventDefault(); go(-1) }
@@ -115,6 +120,7 @@ const actions = [
   { k: 'new-seed', t: '换 Seed 再生成' },
   { k: 'upscale3', t: '继续高清（3 次）' },
   { k: 'gallery', t: '在作品画廊查看' },
+  { k: 'matrix', t: '用作矩阵基础' },
 ] as const
 </script>
 
@@ -196,6 +202,7 @@ const actions = [
       </div>
       <div class="acts" role="group" aria-label="对选中作品的操作">
         <span class="dim">仅浏览不会改动你的配置；下列动作需主动点击</span>
+        <button class="ghost tiny" :disabled="images.length < 2" @click="compareId = cur.id">A/B 对比</button>
         <button v-for="a in actions" :key="a.k" class="ghost tiny" @click="emit('action', a.k, cur.id)">{{ a.t }}</button>
       </div>
     </div>
@@ -209,6 +216,10 @@ const actions = [
       </button>
       <p v-if="!images.length" class="stripempty">暂无缩略图</p>
     </div>
+    <Teleport to="body">
+      <Viewer v-if="compareId && compareIndex >= 0" :images="images" :start="compareIndex"
+              initial-compare read-only @close="compareId = 0" />
+    </Teleport>
   </section>
 </template>
 

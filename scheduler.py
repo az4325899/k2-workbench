@@ -83,21 +83,23 @@ class Scheduler:
                 break
         except Exception:
             pass
-        cur_pid = ""
+        current = self.current_task
+        row = None
         try:
-            row = core.DB.q("SELECT prompt_id FROM tasks WHERE id=?", (self.current_task,), one=True) if self.current_task else None
-            cur_pid = (row or {}).get("prompt_id") or ""
+            if current:
+                row = core.DB.q("SELECT prompt_id,batch_id FROM tasks WHERE id=?", (current,), one=True)
         except Exception:
             pass
         return {"mode": self.mode, "batch": self.running_batch, "counts": cnt, "total": total,
+                "current_batch": (row or {}).get("batch_id") or 0,
                 "switch_pending": bool(self.switch_to), "switch_ids": list(self.switch_to or []),
                 "scope_ids": sorted(set(self.scope_ids or []) | self.appended_ids),
-                "prompt_id": cur_pid,
+                "prompt_id": (row or {}).get("prompt_id") or "",
                 "client_id": core.CLIENT_ID,
                 "done": done, "fail": fail, "pending": cnt.get("pending", 0) + cnt.get("draft", 0),
                 "running": cnt.get("running", 0) + cnt.get("submitted", 0) + cnt.get("saving", 0),
                 "elapsed": round(max(0, elapsed)), "eta": round(eta), "vram": vram,
-                "current": self.current_task, "error": self.last_error,
+                "current": current, "error": self.last_error,
                 "comfy": core.comfy_alive()}
 
     # ---- 控制

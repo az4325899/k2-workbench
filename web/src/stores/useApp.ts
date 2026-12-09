@@ -1,5 +1,6 @@
 import { reactive } from 'vue'
 import { api, ApiError, type Batch, type ImageRow, type ReviewArchive, type ReviewFolder, type ReviewMark, type ScopeView, type Settings, type Stat, type Task } from '../api'
+import { expectPrompt } from './useProgress'
 
 const LAST_WS = localStorage.getItem('ks_lastWs')
 const WS_LIST = ['work', 'gallery', 'lora', 'library', 'matrix', 'queue']
@@ -39,12 +40,16 @@ export const S = reactive({
   inspMode: 'config' as 'config' | 'detail',
   detailId: 0,
   // 画廊 → 创作工作台的交接（复用后等用户确认再生成，不静默提交）
-  handoff: null as null | { prompt?: string; neg?: string; seed?: number | null; label: string },
+  handoff: null as null | {
+    prompt?: string; neg?: string; seed?: number | null; label: string
+    applyParams?: (batch: number) => Promise<void>; batch?: number; negDisabled?: boolean; source?: 'matrix' | 'gallery'
+  },
   // 从工作台打开本批作品时，只覆盖这次进入画廊的初始筛选。
   galleryBatch: null as number | null,
   // 画廊定位：从工作台当前结果点进来时要聚焦的作品
   galleryFocus: 0,
   galleryFocusViewer: false,
+  matrixSource: null as { batch: number; imageId: number } | null,
   viewScope: 'batch' as 'batch' | 'all' | 'fav',
   caps: { samplers: [] as string[], schedulers: [] as string[], samplers_advanced: [] as string[],
           schedulers_advanced: [] as string[], stale: true, fetched_at: 0 },
@@ -114,6 +119,7 @@ export async function boot() {
     const keep = d.batches.some(b => b.id === savedBatch) ? savedBatch : 0
     S.batch = keep || d.batches.find(b => !b.archived)?.id || 0
     S.stat = d.state
+    expectPrompt(d.state.prompt_id || '')
     S.stateUpdatedAt = Date.now()
     S.ready = true
     await Promise.all([refresh(), loadScope()])
@@ -182,6 +188,7 @@ export function pullState(): Promise<boolean> {
   const result = api.state(batch).then(state => {
     if (stateRequest?.result !== result || batch !== S.batch) return false
     S.stat = state
+    expectPrompt(state.prompt_id || '')
     S.stateUpdatedAt = Date.now()
     S.stateError = ''
     return true
