@@ -128,6 +128,49 @@ def test_regen_new_seed_workflow(env, monkeypatch):
     assert s2["ratio"] == snap["ratio"]
 
 
+def test_extreme_krea_canvas_and_original_seed_reproduction(env):
+    bid, _ = _batch(env)
+    eff = {**core.DEFAULTS, "upMode": "direct", "outW": 512, "outH": 1536, "loraMode": "none"}
+    row = {"name": "coastal station", "prompt": "station", "neg": "", "seed": 0}
+    snap, digest = core.freeze_plan(row, eff, [], {})
+    workflow = snap["workflow"]
+    assert workflow["6"]["inputs"] == {"width": 512, "height": 1152, "batch_size": 1}
+    assert workflow["60"]["inputs"] == {
+        "image": ["8", 0], "upscale_method": "bicubic", "width": 512, "height": 1536, "crop": "center"}
+    assert workflow["9"]["inputs"]["images"] == ["60", 0]
+    assert (snap["fw"], snap["fh"]) == (512, 1536)
+
+    # 旧版同 Seed 复现的冻结工作流仍按原始画幅首采。
+    old, old_digest = core.freeze_plan(row, {**eff, "clipType": "sdxl"}, [], {})
+    assert old_digest != digest
+    old["clipType"] = "krea2"
+    old["workflow"]["2"]["inputs"]["type"] = "krea2"
+    img = {"id": 1, "w": 512, "h": 1536, "seed": 0, "prompt": "station", "neg": "",
+           "name": "coastal station", "batch_id": bid, "snapshot": json.dumps(old)}
+    same = app_mod._add_regen_task(img, bid, 0)
+    variant = app_mod._add_regen_task(img, bid, 1)
+    original, rebuilt = [json.loads(env.q("SELECT snapshot FROM tasks WHERE id=?", (tid,), one=True)["snapshot"])
+                         for tid in (same, variant)]
+    assert original["workflow"]["6"]["inputs"]["height"] == 1536
+    assert original["workflow"]["9"]["inputs"]["images"] == ["8", 0]
+    assert rebuilt["workflow"]["6"] == workflow["6"]
+    assert rebuilt["workflow"]["7"]["inputs"]["seed"] == 1
+
+
+def test_extreme_krea_canvas_keeps_multistage_output_and_orientation():
+    eff = {**core.DEFAULTS, "outW": 3072, "outH": 1024, "upPasses": 3, "upPassFactor": 1.25,
+           "loraMode": "none"}
+    row = {"name": "wide scene", "prompt": "station", "neg": "", "seed": 1}
+    snap, _ = core.freeze_plan(row, eff, [], {})
+    workflow = snap["workflow"]
+    assert workflow["6"]["inputs"] == {"width": 1152, "height": 512, "batch_size": 1}
+    assert workflow["12"]["inputs"] == {
+        "samples": ["7", 0], "upscale_method": "nearest-exact", "width": 3072, "height": 1024,
+        "crop": "center"}
+    assert (snap["fw"], snap["fh"]) == (3840, 1280)
+    assert sum(node["class_type"] == "KSampler" for node in workflow.values()) == 3
+
+
 def test_regen_ratio_no_1to1_fallback(env):
     """画幅直接读快照比例，不从输出宽高反推，也不因 >32 静默变 1:1。"""
     db = env

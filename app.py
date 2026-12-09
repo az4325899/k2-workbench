@@ -3004,6 +3004,9 @@ def scope(batch: int = 0, ids: str = ""):
         bw, bh, stage_w, stage_h = core.plan_output_size(base, ratio or "2:3")
         fw, fh = core.pass_final_size(base, stage_w, stage_h)
         plan = {"bw": bw, "bh": bh, "stageW": stage_w, "stageH": stage_h, "fw": fw, "fh": fh}
+        canvas = core.extreme_canvas(base, bw, bh, stage_w, stage_h)
+        if canvas:
+            plan.update(canvasW=canvas[0], canvasH=canvas[1])
     except ValueError as exc:
         plan = {"error": str(exc)}
     return {"global": g, "batch": bo,
@@ -3362,8 +3365,17 @@ def _add_regen_task(img: dict, batch: int, seed: Optional[int], loras: Optional[
 
     pos = snap.get("finalPrompt") or img["prompt"]
     neg = snap.get("negative") or img["neg"] or core.DEFAULT_NEG
-    wf = core.build_workflow(snap, pos, neg, new_seed, bw, bh, sw, sh, use_loras,
-                             f"studio/{core.safe_name((img.get('name') or 'regen'))}_v")
+    prefix = f"studio/{core.safe_name((img.get('name') or 'regen'))}_v"
+    wf = core.build_workflow(snap, pos, neg, new_seed, bw, bh, sw, sh, use_loras, prefix)
+    source_workflow = snap.get("workflow")
+    if (seed is not None and new_seed == img.get("seed") and not loras
+            and core.extreme_canvas(snap, bw, bh, sw, sh) and isinstance(source_workflow, dict)):
+        source_save = source_workflow.get("9") or {}
+        if source_save.get("class_type") == "SaveImage" and source_save.get("inputs", {}).get("images"):
+            # 原 Seed 复现沿用冻结的首采构图，避免升级后重新取景。
+            wf = {**source_workflow, "9": {
+                **source_save, "inputs": {**source_save["inputs"], "filename_prefix": prefix},
+            }}
     snap["workflow"] = wf
     snap["derived_from_image"] = img.get("id")
     snap["frozen_at"] = core.now()

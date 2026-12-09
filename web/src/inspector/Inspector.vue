@@ -440,17 +440,25 @@ const readout = computed(() => ({
   lora: loraSummary.value,
   seed: D.seedMode === 'fixed' ? (D.seed === '' ? '固定（未填）' : `固定 ${D.seed}`) : '每张随机',
 }))
+const compositionSize = computed(() => {
+  const p = S.scopeData?.plan
+  return p?.canvasW && p.canvasH ? `${p.canvasW} × ${p.canvasH}` : ''
+})
 const passFlow = computed(() => {
   const p = plan.value
-  if (p.direct) return `单阶段直出 ${p.fw} × ${p.fh} · 一次采样`
-  const dimensions = [`${p.bw} × ${p.bh}`]
-  if (p.up > 1) dimensions.push(`${p.stageW} × ${p.stageH}`)
+  const canvas = compositionSize.value
+  if (p.direct && !canvas) return `单阶段直出 ${p.fw} × ${p.fh} · 一次采样`
+  const stages = [`1 采 ${canvas || `${p.bw} × ${p.bh}`}`]
+  if (canvas) stages.push('居中取景')
+  if (p.up > 1 && !p.direct) stages.push(`2 采 ${p.stageW} × ${p.stageH}`)
+  if (canvas && (p.direct || p.up <= 1)) stages.push(`${p.stageW} × ${p.stageH}`)
   for (let i = 1; i <= passExtra.value; i++) {
     const multiplier = passFactor.value ** i
-    dimensions.push(i === passExtra.value ? `${p.fw} × ${p.fh}` :
-      `${r8(p.stageW * multiplier)} × ${r8(p.stageH * multiplier)}`)
+    const size = i === passExtra.value ? `${p.fw} × ${p.fh}` :
+      `${r8(p.stageW * multiplier)} × ${r8(p.stageH * multiplier)}`
+    stages.push(`${i + (p.up > 1 ? 2 : 1)} 采 ${size}`)
   }
-  return dimensions.map((size, index) => `${index + 1} 采 ${size}${index === dimensions.length - 1 ? '（最终）' : ''}`).join(' → ')
+  return stages.join(' → ') + '（最终）'
 })
 </script>
 
@@ -740,14 +748,13 @@ const passFlow = computed(() => {
                :options="[{ v: '2', t: '2 次' }, { v: '3', t: '3 次' }, { v: '4', t: '4 次' }]"
                @update:model-value="(v: string) => put('upPasses', +v)" />
         </div>
-        <div class="hint" v-else style="margin-top:6px">单阶段直出：按输出尺寸采样一次，不插二段放大。</div>
         <div class="hint mono size-meta">
           {{ passFlow }}
         </div>
         <div class="hint" style="margin-top:6px">
-          {{ plan.direct
-            ? '一次按输出尺寸生成，细节最实；时间随像素线性增长'
-            : '先出小图再放大重绘，构图不变；denoise 越高细节越多也越容易出噪点' }}
+          {{ compositionSize
+            ? 'Krea 2 超长画幅先完成单幅构图，再裁掉短边两侧以保留目标比例。'
+            : plan.direct ? '按输出尺寸采样一次。' : '先出小图再放大重绘，重绘幅度越高，细节变化越大。' }}
         </div>
         <div class="hint" v-if="plan.capped" style="margin-top:4px;color:var(--warning)">已按长边上限 {{ eff('upMax') }} 截断</div>
         <div class="hint" v-if="plan.serverError" style="margin-top:4px;color:var(--danger)">当前参数无法出图：{{ plan.serverError }}</div>

@@ -50,7 +50,10 @@ export type ScopeTask = {
   id: number; name: string; batchId?: number; overrides: Settings
   batchOverrides?: Settings; locked: string[]; effective: Settings
 }
-export type OutputPlan = { bw?: number; bh?: number; stageW?: number; stageH?: number; fw?: number; fh?: number; error?: string }
+export type OutputPlan = {
+  bw?: number; bh?: number; canvasW?: number; canvasH?: number
+  stageW?: number; stageH?: number; fw?: number; fh?: number; error?: string
+}
 export type OutputSizePatch = { outW: number; outH: number; ratio?: string }
 export type LoraPresetItem = { name: string; weight: number; clipWeight: number }
 export type LoraPreset = { id: number; name: string; items: LoraPresetItem[]; imageId?: number }

@@ -35,7 +35,7 @@ from lora_rules import (  # noqa: E402
     mulberry32, resolve_group_loras, resolve_loras, set_compat_resolver)
 from prompt_syntax import expand_prompt  # noqa: E402
 from workflow_builder import (  # noqa: E402
-    build_workflow, MIN_UP_STEPS, validate_upscale, pass_plan, pass_final_size)
+    build_workflow, extreme_canvas, MIN_UP_STEPS, validate_upscale, pass_plan, pass_final_size)
 
 from paths import HERE, WS, COMFY_ROOT, LORA_DIR  # noqa: E402
 
@@ -1282,9 +1282,13 @@ def freeze_plan(row: dict, eff: dict, lib: list, nt: dict) -> tuple[dict, str]:
     wf = build_workflow(snap, pos, neg, seed, bw, bh, sw, sh, loras,
                         f"studio/{safe_name(row.get('name') or 'task')}")
     snap["workflow"] = wf
-    cfg_hash = sha(json.dumps([pos, neg, seed, bw, bh, fw, fh, loras, eff.get("unet"),
-                               eff.get("steps"), eff.get("cfg"), eff.get("sampler"),
-                               eff.get("scheduler"), eff.get("denoise")], sort_keys=True))
+    hash_parts = [pos, neg, seed, bw, bh, fw, fh, loras, eff.get("unet"),
+                  eff.get("steps"), eff.get("cfg"), eff.get("sampler"),
+                  eff.get("scheduler"), eff.get("denoise")]
+    canvas = wf.get("6", {}).get("inputs", {})
+    if canvas and (canvas["width"], canvas["height"]) != (bw, bh):
+        hash_parts.append(canvas)
+    cfg_hash = sha(json.dumps(hash_parts, sort_keys=True))
     return snap, cfg_hash
 
 

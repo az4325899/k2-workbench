@@ -5,13 +5,27 @@
 """
 
 
+def extreme_canvas(snap: dict, w: int, h: int, fw: int, fh: int) -> tuple[int, int] | None:
+    """Krea 2 超长画幅的首采尺寸。按正常比例首采时返回 None。"""
+    if snap.get("initImage") or snap.get("clipType", "krea2") != "krea2":
+        return None
+    if max(w, h) < 3 * min(w, h) and max(fw, fh) < 3 * min(fw, fh):
+        return None
+    # 限制长边，以约 4:9 构图，后续再居中取景到目标比例。
+    long_edge = min(1152, max(w, h))
+    short_edge = max(16, round(long_edge * (4 / 9) / 16) * 16)
+    return (short_edge, long_edge) if w < h else (long_edge, short_edge)
+
+
 def build_workflow(snap: dict, prompt: str, neg: str, seed: int, w: int, h: int,
                    fw: int, fh: int, loras: list[dict], prefix: str) -> dict:
     unet = snap.get("unet")
     is_gguf = str(unet).lower().endswith(".gguf")
-    # direct：一次性按放大后的尺寸生成，不插入 latent 放大与二次采样
     direct = str(snap.get("upMode") or "latent").lower() == "direct"
     lw, lh = (fw, fh) if direct else (w, h)
+    canvas = extreme_canvas(snap, lw, lh, fw, fh)
+    lw, lh = canvas or (lw, lh)
+    init_name = str(snap.get("initImage") or "")
     g = {
         "1": {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": unet}} if is_gguf
         else {"class_type": "UNETLoader", "inputs": {"unet_name": unet, "weight_dtype": "default"}},
@@ -60,7 +74,6 @@ def build_workflow(snap: dict, prompt: str, neg: str, seed: int, w: int, h: int,
         g[sid] = {"class_type": cls, "inputs": inputs}
         return [sid, 0]
 
-    init_name = str(snap.get("initImage") or "")
     if init_name:
         # 图生图续采样：从已有图片开始，每轮「latent 放大 + 重采样」直到目标轮次
         pixels = add("LoadImage", {"image": init_name})
@@ -86,10 +99,10 @@ def build_workflow(snap: dict, prompt: str, neg: str, seed: int, w: int, h: int,
     head = ["8", 0]
     if up > 1:
         manual_size = (int(snap.get("outW") or 0) >= 64 and int(snap.get("outH") or 0) >= 64)
-        if manual_size or snap.get("importOutputEdge") or snap.get("importNativeEdge"):
+        if canvas or manual_size or snap.get("importOutputEdge") or snap.get("importNativeEdge"):
             g["12"] = {"class_type": "LatentUpscale", "inputs": {
                 "samples": ["7", 0], "upscale_method": "nearest-exact",
-                "width": fw, "height": fh, "crop": "disabled"}}
+                "width": fw, "height": fh, "crop": "center" if canvas else "disabled"}}
         else:
             g["12"] = {"class_type": "LatentUpscaleBy", "inputs": {
                 "samples": ["7", 0], "upscale_method": "nearest-exact",
@@ -105,6 +118,9 @@ def build_workflow(snap: dict, prompt: str, neg: str, seed: int, w: int, h: int,
                                                              "tile_size": 512, "overlap": 64,
                                                              "temporal_size": 64, "temporal_overlap": 8}}
         head = ["14", 0]
+    elif canvas:
+        head = add("ImageScale", {"image": head, "upscale_method": "bicubic",
+                                  "width": fw, "height": fh, "crop": "center"})
     for i in range(plan["extra"]):
         latent = add("VAEEncode", {"pixels": head, "vae": ["3", 0]})
         latent = add("LatentUpscaleBy", {"samples": latent, "upscale_method": "nearest-exact",
