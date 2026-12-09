@@ -140,7 +140,7 @@ inspiration.py         标签 / 配方 / 抽卡
 creative_ai.py         AI 提示词服务（OpenAI 兼容）
 meta_reader.py         PNG 元数据读写
 tools/                 维护脚本（标签导入、LoRA 实测等）
-tests/                 pytest 回归（279 项）
+tests/                 pytest 回归（281 项）
 web/                   Vue 3 + TS 前端
 dist/                  前端构建产物（不提交，需自行构建）
 ```
@@ -153,7 +153,7 @@ dist/                  前端构建产物（不提交，需自行构建）
 python -m pytest tests -q
 ```
 
-当前 279 项通过。`tests/e2e/` 下的脚本需要 Node、Playwright 与真实服务，未纳入 CI。
+当前 281 项通过。`tests/e2e/` 下的脚本需要 Node、Playwright 与真实服务，未纳入 CI。
 前端构建另需 `cd web && npm run build`（含 `vue-tsc` 类型检查）。
 
 ---

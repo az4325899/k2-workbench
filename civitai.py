@@ -185,6 +185,34 @@ def opener(cfg: dict | None = None):
     return urllib.request.build_opener(handler)
 
 
+class _StripAuthOnCrossHost(urllib.request.HTTPRedirectHandler):
+    """Civitai 下载会 302 到 S3 预签名地址；把 Bearer 带到 S3 会触发 400。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is None:
+            return None
+        old_host = urllib.parse.urlparse(req.full_url).hostname or ""
+        new_host = urllib.parse.urlparse(newurl).hostname or ""
+        if old_host != new_host:
+            try:
+                new.remove_header("Authorization")
+            except Exception:
+                pass
+            new.headers.pop("Authorization", None)
+            new.unredirected_hdrs.pop("Authorization", None)
+        return new
+
+
+def download_opener(cfg: dict | None = None):
+    """下载/取图专用：保留代理，跨域重定向时去掉 Authorization。"""
+    proxy = resolve_proxy(cfg)
+    handlers = [_StripAuthOnCrossHost()]
+    handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+                    if proxy else urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener(*handlers)
+
+
 # ---------------------------------------------------------------- 低层请求
 class CivitaiError(Exception):
     def __init__(self, kind: str, msg: str, code: int = 0):
@@ -366,6 +394,19 @@ def norm_version(v: dict) -> dict:
     }
 
 
+def _first_cover(vs: list[dict]) -> str:
+    """搜索结果的第一个版本不一定有图；逐版本找第一张非视频图。"""
+    for v in vs:
+        for im in v.get("images") or []:
+            url = im.get("url") or ""
+            if not url:
+                continue
+            if im.get("type") == "video" or url.lower().split("?")[0].endswith((".mp4", ".webm", ".mov")):
+                continue
+            return url
+    return ""
+
+
 def norm_model(m: dict) -> dict:
     vs = [norm_version(v) for v in (m.get("modelVersions") or [])]
     stats = m.get("stats") or {}
@@ -394,7 +435,7 @@ def norm_model(m: dict) -> dict:
         "versions": vs,
         "baseModels": m.get("baseModels") or [],
         "url": f"https://civitai.com/models/{m.get('id')}",
-        "cover": (vs[0]["images"][0]["url"] if vs and vs[0]["images"] else ""),
+        "cover": _first_cover(vs),
     }
 
 

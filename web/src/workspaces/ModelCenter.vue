@@ -16,6 +16,7 @@ function switchTab(next: Tab) {
   tab.value = next
   if (next === 'downloads') loadDls()
   if (next === 'local') loadAssets()
+  if (next === 'fav') void hydrateFavorites()
   if (next === 'online') nextTick(() => { if (onlineList.value) onlineList.value.scrollTop = onlineScroll })
 }
 
@@ -52,6 +53,34 @@ const baseModels = ref<string[]>([])
 const onlyInstalled = ref(false)
 const onlyFavOnline = ref(false)
 const favOnline = ref<Set<number>>(new Set(JSON.parse(localStorage.getItem('ks_civFav') || '[]')))
+/** 收藏不能只存 id：刷新后 online 为空，收藏页会整页消失；同时缓存模型快照 */
+const favData = ref<Record<number, any>>(JSON.parse(localStorage.getItem('ks_civFavData') || '{}'))
+const favLoading = ref(false)
+const favorites = computed(() => {
+  const out: any[] = []
+  for (const id of favOnline.value) {
+    const model = favData.value[id] || online.value.find(m => m.id === id)
+    if (model) out.push(model)
+  }
+  return out
+})
+function saveFav() {
+  localStorage.setItem('ks_civFav', JSON.stringify([...favOnline.value]))
+  localStorage.setItem('ks_civFavData', JSON.stringify(favData.value))
+}
+async function hydrateFavorites() {
+  const missing = [...favOnline.value].filter(id => !favData.value[id]).slice(0, 20)
+  if (!missing.length) return
+  favLoading.value = true
+  for (const id of missing) {
+    try {
+      const d = await api.civModel(id)
+      if (d.model) favData.value[id] = d.model
+    } catch { /* 单个收藏失效不影响其它 */ }
+  }
+  favLoading.value = false
+  saveFav()
+}
 
 const sel = ref<any>(null)
 const selVer = ref(0)
@@ -79,6 +108,30 @@ const onlinePreviews = computed(() => new Map(online.value.map(m => {
     u && !isVideo({ url: u }) && !media.some((im: any) => im.url === u && isVideo(im)))
   return [m.id, coverPreview([...new Set<string>(urls)].map(url => img(url, 320)))]
 })))
+
+/** 搜索结果的版本可能没图，但模型详情里有；只对缺封面的卡片补一次详情。 */
+const hydrating = new Set<number>()
+async function hydrateCovers() {
+  const missing = online.value.filter(m => !onlinePreviews.value.get(m.id)?.src).slice(0, 12)
+  for (const m of missing) {
+    if (hydrating.has(m.id)) continue
+    hydrating.add(m.id)
+    try {
+      const d = await api.civModel(m.id)
+      const model = d.model
+      const at = online.value.findIndex(x => x.id === m.id)
+      if (at >= 0 && model) {
+        online.value[at] = {
+          ...online.value[at],
+          cover: model.cover || online.value[at].cover,
+          versions: model.versions?.length ? model.versions : online.value[at].versions,
+        }
+      }
+    } catch { /* 单张封面失败不影响列表 */ } finally {
+      hydrating.delete(m.id)
+    }
+  }
+}
 const num = (n: number) => (n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n || 0))
 const mb = (kb: number) => (kb ? (kb / 1024).toFixed(0) + ' MB' : '—')
 
@@ -118,6 +171,9 @@ async function search(reset = true) {
     online.value = online.value.concat(r.items.filter(m => !seen.has(m.id)))
     cursor.value = r.nextCursor || ''
     stale.value = stale.value || r.stale
+    for (const m of r.items) if (favOnline.value.has(m.id)) favData.value[m.id] = m
+    if (r.items.length) saveFav()
+    void hydrateCovers()
   } catch (e: any) {
     if (request !== onlineRequest) return
     if (reset) searchError.value = e.message || '未知错误'
@@ -172,15 +228,23 @@ async function goPage(n: number) {
   if (onlineList.value) onlineList.value.scrollTop = 0
 }
 
-function toggleFavOnline(id: number) {
-  favOnline.value.has(id) ? favOnline.value.delete(id) : favOnline.value.add(id)
-  localStorage.setItem('ks_civFav', JSON.stringify([...favOnline.value]))
+function toggleFavOnline(id: number, model?: any) {
+  if (favOnline.value.has(id)) {
+    favOnline.value.delete(id)
+    delete favData.value[id]
+  } else {
+    favOnline.value.add(id)
+    if (model) favData.value[id] = model
+    else void hydrateFavorites()
+  }
+  saveFav()
 }
 
 const detailCache = new Map<number, any>()
 function rememberDetail(id: number, model: any) {
   detailCache.set(id, model)
   if (detailCache.size > 60) detailCache.delete(detailCache.keys().next().value as number)
+  if (favOnline.value.has(id)) { favData.value[id] = model; saveFav() }
 }
 let prefetchTimer: number | undefined
 /** 悬停预热详情：点开时直接有数据，不用再等一次网络 */
@@ -670,7 +734,7 @@ onUnmounted(() => {
               <img v-if="onlinePreviews.get(m.id)?.src" :src="onlinePreviews.get(m.id)?.src" loading="lazy" alt="" @error="recordImageError" />
               <div v-else class="noimg" :title="onlinePreviews.get(m.id)?.message">{{ onlinePreviews.get(m.id)?.message }}</div>
               <span v-if="m.installed" class="tag ok">已安装</span>
-              <button class="favstar" :class="{ on: favOnline.has(m.id) }" @click.stop="toggleFavOnline(m.id)">
+              <button class="favstar" :class="{ on: favOnline.has(m.id) }" @click.stop="toggleFavOnline(m.id, m)">
                 <Icon n="star" :s="13" />
               </button>
             </div>
@@ -940,16 +1004,17 @@ onUnmounted(() => {
     <div v-else class="body">
       <div class="explore">
         <div class="filters"><b>在线收藏（{{ favOnline.size }}）</b>
-          <span class="hint">在「在线探索」点卡片右上角星标即可收藏</span></div>
+          <span class="hint">{{ favLoading ? '正在读取收藏…' : '在「在线探索」点卡片右上角星标即可收藏' }}</span></div>
         <div class="grid scroll">
-          <figure v-for="m in online.filter(x => favOnline.has(x.id))" :key="m.id" class="civcard" @click="openModel(m)">
+          <figure v-for="m in favorites" :key="m.id" class="civcard" @click="openModel(m)">
             <div class="cover">
               <img v-if="onlinePreviews.get(m.id)?.src" :src="onlinePreviews.get(m.id)?.src" loading="lazy" alt="" @error="recordImageError" />
               <div v-else class="noimg" :title="onlinePreviews.get(m.id)?.message">{{ onlinePreviews.get(m.id)?.message }}</div>
             </div>
             <figcaption><b>{{ m.name }}</b><i class="mono">{{ m.creator }}</i></figcaption>
           </figure>
-          <div v-if="!favOnline.size" class="empty">还没有收藏</div>
+          <div v-if="favLoading" class="empty" role="status">正在读取收藏…</div>
+          <div v-else-if="!favorites.length" class="empty">{{ favOnline.size ? '收藏模型读取失败，请检查网络后重试' : '还没有收藏' }}</div>
         </div>
       </div>
     </div>

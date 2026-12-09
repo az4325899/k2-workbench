@@ -459,8 +459,12 @@ def civitai_img(u: str, w: int = 512):
     fp = os.path.join(cache, key + ext)
     if not os.path.isfile(fp):
         try:
-            req = _rq.Request(_cdn_sized(url, w), headers={"User-Agent": civ.UA})
-            with civ.opener(DB.get_settings()).open(req, timeout=12) as r:
+            headers = {"User-Agent": civ.UA}
+            key = civ.load_key()
+            if key:
+                headers["Authorization"] = "Bearer " + key
+            req = _rq.Request(_cdn_sized(url, w), headers=headers)
+            with civ.download_opener(DB.get_settings()).open(req, timeout=12) as r:
                 data = r.read()
             tmp = fp + ".part"
             with open(tmp, "wb") as f:

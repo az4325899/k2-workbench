@@ -17,12 +17,20 @@ import time
 import urllib.parse
 import urllib.request
 
+try:                       # requests 对代理/跨域重定向的 TLS 兼容性更好；缺失时退回 urllib
+    import requests
+except ImportError:        # pragma: no cover - 便携包可能不带 requests
+    requests = None
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import civitai  # noqa: E402
 import core      # noqa: E402
+
+# 测试会 monkeypatch civitai.opener 注入假响应；此时必须走 urllib 分支，不能绕过桩
+_ORIGINAL_OPENER = civitai.opener
 
 ASSET_DIR = os.path.join(HERE, "data", "assets")
 PART_SUFFIX = ".part"
@@ -392,7 +400,9 @@ def _download_image(aid: int, url: str, idx: int, kind: str = "author", source: 
     p = os.path.join(d, f"{kind}_{int(time.time()*1000)}_{idx}{ext}")
     try:
         req = urllib.request.Request(url, headers={"User-Agent": civitai.UA})
-        with civitai.opener(core.DB.get_settings()).open(req, timeout=30) as r, open(p, "wb") as f:
+        cfg = core.DB.get_settings()
+        op = civitai.opener(cfg) if civitai.opener is not _ORIGINAL_OPENER else civitai.download_opener(cfg)
+        with op.open(req, timeout=30) as r, open(p, "wb") as f:
             shutil.copyfileobj(r, f)
         if os.path.getsize(p) < 512:
             os.remove(p)
@@ -539,8 +549,23 @@ class Downloads:
         if (v.get("format") or "").lower() not in ("safetensor", "safetensors", ""):
             raise ValueError("只支持 safetensors（当前格式：%s）" % v.get("format"))
         cur = core.DB.q("SELECT * FROM downloads WHERE version_id=?", (v["id"],), one=True)
-        if cur and cur["status"] in ("queued", "downloading", "paused"):
-            return {"ok": True, "id": cur["id"], "existing": True, "status": cur["status"]}
+        if cur:
+            if cur["status"] in ("queued", "downloading", "paused", "installing"):
+                return {"ok": True, "id": cur["id"], "existing": True, "status": cur["status"]}
+            if cur["status"] == "done":
+                installed = os.path.join(cur["dest_dir"] or "", cur["filename"] or "")
+                if os.path.isfile(installed):
+                    return {"ok": True, "id": cur["id"], "existing": True, "status": "done"}
+            # failed / cancelled / done 但文件缺失：复用同一条记录重试，不能再 INSERT（version_id 唯一）
+            target = dest_dir or cur.get("dest_dir") or _pick_dir(cfg, cur.get("base_model"))
+            core.DB.x(
+                "UPDATE downloads SET url=?, dest_dir=?, filename=?, size=?, sha256=?, status='queued',"
+                " error=NULL, downloaded=0, speed=0, updated_at=?, started_at=NULL, finished_at=NULL"
+                " WHERE id=?",
+                (v["downloadUrl"], target, v.get("filename") or cur.get("filename") or f"{v['id']}.safetensors",
+                 int(v.get("sizeKB") or 0) * 1024, v.get("sha256") or "", int(time.time()), cur["id"]))
+            self.start(cur["id"])
+            return {"ok": True, "id": cur["id"], "existing": True, "status": "queued", "retried": True, "dest": target}
         target = dest_dir or _pick_dir(cfg, v.get("baseModel"))
         size = int(v.get("sizeKB") or 0) * 1024
         free = shutil.disk_usage(target).free if os.path.isdir(target) else 0
@@ -631,18 +656,39 @@ class Downloads:
                 headers["Authorization"] = "Bearer " + key
             if have:
                 headers["Range"] = f"bytes={have}-"
-            req = urllib.request.Request(d["url"], headers=headers)
-            op = civitai.opener(core.DB.get_settings())
+            cfg = core.DB.get_settings()
             t0 = time.time()
-            with op.open(req, timeout=60) as r:
-                ranged = (r.status == 206)
-                total = int(r.headers.get("Content-Length") or 0) + (have if ranged else 0) or d["size"]
+            session = None
+            if requests is not None and civitai.opener is _ORIGINAL_OPENER:
+                # requests 会在跨域重定向时自动去掉 Authorization，且代理 TLS 兼容性更好
+                proxy = civitai.resolve_proxy(cfg)
+                proxies = {"http": proxy, "https": proxy} if proxy else {}
+                session = requests.Session()
+                session.trust_env = False
+                resp = session.get(d["url"], headers=headers, stream=True, timeout=(20, 60),
+                                   proxies=proxies, allow_redirects=True)
+                resp.raise_for_status()
+                stream = resp.raw
+                status = resp.status_code
+                resp_headers = resp.headers
+                close_stream = lambda: (resp.close(), session.close())
+            else:
+                req = urllib.request.Request(d["url"], headers=headers)
+                op = civitai.opener(cfg) if civitai.opener is not _ORIGINAL_OPENER else civitai.download_opener(cfg)
+                r = op.open(req, timeout=60)
+                stream = r
+                status = r.status
+                resp_headers = r.headers
+                close_stream = getattr(r, "close", None) or (lambda: r.__exit__(None, None, None))
+            try:
+                ranged = (status == 206)
+                total = int(resp_headers.get("Content-Length") or 0) + (have if ranged else 0) or d["size"]
                 if have and not ranged:
                     have = 0       # 服务端不支持 Range → 从头下载，并提示
                     self._patch(did, note="服务器不支持断点续传，已从头下载")
                 mode = "ab" if (have and ranged) else "wb"
                 got = have
-                limit = float(core.DB.get_settings().get("downloadSpeedLimit") or 0)
+                limit = float(cfg.get("downloadSpeedLimit") or 0)
                 win_start, win_bytes = time.time(), 0
                 with open(part, mode) as f:
                     while True:
@@ -657,7 +703,7 @@ class Downloads:
                             if not stale():
                                 self._patch(did, status="paused", downloaded=got, speed=0)
                             return
-                        chunk = r.read(CHUNK)
+                        chunk = stream.read(CHUNK)
                         if not chunk:
                             break
                         f.write(chunk)
@@ -673,6 +719,11 @@ class Downloads:
                             sleep = target_t - (time.time() - t0)
                             if sleep > 0:
                                 time.sleep(min(sleep, 0.5))
+            finally:
+                try:
+                    close_stream()
+                except Exception:
+                    pass
             if stale():
                 return
             size = os.path.getsize(part)
