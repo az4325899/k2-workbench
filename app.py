@@ -35,7 +35,7 @@ import meta_reader
 from workflow_builder import build_refine_workflow
 from core import DB, SCH, notes, lora_lib, parse_prompts, now, jload, LORA_NOTES, SAMPLES
 
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.2.1"
 app = FastAPI(title="Krea Studio", version=APP_VERSION)
 UPDATE_REPO = "az4325899/k2-workbench"
 # 标签库、作品列表等 JSON 体积变大后压缩返回，局域网/本机都能少传一半以上
@@ -1213,6 +1213,34 @@ def lora_presets_rename(p: dict):
             if source:
                 entry["imageId"] = int(source[1])
         entry["name"] = name
+        _write_lora_presets(c, presets)
+    return ok(preset=entry)
+
+
+class LoraPresetMemberEdit(BaseModel):
+    name: str
+    weight: float = Field(ge=0, le=3, allow_inf_nan=False)
+    clipWeight: float = Field(default=0, ge=-1, le=3, allow_inf_nan=False)
+
+
+class LoraPresetEdit(BaseModel):
+    id: int = Field(gt=0)
+    items: list[LoraPresetMemberEdit] = Field(min_length=1)
+
+
+@app.post("/api/lora/presets/update")
+def lora_presets_update(p: LoraPresetEdit):
+    items = [{**item.model_dump(), "name": item.name.strip()} for item in p.items]
+    names = {item["name"] for item in items}
+    if "" in names or len(names) != len(items):
+        raise HTTPException(422, "每一项都需要选择不同的 LoRA")
+    with DB.lock, DB.conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        presets = _read_lora_presets(c)
+        entry = next((item for item in presets if item.get("id") == p.id), None)
+        if entry is None:
+            raise HTTPException(404, "找不到这个 LoRA 组")
+        entry["items"] = items
         _write_lora_presets(c, presets)
     return ok(preset=entry)
 

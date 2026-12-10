@@ -46,6 +46,8 @@ function collapseNeg() { negOpen.value = false }
 
 /* ---------------- 标签超市：片段先进暂存栏，再一次性插入 ---------------- */
 const tagsOpen = ref(false)
+const tagPanel = ref<HTMLElement>()
+useDialogFocus(tagsOpen, tagPanel, () => { tagsOpen.value = false })
 const tagLoading = ref(false)
 const tagError = ref('')
 const tagCats = ref<any[]>([])
@@ -137,12 +139,15 @@ function insertPicked() {
   const total = pos.added + negi.added
   const skipped = picked.value.length - total
   clearPicked()
-  void nextTick(() => {
-    const box = pos.added ? positiveField.value : negativeField.value
-    box?.focus()
-    const len = box?.value.length ?? 0
-    box?.setSelectionRange(len, len)
-  })
+  if (total) {
+    tagsOpen.value = false
+    void nextTick(() => {
+      const box = pos.added ? positiveField.value : negativeField.value
+      box?.focus()
+      const len = box?.value.length ?? 0
+      box?.setSelectionRange(len, len)
+    })
+  }
   say(total
     ? `已加入 ${total} 个标签${negi.added ? `（反向 ${negi.added} 个）` : ''}${skipped ? `，${skipped} 个已存在` : ''}`
     : '这些标签已经在提示词里了')
@@ -175,17 +180,22 @@ async function copyPrompt() {
 
 /** 用历史：从右侧当前选中作品载入原始提示词 */
 async function useHistory() {
-  if (!S.detailId) return say('先在中央画布选一张作品')
+  const imageId = S.detailId
+  if (!imageId) return say('先在中央画布选一张作品')
+  if (D.loadingFill) return
   const batch = S.batch
+  D.loadingFill = true
   try {
-    const d = await api.imageDetail(S.detailId)
-    if (S.batch !== batch) return
+    const d = await api.imageDetail(imageId)
+    if (S.ws !== 'work' || S.batch !== batch || S.detailId !== imageId) return
     const raw = d.prompts?.raw || d.prompts?.final || ''
     if (!raw.trim()) return say('这张作品没有可用的正向提示词')
-    const applied = requestFill(raw, d.prompts?.negative || '', `作品 #${S.detailId}`, d.created_from || null)
+    const applied = requestFill(raw, d.prompts?.negative || '', `作品 #${imageId}`, { origin: 'result', imageId })
     say(applied ? '已填入该作品的原始提示词' : '当前草稿非空：请在左侧确认替换或保留')
   } catch (error) {
     say('读取历史提示词失败：' + (error as Error).message)
+  } finally {
+    D.loadingFill = false
   }
 }
 
@@ -275,7 +285,9 @@ defineExpose({ focusPrompt })
                 placeholder="反向提示词：只作用于本批次新任务；留空则继承默认"></textarea>
     </div>
 
-    <div v-if="tagsOpen" class="tagpanel" role="dialog" aria-label="标签超市" @keydown.esc.stop="tagsOpen = false">
+    <Teleport to="body">
+    <div v-if="tagsOpen" class="mask" @click.self="tagsOpen = false">
+    <div ref="tagPanel" class="tagpanel" role="dialog" aria-modal="true" aria-label="标签超市" tabindex="-1">
       <div class="tphead">
         <input v-model="tagQuery" class="tpsrch" type="search" placeholder="搜索标签 / 英文片段" aria-label="搜索标签" />
         <button class="ghost tiny" :class="{ on: tagFav }" title="只看收藏标签" @click="tagFav = !tagFav">收藏</button>
@@ -319,6 +331,8 @@ defineExpose({ focusPrompt })
         </div>
       </div>
     </div>
+    </div>
+    </Teleport>
 
     <nav class="createtools" aria-label="创作工具">
       <button class="ghost" @click="emit('open-tool', 'ai')">AI 灵感抽卡</button>
@@ -369,8 +383,8 @@ defineExpose({ focusPrompt })
 .createtools{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--sp1);flex:0 0 auto;
   padding:var(--sp2) var(--studio-gutter) var(--sp3);border-top:1px solid var(--border-subtle)}
 .createtools button{height:var(--studio-action);padding:0 var(--sp1);font-size:var(--fs-12);white-space:nowrap}
-.tagpanel{position:absolute;left:var(--studio-gutter);right:var(--studio-gutter);bottom:calc(100% - 8px);z-index:30;
-  max-height:min(58vh,520px);overflow:auto;display:flex;flex-direction:column;gap:6px;padding:8px;
+.tagpanel{width:min(680px,calc(100vw - 32px));height:min(560px,calc(100dvh - 32px));
+  overflow:auto;display:flex;flex-direction:column;gap:var(--sp2);padding:var(--sp3);
   background:var(--bg-surface);border:1px solid var(--border-default);border-radius:var(--r-md);box-shadow:0 18px 48px #000a}
 .tphead{display:flex;align-items:center;gap:6px;flex:0 0 auto}
 .tpsrch{flex:1;min-width:0;height:24px;font-size:var(--fs-11-5)}

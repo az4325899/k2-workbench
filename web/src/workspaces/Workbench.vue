@@ -7,7 +7,7 @@ import Composer from '../components/Composer.vue'
 import CanvasStage from '../components/CanvasStage.vue'
 import InspirationDrawer from '../components/InspirationDrawer.vue'
 import { S, say, refresh, loadScope, openBatchTasks } from '../stores/useApp'
-import { D, loadDraft, pendingCount, queueMode, requestFill, flushDraft, confirmFill } from '../stores/useDraft'
+import { D, applyFill, loadDraft, pendingCount, queueMode, requestFill, flushDraft, confirmFill } from '../stores/useDraft'
 import { api, type ImageRow } from '../api'
 import { P } from '../stores/useProgress'
 
@@ -132,7 +132,7 @@ async function applyParams(batch: number, snap: any, isCurrent: () => boolean) {
 async function onAction(key: string, id: number) {
   const im = S.images.find(x => x.id === id)
   if (!im) return
-  if (reuseBusy.value) return
+  if (reuseBusy.value || (key.startsWith('reuse') && D.loadingFill)) return
   if (key === 'matrix') {
     S.matrixSource = { batch: S.batch, imageId: id }
     S.ws = 'matrix'
@@ -148,6 +148,8 @@ async function onAction(key: string, id: number) {
   const revision = batchRevision
   const isCurrent = () => S.ws === 'work' && S.batch === batch && batchRevision === revision
   reuseBusy.value = true
+  const loadingPrompt = key === 'reuse-prompt' || key === 'reuse-all'
+  if (loadingPrompt) D.loadingFill = true
   try {
     if (key.startsWith('reuse')) {
       const snap = await snapshotOf(im)
@@ -159,15 +161,13 @@ async function onAction(key: string, id: number) {
         if (isCurrent()) say('已复用生成参数（写入本批次覆盖）')
         return
       }
-      // 提示词与参数一起复用时，参数必须等草稿确认后才写：点「保留当前」不能动批次配置
-      const params = key === 'reuse-all' ? () => applyParams(batch, snap, isCurrent) : undefined
-      const applied = requestFill(prompt, neg, `作品 #${id}`, { origin: 'result', imageId: id }, params)
-      if (!applied) {
-        say('已读取该作品；当前草稿非空，请在左侧确认替换')
-        return
-      }
-      if (params) await params()
-      if (isCurrent()) say(key === 'reuse-prompt' ? '已复用提示词' : '已复用提示词与生成参数')
+      if (key === 'reuse-all') await applyParams(batch, snap, isCurrent)
+      if (!isCurrent()) return
+      D.pendingFill = null
+      applyFill(prompt, neg, { origin: 'result', imageId: id })
+      if (!neg && (snap.disableNeg || snap.negDisabled)) D.negMode = 'off'
+      if (!leftOpen.value) toggleLeft()
+      say(key === 'reuse-prompt' ? '已复用提示词' : '已复用提示词与生成参数')
     } else if (key === 'same-seed' || key === 'new-seed') {
       const r = await api.regen(id, key === 'same-seed' ? 'same' : 'new', batch)
       const run = await api.run(batch, [r.task])
@@ -182,7 +182,10 @@ async function onAction(key: string, id: number) {
     }
   } catch (e: any) {
     say(`${key.startsWith('reuse') ? '复用' : '操作'}失败：${e.message}`)
-  } finally { reuseBusy.value = false }
+  } finally {
+    if (loadingPrompt) D.loadingFill = false
+    reuseBusy.value = false
+  }
 }
 
 /* ---------------- 交接与创作工具 ---------------- */
@@ -196,7 +199,8 @@ function restoreCreation(e: Event) {
 function openPanel(kind: 'ai' | 'draw' | 'recipe') { creation.value?.show(kind, '') }
 function applyHandoff() {
   const h = S.handoff
-  if (!h) return
+  if (!h || D.loadingFill) return
+  if (h.prompt !== undefined && !leftOpen.value) toggleLeft()
   const batch = S.batch
   if (h.batch !== undefined && h.batch !== batch) return say('请切回交接时的批次后再应用')
   S.handoff = null

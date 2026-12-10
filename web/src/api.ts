@@ -205,6 +205,8 @@ export const api = {
   loraPresets: () => j<{ items: LoraPreset[] }>('/api/lora/presets'),
   loraPresetSave: (body: { name?: string; items?: LoraPresetItem[]; imageId?: number; taskId?: number }) =>
     j<{ ok: boolean; preset: LoraPreset }>('/api/lora/presets', body),
+  loraPresetUpdate: (id: number, items: LoraPresetItem[]) =>
+    j<{ ok: boolean; preset: LoraPreset }>('/api/lora/presets/update', { id, items }),
   loraPresetRename: (id: number, name: string) => j<{ ok: boolean; preset: LoraPreset }>('/api/lora/presets/rename', { id, name }),
   loraPresetRemove: (id: number) => j<{ ok: boolean; removed: number }>('/api/lora/presets/remove', { id }),
   loraPresetApply: (id: number, scope = 'batch', batch = 0) =>

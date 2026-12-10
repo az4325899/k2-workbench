@@ -10,7 +10,7 @@ import LoraStack from './LoraStack.vue'
 import LoraGroups from './LoraGroups.vue'
 import WorkflowPanel from '../components/WorkflowPanel.vue'
 import { S, say, loadScope } from '../stores/useApp'
-import { D, paramWrite, primaryAction, queueMode, saveParam, submit } from '../stores/useDraft'
+import { D, draftBlockReason, paramWrite, primaryAction, queueMode, saveParam, submit } from '../stores/useDraft'
 import { api, type OutputSizePatch } from '../api'
 
 defineProps<{ taskRepair?: boolean }>()
@@ -24,13 +24,6 @@ const scopeOpts = computed(() => [
 const wfOpen = ref(false)
 const advOpen = ref(false)
 const twoOpen = ref(false)
-function revealLoras() {
-  if (!S.loraOpen) return
-  paramTab.value = 'lora'
-  cardOpen.value = true
-}
-onMounted(revealLoras)
-watch(() => S.picker, open => { if (!open) revealLoras() }, { flush: 'post' })
 /* 分组编辑器要标出与当前底模不兼容的成员，避免配了却挂不上 */
 const compatibleNames = ref<string[]>([])
 async function loadCompat() {
@@ -49,6 +42,12 @@ function openCard(v: string) {
   paramTab.value = v as 'lora' | 'post' | 'out'
   cardOpen.value = true
 }
+// 挂载后的打开请求只消费一次，切回生成配置时不重放。
+watch([() => S.loraOpen, () => S.picker], ([requested, pickerOpen]) => {
+  if (!requested || pickerOpen) return
+  S.loraOpen = false
+  openCard('lora')
+}, { immediate: true, flush: 'post' })
 const cardTitle = computed(() => ({ lora: 'LoRA 挂载', post: '后处理', out: '输出' }[paramTab.value]))
 const eff = (k: string) => {
   const d = S.scopeData
@@ -842,18 +841,18 @@ const passFlow = computed(() => {
     <WorkflowPanel v-if="wfOpen" @close="wfOpen = false" />
 
     <div v-if="!taskRepair" class="genbar">
-      <div class="genstate" :class="queueMode" role="status">{{ paramWrite.saving ? '正在保存生成参数…' : primaryAction.hint }}</div>
+      <div class="genstate" :class="queueMode" role="status">{{ draftBlockReason || (sizeSaving || paramWrite.saving ? '正在保存生成参数…' : primaryAction.hint) }}</div>
       <div class="genrow">
         <label class="num">张数
           <input v-model.number="D.count" class="mono countin" type="number" min="1" max="32"
                  :disabled="D.busy" aria-label="生成张数" />
         </label>
-        <button class="primary genbtn" :disabled="D.busy || !!S.stateError" :title="primaryAction.hint"
+        <button class="primary genbtn" :disabled="D.busy || sizeSaving || !!draftBlockReason || !!S.stateError" :title="draftBlockReason || primaryAction.hint"
                 @click="submit(false)">{{ D.busy ? '提交中…' : primaryAction.label }}</button>
       </div>
       <div class="genrow secondary">
-        <button class="ghost tiny" :disabled="D.busy" title="只创建任务，不自动开始" @click="submit(false, false)">仅加入队列</button>
-        <button class="ghost tiny" :disabled="D.busy" title="插到队列最前：当前这张跑完就生成它" @click="submit(true)">优先生成</button>
+        <button class="ghost tiny" :disabled="D.busy || sizeSaving || !!draftBlockReason" title="只创建任务，不自动开始" @click="submit(false, false)">仅加入队列</button>
+        <button class="ghost tiny" :disabled="D.busy || sizeSaving || !!draftBlockReason" title="插到队列最前：当前这张跑完就生成它" @click="submit(true)">优先生成</button>
         <button class="ghost tiny" :disabled="!est" title="开始派发本批待生成任务" @click="runPending">运行待生成</button>
         <div class="grow"></div>
         <span class="mono dim">待生成 {{ est }}</span>
@@ -875,7 +874,7 @@ const passFlow = computed(() => {
 .scopehint{padding:0 var(--studio-gutter) var(--sp2);color:var(--text-group);font-size:var(--fs-hint);
   line-height:1.5;border-bottom:1px solid var(--border-subtle);flex:none}
 .scopehint .mixed{color:var(--warning)}
-.tabbar{padding:var(--sp2) var(--studio-gutter);flex:none;position:relative;z-index:61;background:var(--bg-surface)}
+.tabbar{padding:var(--sp2) var(--studio-gutter);flex:none;background:var(--bg-surface)}
 .tabseg{width:100%}
 .tabseg :deep(button){padding-inline:var(--sp1);white-space:nowrap}
 .card-mask{position:fixed;inset:0;background:rgba(6,6,7,.55);z-index:60;display:flex;align-items:center;justify-content:center;padding:24px}

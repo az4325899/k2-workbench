@@ -21,6 +21,7 @@ export const D = reactive({
   batch: 0,
   savedAt: 0,
   busy: false,
+  loadingFill: false,
   error: '',
   /** 需要用户确认才覆盖的载入内容；after 在确认后才执行（例如写批次参数） */
   pendingFill: null as null | {
@@ -175,6 +176,7 @@ export function requestFill(
     D.pendingFill = { prompt, neg: neg || '', label, origin, after, onFilled }
     return false
   }
+  D.pendingFill = null
   applyFill(prompt, neg, origin)
   onFilled?.()
   return true
@@ -192,10 +194,11 @@ export function applyFill(prompt: string, neg: string, origin: any = null) {
 
 export async function confirmFill() {
   const p = D.pendingFill
-  if (!p) return
+  if (!p || D.loadingFill) return
   const batch = D.batch
   const revision = draftRevision
   const isCurrent = () => S.ws === 'work' && S.batch === batch && draftRevision === revision
+  D.loadingFill = true
   D.pendingFill = null
   try {
     if (p.after) await p.after()
@@ -206,6 +209,8 @@ export async function confirmFill() {
   } catch (e: any) {
     if (isCurrent() && !D.pendingFill) D.pendingFill = p
     say('载入失败：' + (e?.message || e))
+  } finally {
+    D.loadingFill = false
   }
 }
 
@@ -260,6 +265,13 @@ export const pendingCount = computed(() => S.tasks.filter(t => t.status === 'pen
 export const queueMode = computed(() => String(S.stat.mode || 'idle'))
 export const generating = computed(() => ['running', 'paused', 'stopping', 'draining'].includes(queueMode.value))
 
+export const draftBlockReason = computed(() => {
+  if (D.loadingFill) return '正在载入复用内容'
+  if (D.pendingFill) return '请先替换草稿或保留当前'
+  if (S.handoff?.prompt !== undefined) return '请先处理画廊或矩阵送来的提示词'
+  return ''
+})
+
 /** 主按钮的真实行为说明：不同队列状态下文案必须与实际动作一致 */
 export const primaryAction = computed(() => {
   const n = D.count
@@ -271,6 +283,7 @@ export const primaryAction = computed(() => {
 
 export async function submit(front = false, start = true) {
   if (D.busy) return false
+  if (draftBlockReason.value) { D.error = draftBlockReason.value; return false }
   if (!S.batch) { D.error = '请先在作品画廊新建或选择批次'; return false }
   if (!D.prompt.trim()) { D.error = '先写提示词'; return false }
   if (!Number.isInteger(D.count) || D.count < 1 || D.count > 32) { D.error = '张数须为 1 到 32 的整数'; return false }

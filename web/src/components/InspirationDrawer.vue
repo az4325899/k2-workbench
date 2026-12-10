@@ -448,8 +448,9 @@ watch(tab, v => {
 </script>
 
 <template>
+  <Teleport to="body">
   <div v-if="open" class="mask" @click.self="open = false">
-    <div class="panel">
+    <div class="panel" role="dialog" aria-label="灵感抽卡">
       <header>
         <b>灵感抽卡</b>
         <nav class="tabs">
@@ -711,10 +712,11 @@ watch(tab, v => {
       </aside>
     </div>
   </div>
+  </Teleport>
 </template>
 
 <style scoped>
-.mask{position:fixed;inset:0;background:rgba(6,6,7,.74);z-index:60;display:flex;align-items:center;justify-content:center}
+.mask{position:fixed;inset:0;background:rgba(6,6,7,.74);z-index:96;display:flex;align-items:center;justify-content:center}
 .panel{width:min(1280px,95vw);height:min(860px,90vh);background:var(--bg-surface);border:1px solid var(--border-default);
   border-radius:var(--r-lg);display:grid;grid-template-columns:200px 1fr 300px;grid-template-rows:44px 1fr;overflow:hidden;
   box-shadow:0 24px 64px #000b,var(--highlight-top)}

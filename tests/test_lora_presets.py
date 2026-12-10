@@ -73,6 +73,24 @@ def test_rename_preserves_preset_identity_weights_and_legacy_cover(env):
     assert client.get("/api/lora/presets").json()["items"] == [r["preset"]]
 
 
+def test_update_preset_changes_only_members(env):
+    client, db, bid = env
+    original = {"id": 5, "name": "带封面的组", "imageId": 1136, "created_at": 10,
+                "items": [{"name": "a.safetensors", "weight": 0.65, "clipWeight": 0}]}
+    other = {**original, "id": 6}
+    db.set_settings({"loraPresets": [original, other]})
+    before = db.q("SELECT overrides FROM batches WHERE id=?", (bid,), one=True)
+    items = [{"name": "b.safetensors", "weight": 0.435, "clipWeight": -0.2},
+             {"name": "c.safetensors", "weight": 0, "clipWeight": 0}]
+    route = "/api/lora/presets/update"
+    for invalid in ([], [items[0], items[0]], [{**items[0], "weight": 4}]):
+        assert client.post(route, json={"id": 5, "items": invalid}).status_code == 422
+    assert client.post(route, json={"id": 7, "items": items}).status_code == 404
+    assert client.post(route, json={"id": 5, "items": items}).json()["preset"] == {**original, "items": items}
+    assert client.get("/api/lora/presets").json()["items"] == [{**original, "items": items}, other]
+    assert db.q("SELECT overrides FROM batches WHERE id=?", (bid,), one=True) == before
+
+
 def test_import_expands_each_prompt_per_lora_preset(env, monkeypatch):
     client, db, bid = env
     presets = [{"id": i, "name": f"组{i}",

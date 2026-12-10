@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import Icon from './Icon.vue'
-import { api, ApiError, loraPresetCover, type LoraPreset } from '../api'
+import { api, ApiError, loraPresetCover, type LoraPreset, type LoraPresetItem } from '../api'
 import { S, toggleLoraMount, loadScope, type LoraMount } from '../stores/useApp'
 
 const emit = defineEmits<{ close: [] }>()
@@ -21,10 +21,11 @@ const presetsLoading = ref(false)
 const presetsError = ref('')
 const editingPreset = ref<number>()
 const presetName = ref('')
+const editingMembers = ref<{ id: number; items: LoraPresetItem[] }>()
 const presetShows = computed(() => {
   const query = kw.value.trim().toLowerCase().split(/\s+/)
   return presets.value.filter(preset => {
-    const keywords = [preset.name, ...preset.items.map(item => item.name)].join(' ').toLowerCase()
+    const keywords = [preset.name, ...preset.items.flatMap(item => [item.name, S.notes[item.name]?.zh])].join(' ').toLowerCase()
     return query.every(term => keywords.includes(term))
   }).map(preset => ({ ...preset, cover: loraPresetCover(preset) }))
 })
@@ -177,6 +178,33 @@ async function renamePreset(preset: LoraPreset) {
   } finally { presetBusy.value = false }
 }
 
+function editMembers(preset: LoraPreset) {
+  editingPreset.value = undefined
+  editingMembers.value = { id: preset.id, items: preset.items.map(item => ({ ...item, clipWeight: item.clipWeight ?? 0 })) }
+  saveError.value = ''
+}
+
+async function saveMembers() {
+  const edit = editingMembers.value
+  if (!edit || presetBusy.value) return
+  const names = new Set(edit.items.map(item => item.name))
+  if (!edit.items.length || names.has('') || names.size !== edit.items.length) {
+    saveError.value = '请至少选择一个 LoRA，同组内不能重复'
+    return
+  }
+  presetBusy.value = true
+  saveError.value = ''
+  try {
+    const { preset } = await api.loraPresetUpdate(edit.id, edit.items)
+    presets.value = presets.value.map(item => item.id === preset.id ? preset : item)
+    editingMembers.value = undefined
+  } catch (error) {
+    const message = error instanceof ApiError && error.status === 404 && error.message === 'Not Found'
+      ? '当前 Studio 后端尚未加载预设编辑，重启后可保存' : (error as Error).message
+    saveError.value = `保存预设失败：${message}`
+  } finally { presetBusy.value = false }
+}
+
 async function removePreset(preset: LoraPreset) {
   if (presetBusy.value || !window.confirm(`删除 LoRA 组「${preset.name}」？只删预设，不影响已挂载的任务。`)) return
   presetBusy.value = true
@@ -226,8 +254,41 @@ async function removePreset(preset: LoraPreset) {
               <button type="button" class="ghost" :disabled="presetBusy" @click="editingPreset = undefined">取消</button>
             </form>
             <strong v-else class="t" :title="preset.name">{{ preset.name }}</strong>
-            <span class="effect" :title="preset.items.map(item => item.name).join('\n')">{{ preset.items.length }} 个 LoRA</span>
-            <div class="preset-actions">
+            <span class="effect">{{ preset.items.length }} 个 LoRA</span>
+            <form v-if="editingMembers?.id === preset.id" class="member-form" @submit.prevent="saveMembers">
+              <fieldset :disabled="presetBusy">
+                <div v-for="(item, index) in editingMembers.items" :key="index" class="member-edit-row">
+                  <select v-model="item.name" :aria-label="`LoRA ${index + 1}`" required>
+                    <option value="" disabled>选择 LoRA</option>
+                    <option v-if="item.name && !S.lib.includes(item.name)" :value="item.name">{{ item.name }}</option>
+                    <option v-for="name in S.lib" :key="name" :value="name"
+                            :disabled="editingMembers.items.some((other, i) => i !== index && other.name === name)">
+                      {{ S.notes[name]?.zh || name }}
+                    </option>
+                  </select>
+                  <div class="member-edit-values">
+                    <label>模型 <input v-model.number="item.weight" type="number" min="0" max="3" step="any" required /></label>
+                    <label>CLIP <input v-model.number="item.clipWeight" type="number" min="-1" max="3" step="any" required /></label>
+                    <button type="button" class="ghost" :aria-label="`移除 LoRA ${index + 1}`"
+                            @click="editingMembers.items.splice(index, 1)">移除</button>
+                  </div>
+                </div>
+                <div class="preset-actions">
+                  <button type="button" class="ghost" @click="editingMembers.items.push({ name: '', weight: 0.6, clipWeight: 0 })">添加 LoRA</button>
+                  <button type="submit" :disabled="!editingMembers.items.length">保存预设</button>
+                  <button type="button" class="ghost" @click="editingMembers = undefined; saveError = ''">取消</button>
+                </div>
+              </fieldset>
+            </form>
+            <ul v-else class="preset-members" aria-label="LoRA 与权重">
+              <li v-for="(item, index) in preset.items" :key="index">
+                <b>{{ S.notes[item.name]?.zh || item.name }}</b>
+                <span v-if="S.notes[item.name]?.zh" class="member-file" :title="item.name">{{ item.name }}</span>
+                <span class="member-weights mono">模型 {{ item.weight }} · CLIP {{ item.clipWeight ?? 0 }}</span>
+              </li>
+            </ul>
+            <div v-if="editingMembers?.id !== preset.id" class="preset-actions">
+              <button class="ghost" :disabled="presetBusy || !!editingMembers" @click="editMembers(preset)">编辑 LoRA</button>
               <button class="ghost" :disabled="saving || presetBusy || !preset.items.length" @click="applyPreset(preset)">应用组</button>
               <button class="ghost" :disabled="presetBusy" @click="editingPreset = preset.id; presetName = preset.name">改名</button>
               <button class="ghost" :disabled="presetBusy" @click="removePreset(preset)">删除</button>
@@ -285,6 +346,17 @@ footer{border-top:1px solid var(--border-subtle)}
 .tools input{width:100%}
 .preset-card{display:grid;min-width:0;grid-template-rows:auto 1fr;background:var(--bg-elevated);
   border:1px solid var(--border-subtle);border-radius:var(--r-sm);overflow:hidden}
+.preset-members{list-style:none;margin:0;padding:0;display:grid;gap:var(--sp1)}
+.preset-members li{display:grid;gap:2px;padding-block:var(--sp1);border-top:1px solid var(--border-subtle);overflow-wrap:anywhere}
+.preset-members b{font-size:var(--fs-body);font-weight:500}
+.member-file{font-size:var(--fs-hint);color:var(--text-secondary)}
+.member-weights{font-size:var(--fs-card);color:var(--text-primary);font-variant-numeric:tabular-nums}
+.member-form fieldset{min-width:0;border:0;margin:0;padding:0;display:grid;gap:var(--sp2)}
+.member-edit-row{display:grid;gap:var(--sp1);min-width:0}
+.member-edit-row select{width:100%;min-width:0}
+.member-edit-values{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+.member-edit-values label{display:flex;align-items:center;gap:4px;font-size:var(--fs-hint)}
+.member-edit-values input{width:68px;font-variant-numeric:tabular-nums}
 .preset-actions,.rename{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
 .preset-actions button,.rename button{padding:4px 7px;font-size:var(--fs-11-5)}
 .rename input{flex:1 1 110px;min-width:0;font-size:var(--fs-12)}
