@@ -386,6 +386,7 @@ RE_HEAD = re.compile(r"^(?:\((\d{1,5})\)|(\d{1,5})\s*[.)、:：\-–—·•|｜
 # Markdown 标题：`## 001｜标题` —— 编号是名字，不是提示词正文
 RE_MD_HEAD = re.compile(r"^#{1,6}\s*(?:(\d{1,5})\s*[｜|.、:：\-–—]\s*)?(\S.*)$")
 RE_PURE_RATIO = re.compile(r"^[\d\s:：x×]{3,14}$")
+RE_SERIES_HEAD = re.compile(r"^#{1,6}\s+([A-Z]+\d{1,5}\s*[｜|]\s*\S.*)$")
 
 
 def clean_line(raw: str) -> str:
@@ -429,7 +430,9 @@ def norm_ratio(t: str) -> str:
 
 
 def parse_prompts(text: str) -> list[dict]:
-    lines = [clean_line(x) for x in str(text or "").splitlines()]
+    raw_lines = str(text or "").splitlines()
+    lines = [clean_line(x) for x in raw_lines]
+    has_series = any(RE_SERIES_HEAD.match(raw.strip()) for raw in raw_lines)
     rows, cur, mode, heads = [], None, "idle", 0
 
     def push():
@@ -446,6 +449,19 @@ def parse_prompts(text: str) -> list[dict]:
         cur = None
 
     for i, t in enumerate(lines):
+        if has_series:
+            heading = raw_lines[i].strip()
+            match = RE_SERIES_HEAD.match(heading)
+            if match:
+                push()
+                cur = {"name": clean_line(match[1]), "prompt": "", "neg": "", "ratio": ""}
+                mode = "body"
+                continue
+            if RE_MD_HEAD.match(heading) and not label_of(t):
+                push()
+                continue
+            if cur is None:
+                continue
         if not t:
             continue
         if re.fullmatch(r"[=\-_*~—–·•\s]{3,}", t):
@@ -509,7 +525,7 @@ def parse_prompts(text: str) -> list[dict]:
                     cur["ratio"] = r
             elif val:
                 cur["prompt" if lab == "pos" else "neg"] += " " + val
-            mode = lab
+            mode = "body" if has_series and lab == "ratio" and cur["ratio"] else lab
             continue
         cur = cur or {"name": "", "prompt": "", "neg": "", "ratio": ""}
         if mode == "neg":

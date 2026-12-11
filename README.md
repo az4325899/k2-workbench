@@ -13,6 +13,15 @@
 
 ---
 
+## 最新版本 v2.2.2
+
+- **批量导入**可以直接查看和编辑共享 LoRA 预设，显示每个成员的模型权重和 CLIP 权重。保存后保留当前勾选并刷新预览。支持 `## A01｜标题` 这类分组 Markdown，系列说明与末尾检查标准会被跳过。
+- **创作工作台**顶部可新建、重命名批次。新建后自动切入该批次。选中画布下方的作品，可一键复用提示词或同时复用生成参数。
+- **作品画廊**用 `All / 1星 / 2星 / 3星 / 4星 / 5星 / 喜欢` 筛选。每个星级只显示对应评分，比例和时间在同一工具栏。分类文件夹同步所有批次的星级与喜欢作品原图。
+- **画廊大图**右上角「永久删除」直接删除当前作品，成功后显示相邻作品。画廊列表仍提供回收站与撤销删除。
+
+从 [GitHub Releases](https://github.com/az4325899/k2-workbench/releases) 下载带 `dist/` 的发行 ZIP，更新后重启 Studio 以加载后端改动，再刷新页面。
+
 ## 功能
 
 **生产**
@@ -59,7 +68,10 @@
 
 ## 快速开始
 
-前置：Python 3.11+（验证 3.13）、Node 20.19+ 或 22.12+（Vite 8 的运行时要求，验证 22.23）、正在运行的 ComfyUI，以及可用的底模 / CLIP / VAE（默认配置指向 Krea 2 Turbo 系列，可自行在检查器里换）。
+两种安装方式都需要 Python 3.11+（已验证 3.13）、正在运行的 ComfyUI，以及可用的底模、CLIP 和 VAE。默认配置指向 Krea 2 Turbo 系列，可在生成配置中更换。
+
+- **发行 ZIP**已包含 `dist/`。解压后在包内运行 `pip install -r requirements.txt`，配置 ComfyUI 路径并运行 `start_studio.bat`。
+- **源码安装**按下方命令构建前端。Vite 8 需要 Node 20.19+ 或 22.12+（已验证 22.23）。
 
 ```bash
 git clone https://github.com/az4325899/k2-workbench.git studio
@@ -140,9 +152,9 @@ inspiration.py         标签 / 配方 / 抽卡
 creative_ai.py         AI 提示词服务（OpenAI 兼容）
 meta_reader.py         PNG 元数据读写
 tools/                 维护脚本（标签导入、LoRA 实测等）
-tests/                 pytest 回归（281 项）
+tests/                 pytest 回归与浏览器测试
 web/                   Vue 3 + TS 前端
-dist/                  前端构建产物（不提交，需自行构建）
+dist/                  前端构建产物（发行 ZIP 包含）
 ```
 
 ---
@@ -153,7 +165,7 @@ dist/                  前端构建产物（不提交，需自行构建）
 python -m pytest tests -q
 ```
 
-当前 281 项通过。`tests/e2e/` 下的脚本需要 Node、Playwright 与真实服务，未纳入 CI。
+`tests/e2e/` 下的脚本需要 Node、Playwright 与运行中的服务。
 前端构建另需 `cd web && npm run build`（含 `vue-tsc` 类型检查）。
 
 ---

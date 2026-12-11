@@ -3,6 +3,7 @@
 // 不加载提示词编辑器与生成参数；复用通过「送往创作工作台」显式确认。
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import Icon from '../components/Icon.vue'
+import Seg from '../components/Seg.vue'
 import Viewer from './Viewer.vue'
 import InspectorDetail from '../inspector/InspectorDetail.vue'
 import ProjectPanel from './ProjectPanel.vue'
@@ -17,14 +18,20 @@ const LS = (k: string) => 'ks_g_' + k
 const saved = (() => { try { return JSON.parse(localStorage.getItem(LS('filters')) || '{}') } catch { return {} } })()
 const requestedBatch = S.galleryBatch
 S.galleryBatch = null
-const emptyFilters = { q: '', name: '', lora: '', unet: '', rating: 0, fav: false, ratio: '', source: '', tag: '', days: 0 }
+const emptyFilters = { q: '', unet: '', rating: 0, fav: false, ratio: '', days: 0 }
+const reviewFilters = [{ v: 'all', t: 'All' },
+  ...Array.from({ length: 5 }, (_, i) => ({ v: String(i + 1), t: `${i + 1}星` })), { v: 'fav', t: '喜欢' }]
 // 常规入口恢复画廊的筛选。从工作台进入时先显示目标批次的全部作品。
 const savedBatch = saved.picked === true && saved.batch != null ? Number(saved.batch) : 0
 const f = reactive(requestedBatch === null ? {
-  q: saved.q || '', name: saved.name || '', lora: saved.lora || '', unet: saved.unet || '',
-  batch: savedBatch, rating: Number(saved.rating || 0), fav: !!saved.fav,
-  ratio: saved.ratio || '', source: saved.source || '', tag: saved.tag || '', days: Number(saved.days || 0),
+  q: saved.q || '', unet: saved.unet || '', batch: savedBatch,
+  rating: !saved.fav && [1, 2, 3, 4, 5].includes(Number(saved.rating)) ? Number(saved.rating) : 0,
+  fav: !!saved.fav, ratio: saved.ratio || '', days: Number(saved.days || 0),
 } : { ...emptyFilters, batch: requestedBatch })
+const reviewFilter = computed({
+  get: () => f.fav ? 'fav' : f.rating ? String(f.rating) : 'all',
+  set: value => { f.fav = value === 'fav'; f.rating = Number(value) || 0 },
+})
 const layout = ref<Layout>((localStorage.getItem(LS('layout')) as Layout) || 'auto')
 const cardW = ref(Math.min(460, Math.max(140, Number(localStorage.getItem(LS('cardW')) || 220))))
 const gap = ref(Math.min(28, Math.max(0, Number(localStorage.getItem(LS('gap')) || 10))))
@@ -78,7 +85,6 @@ const sel = reactive<Set<number>>(new Set())
 const focus = ref(0)
 const lastPick = ref(0)
 const hoverId = ref(0)
-const moreOpen = ref(false)
 const temporaryDetail = ref(false)
 const detailVisible = computed(() => detailOpen.value || temporaryDetail.value)
 function pickBatch(id: number) {
@@ -152,11 +158,9 @@ async function loadFacets() {
 function query(offset: number) {
   const d = f.days ? Math.max(0, Math.floor(Date.now() / 1000) - f.days * 86400) : 0
   return {
-    ...(f.q ? { q: f.q } : {}), ...(f.name ? { name: f.name } : {}),
-    ...(f.lora ? { lora: f.lora } : {}), ...(f.unet ? { unet: f.unet } : {}),
-    ...(f.rating ? { rating: f.rating } : {}), ...(f.fav ? { fav: 1 } : {}),
-    ...(f.ratio ? { ratio: f.ratio } : {}), ...(f.source ? { source: f.source } : {}),
-    ...(f.tag ? { tag: f.tag } : {}), ...(d ? { date_from: d } : {}),
+    ...(f.q ? { q: f.q } : {}), ...(f.unet ? { unet: f.unet } : {}),
+    ...(f.rating ? { exact_rating: f.rating } : {}), ...(f.fav ? { fav: 1 } : {}),
+    ...(f.ratio ? { ratio: f.ratio } : {}), ...(d ? { date_from: d } : {}),
     ...(sort.value ? { sort: sort.value } : {}),
     scope: f.batch ? 'batch' : 'all', compact: 2, limit: PAGE, offset,
   } as any
@@ -621,6 +625,19 @@ function onCardDoubleClick(im: ImageRow, e: MouseEvent) {
   if (!e.shiftKey && !e.ctrlKey && !e.metaKey) openViewer(im)
 }
 function closeViewer() { viewerIdx.value = -1 }
+function onViewerDeleted(id: number) {
+  if (pageRows.value.some(image => image.id === id)) {
+    pageRows.value = pageRows.value.filter(image => image.id !== id)
+    offset = Math.max(0, offset - 1)
+    total.value = Math.max(0, total.value - 1)
+    if (pendingTotal !== undefined) pendingTotal = Math.max(0, pendingTotal - 1)
+  }
+  sel.delete(id)
+  if (lastPick.value === id) lastPick.value = 0
+  if (S.detailId === id) S.detailId = 0
+  if (locateId.value === id) dismissLocation()
+  focus.value = Math.min(focus.value, Math.max(0, rows.value.length - 1))
+}
 async function loadViewerPage() {
   if (loading.value || loadingMore.value || autoLoading.value) return
   const request = revision
@@ -878,20 +895,10 @@ onUnmounted(() => {
 function clearFilters() {
   Object.assign(f, emptyFilters)
 }
-const moreCount = computed(() => [f.name, f.lora, f.ratio, f.source, f.tag, f.days].filter(Boolean).length)
-const activeFilters = computed(() => [f.q, f.name, f.lora, f.unet, f.rating, f.fav, f.ratio, f.source, f.tag, f.days]
-  .filter(Boolean).length)
+const activeFilters = computed(() => [f.q, f.unet, f.rating, f.fav, f.ratio, f.days].filter(Boolean).length)
 const shortName = (v: string) => (v || '').replace(/\.(safetensors|gguf|ckpt)$/i, '')
-const SRC_LBL: Record<string, string> = { manual: '手动输入', tags: '标签抽卡', ai: 'AI 生成',
-  gallery: '画廊复用', refine: '收藏精修', regen: '同参重绘' }
 /** 卡片角标：让精修/重绘出来的作品在网格里能一眼分辨 */
 const ORIGIN_LBL: Record<string, string> = { refine: '精修', regen: '重绘' }
-const sourceOpts = computed(() => {
-  const seen = new Set(facets.value.sources.map(x => x.v))
-  const fixed = Object.keys(SRC_LBL).map(v => ({ v, t: SRC_LBL[v], n: facets.value.sources.find(x => x.v === v)?.n || 0 }))
-  const extra = facets.value.sources.filter(x => !SRC_LBL[x.v]).map(x => ({ v: x.v, t: x.v, n: x.n }))
-  return [...fixed.filter(x => seen.has(x.v)), ...extra]
-})
 const ratioOpts = computed(() => {
   const order = ['2:3', '3:4', '4:5', '1:1', '16:9', '9:16']
   const list = facets.value.ratios.length
@@ -954,23 +961,19 @@ const ratioOpts = computed(() => {
         <option v-for="m in facets.models" :key="m.v" :value="m.v">{{ shortName(m.v) }} · {{ m.n }}</option>
       </select>
       <span class="vf"></span>
-      <select v-model.number="f.rating" aria-label="星级" class="w110">
-        <option :value="0">全部星级</option>
-        <option :value="3">3★ 以上</option>
-        <option :value="4">4★ 以上</option>
-        <option :value="5">5★</option>
+      <Seg v-model="reviewFilter" class="review-filter" aria-label="星级与喜欢" :options="reviewFilters" />
+      <select v-model="f.ratio" aria-label="比例" class="w100">
+        <option value="">全部比例</option>
+        <option v-if="f.ratio && !ratioOpts.some(r => r.v === f.ratio)" :value="f.ratio">{{ f.ratio }}</option>
+        <option v-for="r in ratioOpts" :key="r.v" :value="r.v">{{ r.v }}<template v-if="r.n"> · {{ r.n }}</template></option>
       </select>
-      <button class="ghost chipbtn" :class="{ on: f.fav }" title="只看收藏"
-              @click="f.fav = !f.fav"><Icon n="heart" :s="13" /> 收藏</button>
-      
-      
-      
-      <datalist id="g-tags">
-        <option v-for="t in facets.tags" :key="t.v" :value="t.v">{{ t.n }}</option>
-      </datalist>
-      
-      <button class="ghost chipbtn" :class="{ on: moreOpen }" title="更多筛选条件"
-              @click="moreOpen = !moreOpen">更多筛选<span v-if="moreCount" class="mono"> {{ moreCount }}</span></button>
+      <select v-model.number="f.days" aria-label="日期" class="w120">
+        <option :value="0">全部时间</option>
+        <option :value="1">今天</option>
+        <option :value="7">近 7 天</option>
+        <option :value="30">近 30 天</option>
+        <option :value="365">近一年</option>
+      </select>
       <button class="ghost chipbtn" :disabled="!activeFilters" title="清除全部筛选" @click="clearFilters">
         清除<span v-if="activeFilters" class="mono"> {{ activeFilters }}</span>
       </button>
@@ -979,25 +982,6 @@ const ratioOpts = computed(() => {
       <button v-if="f.fav" class="chipbtn" :disabled="loading || selectingFavorites || !total"
               @click="askRefine(true)">{{ selectingFavorites ? '读取收藏…' : '精修当前筛选的收藏' }}</button>
       <button class="chipbtn" :disabled="loading" @click="load(true)">{{ loading ? '读取中…' : '刷新' }}</button>
-    </div>
-
-    <div v-show="moreOpen" class="gfilter gmore">
-      <input v-model="f.name" class="w140" placeholder="作品名称" aria-label="作品名称" />
-      <input v-model="f.lora" class="w140" placeholder="LoRA 名称" aria-label="LoRA 名称" /><select v-model="f.ratio" aria-label="比例" class="w100">
-        <option value="">全部比例</option>
-        <option v-if="f.ratio && !ratioOpts.some(r => r.v === f.ratio)" :value="f.ratio">{{ f.ratio }}</option>
-        <option v-for="r in ratioOpts" :key="r.v" :value="r.v">{{ r.v }}<template v-if="r.n"> · {{ r.n }}</template></option>
-      </select><select v-model="f.source" aria-label="生成来源" class="w120">
-        <option value="">全部来源</option>
-        <option v-if="f.source && !sourceOpts.some(o => o.v === f.source)" :value="f.source">{{ SRC_LBL[f.source] || f.source }}</option>
-        <option v-for="o in sourceOpts" :key="o.v" :value="o.v">{{ o.t }}<template v-if="o.n"> · {{ o.n }}</template></option>
-      </select><input v-model="f.tag" class="w120" list="g-tags" placeholder="标签" aria-label="标签" /><select v-model.number="f.days" aria-label="日期" class="w120">
-        <option :value="0">全部时间</option>
-        <option :value="1">今天</option>
-        <option :value="7">近 7 天</option>
-        <option :value="30">近 30 天</option>
-        <option :value="365">近一年</option>
-      </select>
     </div>
 
     <!-- 多选操作条（与筛选栏独立） -->
@@ -1289,7 +1273,7 @@ const ratioOpts = computed(() => {
 
     <Viewer v-if="viewerIdx >= 0 && rows.length" :images="rows" :start="viewerIdx"
             :total="total" :has-more="hasMore" :loading-more="loadingMore || autoLoading"
-            :more-error="moreError" :load-next-page="loadViewerPage" @close="closeViewer">
+            :more-error="moreError" :load-next-page="loadViewerPage" @close="closeViewer" @deleted="onViewerDeleted">
       <template #review="{ image }">
         <div class="viewer-review" role="group" aria-label="收藏与评分">
           <button type="button" class="ghost" :class="{ marked: image.fav }" :disabled="updating.has(image.id)"
@@ -1343,7 +1327,9 @@ const ratioOpts = computed(() => {
   overflow-x:auto;font-size:var(--fs-11-5)}
 .gfilter > *{flex:0 0 auto}
 .gfilter input,.gfilter select{height:26px;font-size:var(--fs-11-5);min-width:0}
-.w180{width:180px}.w160{width:160px}.w140{width:140px}.w120{width:120px}.w110{width:110px}.w100{width:100px}.wcols{width:96px}
+.w180{width:180px}.w160{width:160px}.w120{width:120px}.w100{width:100px}.wcols{width:96px}
+.review-filter{flex:none}
+.review-filter :deep(button){white-space:nowrap;height:22px}
 .vf{width:1px;height:14px;background:var(--border-default);flex:0 0 auto}
 .chipbtn{padding:2px 8px;height:26px;background:var(--bg-elevated);border:1px solid var(--border-default);
   border-radius:var(--r-sm);color:var(--text-secondary);font-size:var(--fs-11-5)}

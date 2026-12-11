@@ -124,11 +124,36 @@ export const api = {
     return j<{ items: Task[]; total: number }>(`/api/tasks?${params}`, undefined, signal)
   },
   taskDetail: (id: number) => j<{ task: Task }>(`/api/task/detail?id=${id}`),
-  images: (batch: number, f: { rating?: number; fav?: number; lora?: string; ratio?: string; q?: string; scope?: string; sort?: string; limit?: number; offset?: number; unrated?: number; name?: string; unet?: string; source?: string; tag?: string; date_from?: number; date_to?: number; compact?: number; after_id?: number } = {}, signal?: AbortSignal) => {
-    const qs = Object.entries(f).filter(([, v]) => v !== '' && v !== undefined && v !== null)
-      .map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join('&')
-    return j<{ items: ImageRow[]; total: number; limit: number; offset: number; has_more: number }>(
-      `/api/images?batch=${batch}` + (qs ? '&' + qs : ''), undefined, signal)
+  images: async (batch: number, f: { rating?: number; exact_rating?: number; fav?: number; lora?: string; ratio?: string; q?: string; scope?: string; sort?: string; limit?: number; offset?: number; unrated?: number; name?: string; unet?: string; source?: string; tag?: string; date_from?: number; date_to?: number; compact?: number; after_id?: number } = {}, signal?: AbortSignal) => {
+    const { exact_rating: exact, ...filters } = f
+    const get = (params: typeof f) => {
+      const qs = Object.entries(params).filter(([, v]) => v !== '' && v !== undefined && v !== null)
+        .map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join('&')
+      return j<{ items: ImageRow[]; total: number; limit: number; offset: number; has_more: number; exact_rating?: number }>(
+        `/api/images?batch=${batch}` + (qs ? '&' + qs : ''), undefined, signal)
+    }
+    const result = await get(exact ? { ...filters, rating: exact, exact_rating: exact } : filters)
+    if (!exact || exact === 5 || result.exact_rating === exact) return result
+
+    // 正在出图的旧后端可继续服务，直到下次重启加载精确筛选。
+    const { total: higher } = await get({ ...filters, rating: exact + 1, offset: 0, limit: 1 })
+    const total = Math.max(0, result.total - higher)
+    const { offset, limit } = result
+    const slice = (items: ImageRow[]) => ({ ...result, items, total, has_more: Number(offset + items.length < total) })
+    if (offset >= total) return slice([])
+    if (!filters.sort || filters.sort === 'rating') {
+      const page = await get({ ...filters, sort: 'rating', rating: exact, offset: higher + offset, limit })
+      return slice(page.items.filter(item => item.rating === exact))
+    }
+    // 旧后端的收藏优先、时间正序不按星级分段，沿用原排序逐页取匹配项。
+    const matches: ImageRow[] = []
+    for (let cursor = 0; cursor < result.total && matches.length < offset + limit;) {
+      const page = await get({ ...filters, rating: exact, offset: cursor, limit: 200 })
+      matches.push(...page.items.filter(item => item.rating === exact))
+      if (!page.has_more || !page.items.length) break
+      cursor += page.items.length
+    }
+    return slice(matches.slice(offset, offset + limit))
   },
   imageDetail: (id: number) => j<any>('/api/image/detail?id=' + id),
   imageSnapshot: (id: number) => j<{ snapshot: string }>('/api/image/snapshot?id=' + id),

@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import Icon from './Icon.vue'
+import LoraPresetMembers from './LoraPresetMembers.vue'
 import { S, refresh, say, sayAction, openBatchTasks } from '../stores/useApp'
 import { api, loraPresetCover, type LoraPreset } from '../api'
 import { useDialogFocus } from '../stores/useDialog'
@@ -40,6 +41,22 @@ const presetIds = ref(Array.isArray(saved.loraPresetIds)
 const missingPresets = ref(0)
 const presetError = ref('')
 const presetLoading = ref(true)
+const editingPresetId = ref<number>()
+const presetSaving = ref(false)
+const presetRevision = ref(0)
+const presetEditor = ref<HTMLElement>()
+async function editPreset(id: number) {
+  editingPresetId.value = id
+  await nextTick()
+  presetEditor.value?.querySelector('select')?.focus()
+}
+const activePreset = computed(() => loraPresets.value.find(preset => preset.id === editingPresetId.value))
+
+function onPresetSaved(preset: LoraPreset) {
+  loraPresets.value = loraPresets.value.map(item => item.id === preset.id ? { ...preset, cover: loraPresetCover(preset) } : item)
+  presetRevision.value++
+  editingPresetId.value = undefined
+}
 const variantsPerPrompt = computed(() => Math.max(1, presetIds.value.length) * multi.value)
 type ImportPreview = {
   signature: string
@@ -94,7 +111,8 @@ function quickDirect(edge: number) {
 const keepDup = ref(saved.onDuplicate === 'keep')
 const busy = ref(false)
 const readyToImport = computed(() => targetAvailable.value && !cfgInvalid.value && !multiInvalid.value
-  && !sizeError.value && (!presetIds.value.length || (!presetLoading.value && !presetError.value)))
+  && !sizeError.value && !activePreset.value && !presetSaving.value
+  && (!presetIds.value.length || (!presetLoading.value && !presetError.value)))
 const last = ref<{ added: number; duplicate: number; total: number; mismatch: boolean } | null>(null)
 const duplicates = ref<any[]>([])
 
@@ -126,7 +144,8 @@ function importBody(): ImportSettings & { batch: number; text: string } {
     ratioMode: ratioMode.value,
   }
 }
-const currentPreview = computed(() => preview.value?.signature === JSON.stringify(importBody()) ? preview.value : undefined)
+const previewSignature = computed(() => JSON.stringify([importBody(), presetRevision.value]))
+const currentPreview = computed(() => preview.value?.signature === previewSignature.value ? preview.value : undefined)
 
 async function postImport(body: ReturnType<typeof importBody>, extra: Record<string, boolean> = {}) {
   const r = await fetch('/api/import', {
@@ -136,9 +155,9 @@ async function postImport(body: ReturnType<typeof importBody>, extra: Record<str
   return { status: r.status, body: await r.json().catch(() => ({})) }
 }
 
-function previewFrom(body: ReturnType<typeof importBody>, r: any): ImportPreview {
+function previewFrom(signature: string, r: any): ImportPreview {
   return {
-    signature: JSON.stringify(body), prompts: r.total || 0, tasks: r.wouldAdd || 0,
+    signature, prompts: r.total || 0, tasks: r.wouldAdd || 0,
     duplicate: r.duplicate || 0, segments: r.segments || 0, mismatch: !!r.mismatch,
     preview: r.preview || [], duplicates: r.duplicates || [],
   }
@@ -148,11 +167,12 @@ function previewFrom(body: ReturnType<typeof importBody>, r: any): ImportPreview
 async function runPreview() {
   if (busy.value || previewing.value || !text.value.trim() || !readyToImport.value) return
   const body = importBody()
+  const signature = previewSignature.value
   previewing.value = true
   previewError.value = ''
   try {
     const res = await postImport(body, { dryRun: true })
-    if (res.status === 200) preview.value = previewFrom(body, res.body)
+    if (res.status === 200) preview.value = previewFrom(signature, res.body)
     else previewError.value = res.body?.error || res.body?.detail || `HTTP ${res.status}`
   } catch (e: any) {
     previewError.value = e.message || '解析失败'
@@ -160,14 +180,14 @@ async function runPreview() {
     previewing.value = false
     // 请求期间文本/参数又变了：补一次，避免自动预览停在旧签名
     if (text.value.trim() && readyToImport.value
-        && preview.value?.signature !== JSON.stringify(importBody())) {
+        && signature !== previewSignature.value) {
       if (previewTimer) clearTimeout(previewTimer)
       previewTimer = window.setTimeout(() => { void runPreview() }, 300)
     }
   }
 }
 
-watch([() => text.value, () => JSON.stringify(importBody()), () => readyToImport.value], () => {
+watch([previewSignature, readyToImport], () => {
   if (previewTimer) clearTimeout(previewTimer)
   previewError.value = ''
   if (!text.value.trim() || !readyToImport.value) return
@@ -178,6 +198,7 @@ onUnmounted(() => { if (previewTimer) clearTimeout(previewTimer) })
 async function doImport(dryRun = false, start = false) {
   if (busy.value || !readyToImport.value) return
   const body = importBody()
+  const signature = previewSignature.value
   if (!body.text.trim()) { say('先粘贴提示词'); return }
   busy.value = true
   try {
@@ -213,7 +234,7 @@ async function doImport(dryRun = false, start = false) {
     }
     const r = res.body
     if (dryRun) {
-      preview.value = previewFrom(body, r)
+      preview.value = previewFrom(signature, r)
       return
     }
     if (r.added > 0) {
@@ -307,7 +328,9 @@ async function pickFile(e: Event) {
             <span v-else-if="presetError" class="hint">{{ presetError }} <button type="button" class="ghost tiny" @click="loadPresets">重试</button></span>
             <span v-else-if="!loraPresets.length" class="hint">暂无组预设，沿用批次 LoRA 设置</span>
             <div v-else class="preset-options">
-              <label v-for="preset in loraPresets" :key="preset.id" class="preset-option" :class="{ selected: presetIds.includes(preset.id) }">
+              <article v-for="preset in loraPresets" :key="preset.id" class="preset-option" :aria-label="preset.name"
+                       :class="{ selected: presetIds.includes(preset.id) }">
+              <label class="preset-head">
                 <span class="preset-cover" aria-hidden="true">
                   <img v-if="preset.cover && !brokenCovers.has(preset.cover)" :src="preset.cover" alt="" loading="lazy"
                        @error="brokenCovers.add(preset.cover)" />
@@ -315,8 +338,17 @@ async function pickFile(e: Event) {
                 </span>
                 <span class="preset-copy"><strong :title="preset.name">{{ preset.name }}</strong>
                   <small class="hint">{{ preset.items.length }} 个 LoRA</small></span>
-                <input v-model="presetIds" type="checkbox" :value="preset.id" :aria-label="preset.name" :disabled="busy" />
+                <input v-model="presetIds" type="checkbox" :value="preset.id" :aria-label="preset.name" :disabled="busy || presetSaving" />
               </label>
+              <LoraPresetMembers :preset="preset" :editing="false" />
+              <button class="ghost tiny preset-edit" :disabled="busy || !!activePreset" @click="editPreset(preset.id)">编辑 LoRA</button>
+              </article>
+            </div>
+            <div v-if="activePreset" ref="presetEditor" class="preset-editor" :aria-label="`编辑 ${activePreset.name}`" role="group">
+              <strong>{{ activePreset.name }}</strong>
+              <p class="hint">保存后会更新共享预设，并用于后续导入。</p>
+              <LoraPresetMembers :key="activePreset.id" :preset="activePreset" editing
+                                 @saved="onPresetSaved" @cancel="editingPresetId = undefined" @saving="presetSaving = $event" />
             </div>
             <small v-if="loraPresets.length" class="hint">{{ presetIds.length ? `已选 ${presetIds.length} 组 · 每条提示词 ${variantsPerPrompt} 张` : '可多选，每条提示词套用所选的每一组；未选时沿用批次 LoRA 设置' }}</small>
             <small v-if="missingPresets" class="hint missing-presets" role="status">上次选择的 {{ missingPresets }} 组已不在预设列表，请核对本次勾选。</small>
@@ -412,8 +444,8 @@ textarea{margin:12px 14px;width:auto;resize:vertical;line-height:1.5;font-size:v
 .preset-field{grid-column:1/-1;min-width:0;margin:0;padding:7px 10px 9px;border:1px solid var(--border-default);border-radius:var(--r-sm)}
 .preset-field legend{padding:0 4px;color:var(--text-secondary);font-size:var(--fs-12)}
 .preset-options{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,246px),1fr));gap:6px;
-  max-height:174px;overflow:auto;margin-bottom:6px;padding:1px}
-.preset-option{display:flex;align-items:center;gap:9px;min-width:0;padding:4px 8px 4px 4px;cursor:pointer;
+  max-height:320px;overflow:auto;margin-bottom:6px;padding:1px;align-items:start}
+.preset-option{display:grid;gap:6px;min-width:0;padding:6px;
   border:1px solid var(--border-subtle);border-radius:var(--r-sm);background:var(--bg-surface)}
 .preset-option:hover,.preset-option:focus-within{border-color:var(--border-selected)}
 .preset-option.selected{border-color:var(--border-selected);background:var(--bg-selected)}
@@ -422,7 +454,11 @@ textarea{margin:12px 14px;width:auto;resize:vertical;line-height:1.5;font-size:v
 .preset-cover img{position:absolute;inset:0;display:block;width:100%;height:100%;object-fit:contain}
 .preset-copy{display:grid;gap:3px;min-width:0;flex:1}
 .preset-copy strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--fs-12);font-weight:600}
-.preset-option input{flex:none;margin:0}
+.preset-head{display:flex;align-items:center;gap:8px;min-width:0;cursor:pointer}
+.preset-head input{flex:none;margin:0}
+.preset-edit{justify-self:start}
+.preset-editor{display:grid;gap:var(--sp2);padding:var(--sp2);margin-block:var(--sp2);border-top:1px solid var(--border-default)}
+.preset-editor p{margin:0}
 .missing-presets{display:block;margin-top:4px;color:var(--warning)}
 .parsebar{display:flex;align-items:center;flex-wrap:wrap;gap:4px 12px;padding:0 14px 2px;font-size:var(--fs-11-5);color:var(--text-secondary)}
 .parsebar b{color:var(--text-primary);font-weight:600;font-variant-numeric:tabular-nums}

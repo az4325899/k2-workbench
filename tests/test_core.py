@@ -57,6 +57,33 @@ def test_parse_preamble_dropped():
     assert rows[0]["name"] == "A"
 
 
+def test_parse_series_markdown_headings():
+    text = """# 提示词合集
+说明文字
+# A. 第一系列
+关键词：不要进入正文
+## A01｜第一张
+Quiet room.
+Soft daylight.
+## A02 | 第二张
+建议比例：4:5
+A mountain.
+NEGATIVE PROMPT
+watermark
+# B. 第二系列
+分组说明
+## B01｜第三张
+A lake.
+## 统一生成检查标准
+- 不要进入正文
+"""
+    assert core.parse_prompts(text) == [
+        {"name": "A01｜第一张", "prompt": "Quiet room. Soft daylight.", "neg": "", "ratio": ""},
+        {"name": "A02 | 第二张", "prompt": "A mountain.", "neg": "watermark", "ratio": "4:5"},
+        {"name": "B01｜第三张", "prompt": "A lake.", "neg": "", "ratio": ""},
+    ]
+
+
 # ---------------------------------------------------------------- 尺寸
 def test_ratio_size_4x5():
     w, h = core.ratio_size("4:5", 1.0)

@@ -10,7 +10,7 @@ const props = defineProps<{
   loadingMore?: boolean; moreError?: string; loadNextPage?: () => Promise<void>
   initialCompare?: boolean; readOnly?: boolean
 }>()
-const emit = defineEmits<{ (e: 'close'): void }>()
+const emit = defineEmits<{ close: []; deleted: [id: number] }>()
 
 const currentId = ref(props.images[props.start]?.id)
 const idx = computed(() => Math.max(0, props.images.findIndex(im => im.id === currentId.value)))
@@ -23,14 +23,23 @@ const compare = ref(!!props.initialCompare)
 const split = ref(50)          // A/B 分割位置 %
 const dragging = ref(false)
 const showDiff = ref(false)
+const deleting = ref(false)
 async function delCur() {
   const im = cur.value
-  if (!im) return
-  if (!confirm('把这张作品移入回收站？（可在画布工具栏「撤销删除」恢复）')) return
+  if (!im || props.readOnly || deleting.value) return
+  const next = props.images[idx.value + 1] ?? props.images[idx.value - 1]
+  deleting.value = true
   try {
-    await api.deleteImages([im.id], 'trash', im.batch_id)
-    emit('close')
-  } catch (e: any) { alert('删除失败：' + e.message) }
+    const result = await api.deleteImages([im.id], 'purge', im.batch_id)
+    if (result.purged !== 1 || result.failed.length) {
+      throw new Error(result.failed[0]?.error || '作品未删除，请刷新后重试')
+    }
+    if (currentId.value === im.id && next) selectImage(props.images.indexOf(next))
+    emit('deleted', im.id)
+    if (!next) emit('close')
+  } catch (error) {
+    alert('删除失败：' + (error as Error).message)
+  } finally { deleting.value = false }
 }
 const dA = ref<any>(null)
 const dB = ref<any>(null)
@@ -167,7 +176,7 @@ watch(() => props.start, selectImage)
       <slot v-if="cur" name="review" :image="cur" />
       <button class="ghost" :class="{ on: compare }" title="A/B 对比 (C)" @click="compare = !compare">A/B</button>
       <button class="ghost" :class="{ on: showDiff }" title="参数差异 (D)" @click="toggleDiff">差异</button>
-      <button v-if="!readOnly" class="ghost" title="移入回收站 (Delete)" @click="delCur">删除</button>
+      <button v-if="!readOnly" class="ghost" :disabled="deleting" title="永久删除当前作品" @click="delCur">{{ deleting ? '删除中…' : '永久删除' }}</button>
       <button class="ghost" title="背景亮度 (B)" @click="bg = bg === 'black' ? 'gray' : bg === 'gray' ? 'mid' : 'black'">亮度</button>
       <span class="mono">{{ Math.round(zoom * 100) }}%</span>
       <button class="ghost" @click="zoom = Math.max(0.4, zoom - 0.25)">−</button>

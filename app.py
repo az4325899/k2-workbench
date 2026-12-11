@@ -35,7 +35,7 @@ import meta_reader
 from workflow_builder import build_refine_workflow
 from core import DB, SCH, notes, lora_lib, parse_prompts, now, jload, LORA_NOTES, SAMPLES
 
-APP_VERSION = "2.2.1"
+APP_VERSION = "2.2.2"
 app = FastAPI(title="Krea Studio", version=APP_VERSION)
 UPDATE_REPO = "az4325899/k2-workbench"
 # 标签库、作品列表等 JSON 体积变大后压缩返回，局域网/本机都能少传一半以上
@@ -247,7 +247,7 @@ def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", rati
            scope: str = "batch", sort: str = "", limit: int = 200, offset: int = 0,
            unrated: int = 0, has_more: int = 0, name: str = "", unet: str = "",
            source: str = "", tag: str = "", date_from: int = 0, date_to: int = 0,
-           compact: int = 0, after_id: int = 0):
+           compact: int = 0, after_id: int = 0, exact_rating: int = 0):
     """作品查询：筛选/排序在数据库完成，支持分页及按作品 ID 读取新增页。"""
     where, args = [], []
     if scope == "all":
@@ -257,7 +257,10 @@ def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", rati
     else:
         where.append("i.batch_id=?")
         args.append(batch)
-    if rating > 0:
+    if exact_rating > 0:
+        where.append("COALESCE(i.rating,0) = ?")
+        args.append(exact_rating)
+    elif rating > 0:
         where.append("COALESCE(i.rating,0) >= ?")
         args.append(rating)
     if unrated == 1:
@@ -351,7 +354,8 @@ def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", rati
     more = 1 if (off + len(rows)) < total else 0
     if has_more:
         more = 1 if more else 0
-    return {"items": rows, "total": total, "limit": lim, "offset": off, "has_more": more}
+    return {"items": rows, "total": total, "limit": lim, "offset": off, "has_more": more,
+            **({"exact_rating": exact_rating} if exact_rating > 0 else {})}
 
 
 

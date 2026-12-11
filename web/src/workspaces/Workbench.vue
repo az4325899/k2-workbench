@@ -6,7 +6,7 @@ import Icon from '../components/Icon.vue'
 import Composer from '../components/Composer.vue'
 import CanvasStage from '../components/CanvasStage.vue'
 import InspirationDrawer from '../components/InspirationDrawer.vue'
-import { S, say, refresh, loadScope, openBatchTasks } from '../stores/useApp'
+import { S, say, refresh, loadScope, openBatchTasks, selectBatch } from '../stores/useApp'
 import { D, applyFill, loadDraft, pendingCount, queueMode, requestFill, flushDraft, confirmFill } from '../stores/useDraft'
 import { api, type ImageRow } from '../api'
 import { P } from '../stores/useProgress'
@@ -68,6 +68,28 @@ function toggleMax() {
 
 /* ---------------- 画布动作（全部显式触发） ---------------- */
 function gotoQueue(filter: string) { openBatchTasks(S.batch, filter) }
+const batchSaving = ref(false)
+async function editBatch(create: boolean) {
+  if (batchSaving.value) return
+  const current = S.batches.find(batch => batch.id === S.batch)
+  if (!create && !current) return
+  const name = window.prompt(create ? '新批次名称' : '重命名当前批次',
+    create ? `批次 ${S.batches.length + 1}` : current?.name)?.trim()
+  if (!name || (!create && name === current?.name)) return
+  batchSaving.value = true
+  try {
+    if (create) {
+      const { id } = await api.newBatch(name)
+      await selectBatch(id)
+    } else if (current) {
+      await api.renameBatch(current.id, name)
+    }
+    S.batches = (await api.boot()).batches
+    say(create ? `已新建批次「${name}」` : `已改名为「${name}」`)
+  } catch (error) {
+    say('保存批次失败：' + (error as Error).message)
+  } finally { batchSaving.value = false }
+}
 function openGallery() {
   S.galleryBatch = S.batch || null
   S.galleryFocus = 0
@@ -305,6 +327,8 @@ function focusPrompt() {
       <span class="mono dim">待生成 {{ pendingCount }} 张 · 完成 {{ S.stat.done || 0 }}</span>
       <div class="grow"></div>
       <button v-if="draftN" class="ghost tiny draftbtn" title="查看待修正任务" @click="gotoQueue('needs_fix')">待修正 {{ draftN }}</button>
+      <button class="ghost" :disabled="batchSaving || !S.batch" @click="editBatch(false)">重命名批次</button>
+      <button class="ghost" :disabled="batchSaving || !S.ready" @click="editBatch(true)">新建批次</button>
       <button class="ghost" title="查看排队、失败与日志" @click="gotoQueue('all')">任务中心</button>
     </header>
 
