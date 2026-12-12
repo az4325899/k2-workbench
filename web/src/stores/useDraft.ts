@@ -1,12 +1,12 @@
 // 创作草稿与提交：左侧编辑、右侧生成按钮共用同一份状态，避免两处副本互相覆盖。
-import { computed, reactive, watch } from 'vue'
+import { computed, reactive, shallowReactive, watch } from 'vue'
 import { S, say, refresh, loadScope } from './useApp'
 import { api } from '../api'
 
 export type NegMode = 'inherit' | 'custom' | 'off'
 export type SeedMode = 'random' | 'fixed'
 
-type Snapshot = { prompt: string; neg: string }
+type Snapshot = { prompt: string; neg: string; negMode: NegMode; source: typeof D.source }
 
 const HISTORY_MAX = 80
 
@@ -20,6 +20,8 @@ export const D = reactive({
   source: null as any,
   batch: 0,
   savedAt: 0,
+  dirty: false,
+  storageError: '',
   busy: false,
   loadingFill: false,
   error: '',
@@ -31,8 +33,8 @@ export const D = reactive({
   },
 })
 
-const past: Snapshot[] = []
-const future: Snapshot[] = []
+const past = shallowReactive<Snapshot[]>([])
+const future = shallowReactive<Snapshot[]>([])
 let pendingBefore: Snapshot | null = null
 let coalesceTimer: number | undefined
 /** 撤销/重做/载入时不要把手动赋值当成新输入，否则会清空 future 并再次进入历史 */
@@ -44,7 +46,7 @@ function assignSnapshot(prompt: string, neg: string) {
   queueMicrotask(() => { muteWatch = false })
 }
 
-const snap = (): Snapshot => ({ prompt: D.prompt, neg: D.neg })
+const snap = (): Snapshot => ({ prompt: D.prompt, neg: D.neg, negMode: D.negMode, source: D.source })
 
 function pushPast(value: Snapshot) {
   if (past.length && JSON.stringify(past[past.length - 1]) === JSON.stringify(value)) return
@@ -62,14 +64,13 @@ function flushHistory() {
   }
 }
 
-export const canUndo = () => past.length > 0 || !!pendingBefore
+export const canUndo = () => past.length > 0 || D.dirty
 export const canRedo = () => future.length > 0
 
 function restoreHistory(value: Snapshot) {
-  const restoredNegative = D.neg !== value.neg && value.neg.trim().length > 0
   assignSnapshot(value.prompt, value.neg)
-  // 文字历史不会撤销用户显式选择的「禁用」。恢复了反向文字时才需要切到自定义。
-  if (D.negMode === 'inherit' && restoredNegative) D.negMode = 'custom'
+  D.negMode = value.negMode
+  D.source = value.source
   saveDraft()
 }
 
@@ -93,6 +94,7 @@ export function redo() {
 /** 输入停顿 600ms 归并成一步，避免每个字符都占一层撤销 */
 watch(() => JSON.stringify(snap()), (value, previous) => {
   if (muteWatch || value === previous) return
+  D.dirty = true
   future.length = 0
   if (!pendingBefore && previous) pendingBefore = JSON.parse(previous) as Snapshot
   if (coalesceTimer) clearTimeout(coalesceTimer)
@@ -128,6 +130,8 @@ export function loadDraft(batch: number) {
     saveDraft()
   }
   D.batch = batch
+  D.dirty = false
+  D.storageError = ''
   D.error = ''
   D.pendingFill = null
   paramWrite.failed = []
@@ -145,6 +149,8 @@ export function loadDraft(batch: number) {
     D.savedAt = Number(raw?.savedAt) || 0
   } catch {
     D.prompt = ''; D.neg = ''; D.negMode = 'inherit'; D.count = 1; D.source = null
+    D.seed = ''; D.seedMode = 'random'; D.savedAt = 0
+    D.storageError = '读取本批次草稿失败'
   } finally {
     muteWatch = false
   }
@@ -155,13 +161,18 @@ export function loadDraft(batch: number) {
 
 export function saveDraft() {
   if (!D.batch) return
-  D.savedAt = Date.now()
+  const savedAt = Date.now()
   try {
     localStorage.setItem(draftKey(D.batch), JSON.stringify({
       prompt: D.prompt, neg: D.neg, negMode: D.negMode, seedMode: D.seedMode,
-      seed: D.seed, count: D.count, source: D.source, savedAt: D.savedAt,
+      seed: D.seed, count: D.count, source: D.source, savedAt,
     }))
-  } catch { /* 本地存储不可用时仍可编辑，只是不自动保存 */ }
+    D.savedAt = savedAt
+    D.dirty = false
+    D.storageError = ''
+  } catch {
+    D.storageError = '浏览器未能保存草稿，请先复制提示词再离开'
+  }
 }
 
 watch([() => D.negMode, () => D.count, () => D.seedMode, () => D.seed, () => D.source], saveDraft)
@@ -233,42 +244,49 @@ export async function saveParam(key: string, value: any) {
   if (!S.batch) { say('先选择用于创作的批次'); return }
   if (typeof value === 'number' && !Number.isFinite(value)) return
   if (S.scope === 'task' && !S.selTasks.size) { say('切到「任务」作用域并勾选任务后，才能改单任务参数'); return }
-  const batch = S.batch
+  const target = { scope: S.scope, batch: S.batch, ids: [...S.selTasks] }
+  const current = () => target.batch === S.batch && target.scope === S.scope &&
+    (target.scope !== 'task' || (target.ids.length === S.selTasks.size && target.ids.every(id => S.selTasks.has(id))))
+  const payload = JSON.parse(JSON.stringify({ value }))
   paramWrite.saving = key
-  const job = (async () => {
+  // 批次覆盖按整份 JSON 保存。串行写入，避免快速改两项时旧请求覆盖新值。
+  const job = Promise.allSettled([...inflight]).then(async () => {
     try {
-      await api.setParam(key, value, { scope: S.scope, batch, ids: [...S.selTasks] })
+      await api.setParam(key, payload.value, target)
+      if (!current()) return
       paramWrite.failed = paramWrite.failed.filter(item => item !== key)
       if (!paramWrite.failed.length) paramWrite.error = ''
-      if (S.batch === batch) await loadScope()
+      await loadScope()
     } catch (e: any) {
+      if (!current()) return say(`批次 #${target.batch} 的参数「${key}」保存失败`)
       if (!paramWrite.failed.includes(key)) paramWrite.failed.push(key)
       paramWrite.error = `参数「${key}」保存失败：${e.message}`
       say(paramWrite.error)
     }
-  })()
+  })
   inflight.add(job)
   try { await job } finally {
     inflight.delete(job)
-    if (paramWrite.saving === key) paramWrite.saving = ''
+    if (!inflight.size) paramWrite.saving = ''
   }
 }
 
-async function settleParams() {
+export async function settleParams() {
   while (inflight.size) await Promise.allSettled([...inflight])
   return !paramWrite.failed.length && !paramWrite.error
 }
 
 /** 一次提交的生效参数，用于在提交前把「界面显示」和「实际写入」对齐 */
 export const ratioNow = computed(() => String(S.scopeData?.effective?.ratio || S.settings.ratio || '2:3'))
-export const pendingCount = computed(() => S.tasks.filter(t => t.status === 'pending' || t.status === 'draft').length)
+export const pendingCount = computed(() => S.tasks.filter(t => t.status === 'pending').length)
 export const queueMode = computed(() => String(S.stat.mode || 'idle'))
 export const generating = computed(() => ['running', 'paused', 'stopping', 'draining'].includes(queueMode.value))
 
 export const draftBlockReason = computed(() => {
   if (D.loadingFill) return '正在载入复用内容'
   if (D.pendingFill) return '请先替换草稿或保留当前'
-  if (S.handoff?.prompt !== undefined) return '请先处理画廊或矩阵送来的提示词'
+  if (S.handoff && (S.handoff.batch === undefined || S.handoff.batch === S.batch)) return '请在顶部应用或丢弃待复用内容'
+  if (S.batch && !S.scopeData) return '等待本批次参数加载'
   return ''
 })
 
@@ -284,7 +302,8 @@ export const primaryAction = computed(() => {
 export async function submit(front = false, start = true) {
   if (D.busy) return false
   if (draftBlockReason.value) { D.error = draftBlockReason.value; return false }
-  if (!S.batch) { D.error = '请先在作品画廊新建或选择批次'; return false }
+  if (!S.batch) { D.error = '请先在工作台顶部新建或选择批次'; return false }
+  if (D.seedMode === 'fixed' && D.seed === '') { D.error = '请输入固定 Seed，或切回每张随机'; return false }
   if (!D.prompt.trim()) { D.error = '先写提示词'; return false }
   if (!Number.isInteger(D.count) || D.count < 1 || D.count > 32) { D.error = '张数须为 1 到 32 的整数'; return false }
   const fixedSeed = D.seedMode === 'fixed'
@@ -301,7 +320,7 @@ export async function submit(front = false, start = true) {
   }
   const scope = S.scope
   const ids = [...S.selTasks]
-  const ratio = ratioNow.value
+  const revision = draftRevision
   D.busy = true
   D.error = ''
   try {
@@ -309,11 +328,11 @@ export async function submit(front = false, start = true) {
       D.error = paramWrite.error || '批次参数还没保存成功，请重试后再生成'
       return false
     }
-    if (S.batch !== batch) {
-      D.error = '目标批次已切换，本次没有提交；请在新批次重新点生成'
+    if (S.batch !== batch || revision !== draftRevision || S.scope !== scope || S.ws !== 'work' || draftBlockReason.value) {
+      say('配置或目标批次已变化，未提交任务')
       return false
     }
-    const result = await api.compose(batch, draft.prompt, draft.neg, draft.count, ratio, scope,
+    const result = await api.compose(batch, draft.prompt, draft.neg, draft.count, ratioNow.value, scope,
       draft.source, ids, front, {
         start,
         seed: draft.seed,

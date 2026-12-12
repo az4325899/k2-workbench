@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 模型感知的数值控件：单击直接输入 / 拖动超过 4px 才改值
-import { computed, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 
 export type ParamCfg = {
   min: number; max: number; step: number; precision?: number
@@ -73,11 +73,18 @@ function down(e: PointerEvent) {
   window.addEventListener('pointerup', up)
   window.addEventListener('pointercancel', cancel)
 }
-function begin() { editing.value = true; txt.value = String(props.modelValue) }
+const editor = ref<HTMLInputElement>()
+function begin() {
+  if (props.disabled) return
+  editing.value = true
+  txt.value = String(props.modelValue)
+  void nextTick(() => { editor.value?.focus(); editor.value?.select() })
+}
 function commit() {
-  const v = parseFloat(txt.value)
-  if (!Number.isNaN(v)) set(v)
+  if (!editing.value) return
   editing.value = false
+  const v = Number(txt.value)
+  if (txt.value.trim() && Number.isFinite(v) && v !== props.modelValue) set(v)
 }
 function reset() { set(props.cfg.def ?? props.cfg.recommended as number ?? props.cfg.min) }
 function key(e: KeyboardEvent) {
@@ -112,8 +119,8 @@ watch(() => props.modelValue, () => { if (!editing.value) txt.value = String(pro
          :aria-valuemin="cfg.min" :aria-valuemax="cfg.max" :aria-valuenow="shownValue" @pointerdown="down" @keydown="key">
       <i class="fill" :style="{ width: pct + '%' }"></i>
       <i v-if="cfg.common" class="mark" :style="{ left: ((cfg.recommended as number) !== undefined ? ((Number(cfg.recommended) - lo) / (hi - lo) * 100) : 0) + '%' }"></i>
-      <input v-if="editing" class="num mono" v-model="txt" @blur="commit" @keyup.enter="commit"
-             @keydown.esc="editing = false" @keydown.stop autofocus />
+      <input v-if="editing" ref="editor" class="num mono" :aria-label="`输入${label}`" inputmode="decimal" v-model="txt" @blur="commit" @keydown.enter.prevent="commit"
+             @keydown.esc="editing = false" @keydown.stop />
       <span v-else class="val mono">{{ shownValue }}<i v-if="unit">{{ unit }}</i></span>
     </div>
   </div>

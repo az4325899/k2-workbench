@@ -62,10 +62,10 @@ const catalog = computed(() => [...new Set([...S.lib, ...mounted.value])].map(na
   const keywords = [title, name, effect, note.trigger, note.tags].filter(Boolean).join(' ').toLowerCase()
   return { name, title, img, effect, keywords, category: catOf(name) }
 }))
-const cats = computed(() => ['全部', ...new Set(catalog.value.map(item => item.category)), presetCategory])
+const cats = computed(() => ['全部', '已挂载', ...new Set(catalog.value.map(item => item.category)), presetCategory])
 const list = computed(() => {
   const terms = kw.value.trim().toLowerCase().split(/\s+/)
-  return catalog.value.filter(item => (cat.value === '全部' || item.category === cat.value)
+  return catalog.value.filter(item => (cat.value === '全部' || (cat.value === '已挂载' ? mounted.value.has(item.name) : item.category === cat.value))
     && terms.every(term => item.keywords.includes(term)))
 })
 watch([kw, cat], () => { if (grid.value) grid.value.scrollTop = 0 })

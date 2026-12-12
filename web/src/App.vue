@@ -61,6 +61,7 @@ onUnmounted(() => {
 
 /** 生成快捷键由提示词编辑器处理。 */
 function hotkey(e: KeyboardEvent) {
+  if (e.defaultPrevented || e.isComposing || (!pal.value && document.querySelector('[role=dialog], dialog[open], .vw, .card-mask'))) return
   const meta = e.ctrlKey || e.metaKey
   const tag = (e.target as HTMLElement)?.tagName
   const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)
@@ -72,8 +73,8 @@ function hotkey(e: KeyboardEvent) {
     e.preventDefault(); S.drawer = 'import'; return
   }
   if (meta && e.key.toLowerCase() === 'f' && !typing && !pal.value && !S.settingsOpen && !S.drawer) {
-    const inp = document.querySelector<HTMLInputElement>('.gfilter input, .mc .filters input')
-    if (inp) { e.preventDefault(); inp.focus() }
+    const inp = document.querySelector<HTMLInputElement>('.gfilter input, .mc .filters input, .lib .srch, .queue .task-search')
+    if (inp) { e.preventDefault(); inp.focus(); inp.select() }
   }
   if (meta && e.key.toLowerCase() === 'a' && !typing && S.ws === 'gallery' && !pal.value && !S.settingsOpen && !S.drawer) {
     e.preventDefault()
@@ -136,7 +137,7 @@ function startDrag(e: PointerEvent) {
 
 <template>
   <div class="shell" :class="[S.ws, { 'task-inspector': S.ws === 'queue' && S.scope === 'task' && S.selTasks.size, zen: S.zen }]">
-    <TopBar @import="S.drawer = 'import'" />
+    <TopBar @import="S.drawer = 'import'" @commands="pal = true" />
     <NavRail />
     <main v-if="!S.ready" class="startup" aria-live="polite">
       <template v-if="S.bootError">
@@ -198,7 +199,9 @@ function startDrag(e: PointerEvent) {
   border:1px solid var(--border-default);border-left:2px solid var(--accent);border-radius:6px;
   box-shadow:0 16px 40px #000c;font-size:var(--fs-12);color:var(--text-primary);animation:tin .16s var(--ease)}
 @keyframes tin{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
-.toast.with-import{top:8px;bottom:auto}
+.shell.work .toast{right:calc(var(--right-w) * var(--ui-scale) + 14px);bottom:calc(var(--status-h) + 78px);max-width:min(430px,36vw)}
+.shell .toast.with-import{top:8px;right:16px;bottom:auto}
+@media(max-height:760px){.shell.work .toast:not(.with-import){bottom:calc(var(--status-h) + 8px)}}
 .toast .tmsg{min-width:0;overflow-wrap:anywhere;max-height:6em;overflow:auto}
 .toast .tact{padding:2px 8px;font-size:var(--fs-11);background:transparent;border:1px solid var(--border-selected);
   color:var(--accent);box-shadow:none;flex:none}

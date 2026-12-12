@@ -1,8 +1,8 @@
 <script setup lang="ts">
 // 命令面板（Ctrl+K）：工作区切换、生成控制、常用动作
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, watch, ref } from 'vue'
 import Icon from '../components/Icon.vue'
-import { S, say, refresh, pullState, loadScope } from '../stores/useApp'
+import { S, say, refresh, pullState, loadScope, selectBatch } from '../stores/useApp'
 import { api } from '../api'
 
 const emit = defineEmits<{ (e: 'close'): void }>()
@@ -13,10 +13,13 @@ const input = ref<HTMLInputElement | null>(null)
 type Cmd = { id: string; t: string; hint?: string; run: () => any | Promise<any> }
 
 const cmds = computed<Cmd[]>(() => [
-  { id: 'ws-work', t: '切换到 创作工作台', hint: 'G', run: () => (S.ws = 'work') },
-  { id: 'ws-lora', t: '切换到 LoRA 资产库', hint: 'L', run: () => (S.ws = 'lora') },
-  { id: 'ws-queue', t: '切换到 任务中心', hint: 'Q', run: () => (S.ws = 'queue') },
-  { id: 'ws-matrix', t: '切换到 X/Y 矩阵实验室', hint: 'M', run: () => (S.ws = 'matrix') },
+  { id: 'ws-work', t: '创作工作台', run: () => (S.ws = 'work') },
+  { id: 'ws-gallery', t: '作品画廊与批次管理', run: () => (S.ws = 'gallery') },
+  { id: 'ws-lora', t: '模型资源中心 · LoRA', run: () => (S.ws = 'lora') },
+  { id: 'ws-library', t: '标签与提示词库', run: () => (S.ws = 'library') },
+  { id: 'ws-matrix', t: '风格实验室 · X/Y 矩阵', run: () => (S.ws = 'matrix') },
+  { id: 'ws-queue', t: '任务中心', run: () => (S.ws = 'queue') },
+  { id: 'appearance', t: '系统设置 · 界面外观与配色', run: () => (S.settingsOpen = true) },
   { id: 'import', t: '导入提示词', hint: 'Ctrl+I', run: () => (S.drawer = 'import') },
   { id: 'shortcuts', t: '快捷键一览', hint: '?', run: () => (S.shortcutsOpen = true) },
   { id: 'run', t: '运行当前批次队列', run: async () => { const r = await api.run(S.batch); say(r.ok ? '已启动队列' : '无法开始：' + r.error); await pullState() } },
@@ -28,14 +31,17 @@ const cmds = computed<Cmd[]>(() => [
   { id: 'preset-speed', t: '预设：速度优先', run: async () => { const r = await api.preset('speed'); Object.assign(S.settings, r.settings); await loadScope(); say('已应用 速度优先') } },
   { id: 'preset-bal', t: '预设：均衡', run: async () => { const r = await api.preset('balanced'); Object.assign(S.settings, r.settings); await loadScope(); say('已应用 均衡') } },
   { id: 'preset-q', t: '预设：画质优先', run: async () => { const r = await api.preset('quality'); Object.assign(S.settings, r.settings); await loadScope(); say('已应用 画质优先') } },
-  { id: 'ws-gallery', t: '打开作品画廊与批次管理', run: () => (S.ws = 'gallery') },
+  ...S.batches.filter(b => !b.archived).map(b => ({
+    id: `batch-${b.id}`, t: `切换创作批次 · ${b.name}`, hint: `#${b.id}`,
+    run: async () => { await selectBatch(b.id); S.ws = 'work' },
+  })),
   { id: 'openout', t: '打开输出目录', run: () => api.openPath(S.settings.outDir) },
 ])
 
 const list = computed(() => {
   const kw = q.value.trim().toLowerCase()
   if (!kw) return cmds.value
-  return cmds.value.filter(c => c.t.toLowerCase().includes(kw))
+  return cmds.value.filter(c => `${c.t} ${c.hint || ''}`.toLowerCase().includes(kw))
 })
 
 async function exec(c?: Cmd) {
@@ -52,12 +58,13 @@ function key(e: KeyboardEvent) {
   if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey && !e.isComposing) { e.preventDefault(); exec() }
 }
 onMounted(async () => { await nextTick(); input.value?.focus() })
-onUnmounted(() => {})
+watch(q, () => { cur.value = 0 })
+watch([cur, q], () => input.value?.closest('.pal')?.querySelector('.item.on')?.scrollIntoView({ block: 'nearest' }), { flush: 'post' })
 </script>
 
 <template>
   <div class="mask" data-command-palette @click.self="emit('close')">
-    <div class="pal">
+    <div class="pal" role="dialog" aria-modal="true" aria-label="命令面板">
       <header>
         <Icon n="search" :s="15" />
         <input ref="input" v-model="q" placeholder="输入命令…（工作区 / 生成 / 预设 / 批次）" @keydown="key" />

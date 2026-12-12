@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 属性检查器：模型感知参数控件 / 可搜索采样器 / LoRA 栈 / 三层作用域
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import Icon from '../components/Icon.vue'
 import Seg from '../components/Seg.vue'
 import ParamField from '../components/ParamField.vue'
@@ -10,6 +10,7 @@ import LoraStack from './LoraStack.vue'
 import LoraGroups from './LoraGroups.vue'
 import WorkflowPanel from '../components/WorkflowPanel.vue'
 import { S, say, loadScope } from '../stores/useApp'
+import { useDialogFocus } from '../stores/useDialog'
 import { D, draftBlockReason, paramWrite, primaryAction, queueMode, saveParam, submit } from '../stores/useDraft'
 import { api, type OutputSizePatch } from '../api'
 
@@ -38,6 +39,18 @@ const modelOpen = ref(false)
 /** 顶部卡片：LoRA 挂载 / 后处理 / 输出，点按钮打开浮层，不改变页面高度 */
 const paramTab = ref<'lora' | 'post' | 'out'>('lora')
 const cardOpen = ref(false)
+const cardPanel = ref<HTMLElement>()
+useDialogFocus(cardOpen, cardPanel, () => { cardOpen.value = false })
+const sections = [
+  { id: 'sampling', label: '采样' }, { id: 'size', label: '尺寸' },
+  { id: 'lora', label: 'LoRA' }, { id: 'model', label: '模型' },
+] as const
+const section = ref<string>('sampling')
+const fields = ref<HTMLElement>()
+function switchSection(id: string) {
+  section.value = id
+  if (fields.value) fields.value.scrollTop = 0
+}
 function openCard(v: string) {
   paramTab.value = v as 'lora' | 'post' | 'out'
   cardOpen.value = true
@@ -275,6 +288,15 @@ const plan = computed(() => {
 const sizeW = computed(() => outW.value >= 64 ? outW.value : plan.value.stageW)
 const sizeH = computed(() => outH.value >= 64 ? outH.value : plan.value.stageH)
 const sizeSaving = ref(false)
+function submitShortcut(e: KeyboardEvent) {
+  if (S.ws !== 'work' || e.key !== 'Enter' || (!e.ctrlKey && !e.metaKey) || e.altKey || e.repeat || e.isComposing || e.defaultPrevented) return
+  if (!(e.target instanceof HTMLTextAreaElement) || !e.target.matches('.promptwrap textarea') ||
+      document.querySelector('dialog[open], [role=dialog], .card-mask, .vw')) return
+  e.preventDefault()
+  if (!D.busy && !sizeSaving.value && !draftBlockReason.value && (e.shiftKey || !S.stateError)) void submit(false, !e.shiftKey)
+}
+onMounted(() => window.addEventListener('keydown', submitShortcut))
+onUnmounted(() => window.removeEventListener('keydown', submitShortcut))
 const ratioLocked = ref(localStorage.getItem('ks_outputRatioLock') === '1')
 const sizeContext = computed(() => `${S.scope}:${S.batch}:${S.scope === 'task' ? [...S.selTasks].join(',') : ''}`)
 const lockedRatio = ref<number>()
@@ -413,10 +435,7 @@ const squeezed = computed(() => {
 const loraGroups = computed(() => (eff('loraGroups') || []) as any[])
 function focusModel() {
   modelOpen.value = true
-  scrollTo('.sec-model')
-}
-function scrollTo(sel: string) {
-  document.querySelector(`.insp ${sel}`)?.scrollIntoView({ block: 'start' })
+  switchSection('model')
 }
 function onPoolChange(v: string) {
   put('loraPool', v)
@@ -473,34 +492,27 @@ const passFlow = computed(() => {
     </div>
     <div class="scopehint mono">
       {{ S.scope === 'global' ? '全局默认值 · 作用于所有批次的新任务'
-        : S.scope === 'batch' ? '参数作用于本批次的新生成任务 · 未覆盖项跟随全局'
+        : S.scope === 'batch' ? '只影响本批次的新任务'
         : `锁定 ${S.selTasks.size} 个任务 · 未覆盖项跟随批次` }}
       <span v-if="S.scopeData?.mixed?.length" class="mixed"> · 混合 {{ S.scopeData.mixed.length }} 项</span>
       <span class="legend" title="全＝继承全局；批＝本批次覆盖；锁＝单任务锁定">全 / 批 / 锁 = 来源</span>
     </div>
 
-    <div class="readoutbar" role="status" aria-label="当前生效参数概览">
-      <button class="ro" title="当前底模" @click="focusModel">
-        <span>模型</span><b>{{ readout.model }}</b>
-      </button>
-      <div class="ro"><span>Steps</span><b>{{ readout.steps }}</b></div>
-      <div class="ro"><span>CFG</span><b>{{ readout.cfg }}</b></div>
-      <div class="ro"><span>采样</span><b>{{ readout.sampler }}</b></div>
-      <button class="ro" title="查看输出尺寸" @click="scrollTo('.sec-size')"><span>比例</span><b>{{ readout.ratio }}</b></button>
-      <button class="ro" title="查看输出尺寸" @click="scrollTo('.sec-size')"><span>最终</span><b>{{ readout.size }}</b></button>
-      <button class="ro" title="查看 LoRA 挂载" @click="scrollTo('.sec-lora')"><span>LoRA</span><b>{{ readout.lora }}</b></button>
-      <button class="ro" title="查看采样与种子" @click="scrollTo('.sec-sampling')"><span>Seed</span><b>{{ readout.seed }}</b></button>
-    </div>
-
-    <div class="tabbar" role="group" aria-label="其他配置">
-      <button class="ghost tiny" @click="openCard('post')">后处理</button>
-      <button class="ghost tiny" @click="openCard('out')">输出目录</button>
-      <button class="ghost tiny" @click="openCard('lora')">随机/分组规则</button>
+    <nav class="param-nav" aria-label="参数分区">
+      <button v-for="item in sections" :key="item.id" :aria-pressed="section === item.id" :title="item.id === 'sampling' ? `${readout.sampler} · Seed ${readout.seed}` : item.id === 'model' ? readout.model : item.label"
+              @click="item.id === 'model' ? focusModel() : switchSection(item.id)">{{ item.label }}</button>
+    </nav>
+    <div ref="fields" class="param-body scroll" :data-section="section">
+    <div class="readoutbar" aria-label="当前生效参数概览">
+      <button class="ro" :title="readout.model" @click="focusModel"><span>底模</span><b>{{ readout.model }}</b></button>
+      <button class="ro" :title="`${readout.sampler} · ${readout.seed}`" @click="switchSection('sampling')"><b>{{ readout.steps }} 步 · CFG {{ readout.cfg }}</b></button>
+      <button class="ro" :title="readout.ratio" @click="switchSection('size')"><b>{{ readout.size }}</b></button>
+      <button class="ro" :title="readout.lora" @click="switchSection('lora')"><span>LoRA</span><b>{{ readout.lora }}</b></button>
     </div>
 
     <Teleport to="body">
       <div v-if="cardOpen" class="card-mask" @click.self="cardOpen = false">
-        <div class="card-box" role="dialog" aria-modal="true" :aria-label="cardTitle">
+        <div ref="cardPanel" class="card-box" role="dialog" aria-modal="true" :aria-label="cardTitle">
           <header>
             <b>{{ cardTitle }}</b>
             <span v-if="paramTab === 'lora'" class="hint mono">{{ loraSummary }}</span>
@@ -838,10 +850,19 @@ const passFlow = computed(() => {
     </section>
 
 
+    </div>
+    <div class="tabbar" role="group" aria-label="其他配置">
+      <button class="ghost tiny" @click="openCard('post')">后处理</button>
+      <button class="ghost tiny" @click="openCard('out')">输出目录</button>
+      <button v-if="loraModeView === 'random'" class="ghost tiny" @click="openCard('lora')">分组规则</button>
+      <button v-else class="ghost tiny" @click="switchSection('lora'); S.picker = true">选择 LoRA</button>
+    </div>
     <WorkflowPanel v-if="wfOpen" @close="wfOpen = false" />
 
     <div v-if="!taskRepair" class="genbar">
-      <div class="genstate" :class="queueMode" role="status">{{ draftBlockReason || (sizeSaving || paramWrite.saving ? '正在保存生成参数…' : primaryAction.hint) }}</div>
+      <div class="genstate" :class="queueMode" role="status">{{ draftBlockReason || (sizeSaving || paramWrite.saving ? '正在保存生成参数…' : primaryAction.hint) }}
+        <button v-if="S.batch && !S.scopeData" class="ghost tiny" @click="loadScope()">重新读取</button>
+      </div>
       <div class="genrow">
         <label class="num">张数
           <input v-model.number="D.count" class="mono countin" type="number" min="1" max="32"
@@ -946,4 +967,26 @@ section .grp{padding:var(--sp3) var(--studio-gutter) var(--sp1);border-top:0;min
 .est b{color:var(--text-primary);font-size:var(--fs-15);font-weight:600}
 .cfg-off{margin-top:6px;color:var(--warning);line-height:1.5}
 .est .draftn{margin-left:6px;color:var(--warning);font-size:var(--fs-10-5)}
+.insp{overflow:hidden;scrollbar-gutter:auto;min-height:0}
+.insp .scopehint{font-family:var(--sans);line-height:1.45}
+.scopehint .legend{float:none;margin-left:4px}
+.param-nav{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));padding:0 var(--sp2);background:var(--bg-app);border-bottom:1px solid var(--border-subtle);flex:none}
+.param-nav button{background:transparent;border:none;border-radius:0;padding-inline:var(--sp1);color:var(--text-secondary);height:var(--studio-action)}
+.param-nav button:hover{background:var(--bg-hover)}
+.param-nav button[aria-pressed=true]{box-shadow:inset 0 -2px var(--text-primary);color:var(--text-primary);font-weight:600}
+.param-body{flex:1;min-height:0;overscroll-behavior:contain;scrollbar-gutter:stable}
+.param-body[data-section=sampling]>section:not(.sec-sampling),.param-body[data-section=size]>section:not(.sec-size),
+.param-body[data-section=model]>section:not(.sec-model),.param-body[data-section=lora]>section:not(.sec-lora){display:none}
+.param-body .readoutbar{display:grid;grid-template-columns:1fr 1fr;gap:var(--sp1);background:var(--bg-surface);padding:var(--sp2) var(--studio-gutter);position:static}
+.param-body .ro{height:24px;cursor:pointer;justify-content:flex-start;align-items:center;padding:0 3px;overflow:hidden}
+.param-body .ro span{flex:none;white-space:nowrap}
+.param-body .ro b{min-width:0;font-weight:500;font-size:var(--fs-hint);color:var(--text-secondary)}
+.param-body .ro:hover{background:var(--bg-hover)}
+.param-body section{border-bottom:0}
+.param-body section .grp{font-size:var(--fs-13)}
+.insp .tabbar{display:flex;align-items:center;justify-content:space-between;border-top:1px solid var(--border-subtle);padding:var(--sp1) var(--sp2)}
+.insp .genbar{position:static;background:var(--bg-elevated);box-shadow:var(--highlight-top)}
+.genrow.secondary{justify-content:space-between}.genrow.secondary .grow,.genrow.secondary>.dim{display:none}
+.genrow.secondary .tiny{font-size:var(--fs-hint);padding:0 4px}
+@media(max-height:810px){.scopehint .legend{display:none}.insp .scopehint{font-size:var(--fs-10-5)}.param-body .readoutbar{padding-block:4px;gap:0}}
 </style>

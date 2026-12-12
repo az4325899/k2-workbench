@@ -384,7 +384,9 @@ function refreshMatrix() {
     <p v-if="actionError" class="notice bad" role="alert">{{ actionError }}</p>
     <p v-if="result" class="notice" role="status">{{ result }}</p>
 
-    <div class="form">
+    <div class="experiment">
+    <div class="form scroll">
+      <div class="axis-label"><b>实验变量</b><span class="mono">{{ xVals.length }} × {{ yVals.length }}</span></div>
       <div class="col">
         <label class="lbl">X 轴变量</label>
         <select v-model="axisX.key">
@@ -433,6 +435,7 @@ function refreshMatrix() {
       </div>
     </div>
 
+    <div class="experiment-results" :class="{ 'only-preview': preview && !matrix }">
     <section v-if="preview" class="plan" aria-label="矩阵布局预览">
       <div class="base-actions">
         <b>{{ preview.count }} 格 · X {{ axisTitle(axisX.key) }} / Y {{ axisTitle(axisY.key) }}</b>
@@ -506,12 +509,25 @@ function refreshMatrix() {
           </tr>
         </tbody>
       </table>
-      <div v-else-if="!loadError" class="empty">
-        <b>还没有矩阵</b>
-        <span>选择两个轴，填写取值和基础提示词，再点「创建矩阵」。</span>
+      <div v-else-if="!loadError && !preview" class="draft-grid">
+        <b>实验布局 · {{ count }} 格</b>
+        <span v-if="count > 64" role="alert">超过 64 格，请减少变量取值。</span>
+        <span v-else-if="!count">填写 X 轴和 Y 轴的取值。</span>
+        <template v-else>
+          <span>修改左侧取值可即时查看排列。预览可检查参数，创建后再开始生成。</span>
+          <table aria-label="待创建实验布局">
+            <thead><tr><th>{{ axisTitle(axisY.key) }} ↓ / {{ axisTitle(axisX.key) }} →</th>
+              <th v-for="(x, i) in xVals" :key="i">{{ x }}</th></tr></thead>
+            <tbody><tr v-for="(y, i) in yVals" :key="i"><th>{{ y }}</th>
+              <td v-for="(x, j) in xVals" :key="j" :title="`${axisTitle(axisX.key)} ${x} · ${axisTitle(axisY.key)} ${y}`">{{ i * xVals.length + j + 1 }}</td>
+            </tr></tbody>
+          </table>
+        </template>
       </div>
     </div>
 
+    </div>
+    </div>
     <Viewer v-if="viewing >= 0 && viewingImages.length" :images="viewingImages" :start="viewing"
             @close="viewing = -1; viewingImages = []" />
   </main>
@@ -562,4 +578,32 @@ function refreshMatrix() {
 .retry{position:absolute;right:5px;top:5px;font-size:var(--fs-hint);padding:1px 5px;background:#000000b0;
   border:1px solid rgba(215,124,124,.5);color:#E9A5A5;border-radius:2px}
 .lb{position:absolute;left:5px;bottom:4px;font-size:var(--fs-hint);color:#fff;background:#000000a0;padding:0 4px;border-radius:2px}
+.experiment{display:grid;grid-template-columns:clamp(340px,25vw,440px) minmax(0,1fr);flex:1;min-height:0}
+.experiment .form{grid-template-columns:repeat(2,minmax(0,1fr));background:var(--bg-surface);border-right:1px solid var(--border-subtle);align-content:start;gap:var(--sp4) var(--sp2);min-width:0}
+.axis-label,.wide{grid-column:1/-1}
+.axis-label{display:flex;align-items:center;justify-content:space-between}
+.wide{grid-row:1;gap:var(--sp3);padding-bottom:var(--sp4);border-bottom:1px solid var(--border-subtle)}
+.wide textarea{resize:vertical;min-height:72px}
+.wide textarea:first-of-type{min-height:clamp(128px,23vh,300px)}
+.col input,.col select{min-width:0;text-overflow:ellipsis}
+.seed-field{white-space:nowrap}
+.experiment-results{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:auto}
+.experiment-results .gridwrap{min-height:180px;position:relative}
+.draft-grid{display:flex;flex-direction:column;align-items:center;gap:var(--sp2);min-width:max-content;padding:clamp(12px,6vh,72px) var(--sp3);color:var(--text-secondary);font-size:var(--fs-card)}
+.draft-grid b{color:var(--text-primary);font-size:var(--fs-section)}
+.draft-grid table{margin-top:var(--sp3);border-spacing:5px;table-layout:fixed}
+.draft-grid th,.draft-grid td{max-width:190px;text-align:center;font-weight:500;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.draft-grid td{background:var(--bg-surface);width:clamp(88px,10vw,168px);height:clamp(60px,12vh,120px);color:var(--text-group);font:var(--fs-hint) var(--mono)}
+.draft-grid td:hover{background:var(--bg-selected);color:var(--text-primary)}
+.experiment-results.only-preview .plan{max-height:none}
+.experiment-results.only-preview .plan-scroll{max-height:none}
+.experiment-results.only-preview .gridwrap{display:none}
+.mx-table{margin-inline:auto}
+.mx-table thead th{position:sticky;top:0;z-index:2;background:var(--bg-elevated)}
+.mx-table tbody th{position:sticky;left:0;z-index:1}
+.mx-table .cell img{object-fit:contain}
+.plan{grid-template-columns:minmax(0,1fr);padding:var(--sp3);max-height:44%;overflow:auto;flex:none}
+.picked,.bar{flex-wrap:wrap;flex:none}
+.empty{height:100%;justify-content:center;padding:var(--sp3);text-align:center}
+@media(max-width:1450px){.bar>.mono:first-of-type{display:none}.bar{gap:6px}.bar button{padding-inline:8px}}
 </style>

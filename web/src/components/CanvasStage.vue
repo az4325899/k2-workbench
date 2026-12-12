@@ -40,6 +40,7 @@ const showLive = computed(() => !!props.live && !props.selectedId)
 const index = computed(() => (cur.value ? props.images.findIndex(im => im.id === cur.value!.id) : -1))
 const zoomPct = computed(() => Math.round(zoom.value * 100))
 const compareId = ref(0)
+const moreActions = ref(false)
 const compareIndex = computed(() => props.images.findIndex(image => image.id === compareId.value))
 watch(compareIndex, index => { if (index < 0) compareId.value = 0 })
 
@@ -69,23 +70,41 @@ const summary = computed(() => {
 function resetView() { mode.value = 'fit'; zoom.value = 1; panX.value = 0; panY.value = 0 }
 watch(() => cur.value?.id, resetView)
 
+const viewport = ref<HTMLElement>()
+function zoomAt(factor: number, event?: WheelEvent) {
+  const vp = viewport.value
+  const im = cur.value
+  if (!vp || !im || showLive.value || !im.w || !im.h) return
+  const bounds = vp.getBoundingClientRect()
+  const dx = event ? event.clientX - bounds.left - bounds.width / 2 : 0
+  const dy = event ? event.clientY - bounds.top - bounds.height / 2 : 0
+  const img = vp.querySelector('img.main')
+  const before = mode.value === 'fit' && img ? Math.min(img.clientWidth / im.w, img.clientHeight / im.h) : zoom.value
+  if (before <= 0) return
+  const after = Math.min(6, Math.max(0.02, before * factor))
+  panX.value = dx - (dx - panX.value) * after / before
+  panY.value = dy - (dy - panY.value) * after / before
+  mode.value = 'free'
+  zoom.value = after
+}
 function onWheel(e: WheelEvent) {
-  if (!cur.value) return
+  if (!cur.value || showLive.value) return
   e.preventDefault()
-  if (mode.value === 'fit') { mode.value = 'free'; zoom.value = 1 }
-  zoom.value = Math.min(6, Math.max(0.1, zoom.value * (e.deltaY < 0 ? 1.12 : 0.89)))
+  if (e.deltaY) zoomAt(e.deltaY < 0 ? 1.12 : 1 / 1.12, e)
 }
 function startPan(e: PointerEvent) {
   // 100% 原尺寸常常大于容器，也必须能拖动；只有适应窗口不拖
-  if (mode.value !== 'free') return
+  if (mode.value !== 'free' || e.button !== 0 || showLive.value) return
   const sx = e.clientX - panX.value, sy = e.clientY - panY.value
   const move = (ev: PointerEvent) => { panX.value = ev.clientX - sx; panY.value = ev.clientY - sy }
   const up = () => {
     window.removeEventListener('pointermove', move)
     window.removeEventListener('pointerup', up)
+    window.removeEventListener('pointercancel', up)
   }
   window.addEventListener('pointermove', move)
   window.addEventListener('pointerup', up)
+  window.addEventListener('pointercancel', up)
 }
 function select(id: number) { emit('select', id) }
 function go(d: number) {
@@ -103,7 +122,10 @@ function scrollStrip() {
 watch(() => cur.value?.id, () => void nextTick(scrollStrip))
 
 function key(e: KeyboardEvent) {
-  if (compareId.value) return
+  if (compareId.value || e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey ||
+      (e.target as HTMLElement)?.closest?.('[role=slider], [contenteditable=true], .seg') ||
+      document.querySelector('dialog[open], [role=dialog], .card-mask')) return
+  if (e.key === 'Escape' && props.maximized) { emit('toggle-max'); return }
   const tag = (e.target as HTMLElement)?.tagName
   if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) return
   if (e.key === 'ArrowLeft') { e.preventDefault(); go(-1) }
@@ -128,8 +150,8 @@ const actions = [
   <section class="stage" aria-label="中央图像画布">
     <div class="bar">
       <b class="ttl">本批结果</b>
-      <span class="mono dim">共 {{ total }} 张</span>
-      <span v-if="cur" class="mono dim loaded">显示最近 {{ images.length }} 张</span>
+      <span class="mono dim" :title="`本批共 ${total} 张，显示最近 ${images.length} 张`">{{ showLive ? '生成中' : `${index + 1} / ${images.length}` }}</span>
+      <span v-if="cur && total > images.length" class="dim loaded">本批共 {{ total }} 张</span>
       <div class="grow"></div>
       <div class="navg" role="group" aria-label="图片导航">
         <button class="ghost" aria-label="上一张" title="上一张（←）" :disabled="images.length < 2" @click="go(-1)">
@@ -143,22 +165,22 @@ const actions = [
         <button class="ghost tiny" :aria-pressed="mode === 'fit'" @click="resetView">适应</button>
         <button class="ghost tiny" :aria-pressed="mode === 'free' && zoom === 1"
                 @click="mode = 'free'; zoom = 1; panX = 0; panY = 0">100%</button>
-        <button class="ghost tiny" aria-label="缩小" :disabled="!cur" @click="mode = 'free'; zoom = Math.max(0.1, zoom - 0.2)">−</button>
+        <button class="ghost tiny" aria-label="缩小" :disabled="!cur" @click="zoomAt(1 / 1.2)">−</button>
         <span class="mono dim">{{ mode === 'fit' ? '适应窗口' : zoomPct + '%' }}</span>
-        <button class="ghost tiny" aria-label="放大" :disabled="!cur" @click="mode = 'free'; zoom = Math.min(6, zoom + 0.2)">+</button>
+        <button class="ghost tiny" aria-label="放大" :disabled="!cur" @click="zoomAt(1.2)">+</button>
       </div>
-      <button class="ghost" :aria-pressed="maximized" title="最大化中央画布（隐藏左右面板）" @click="emit('toggle-max')">
-        <Icon :n="maximized ? 'list' : 'grid'" :s="15" />{{ maximized ? '退出最大化' : '最大化' }}
+      <button class="ghost" :aria-pressed="maximized" :aria-label="maximized ? '退出最大化' : '最大化'" :title="maximized ? '退出最大化（Esc）' : '最大化中央画布（隐藏左右面板）'" @click="emit('toggle-max')">
+        <Icon :n="maximized ? 'list' : 'grid'" :s="15" /><span class="bar-label">{{ maximized ? '退出最大化' : '最大化' }}</span>
       </button>
-      <button class="ghost" title="在作品画廊查看本批全部作品" @click="emit('gallery')">
-        <Icon n="image" :s="15" />全部作品
+      <button class="ghost" aria-label="全部作品" title="在作品画廊查看本批全部作品" @click="emit('gallery')">
+        <Icon n="image" :s="15" /><span class="bar-label">全部作品</span>
       </button>
-      <button class="ghost" title="重新读取本批结果" @click="emit('refresh')">
-        <Icon n="layers" :s="15" />刷新
+      <button class="ghost" aria-label="刷新" title="重新读取本批结果" @click="emit('refresh')">
+        <Icon n="layers" :s="15" /><span class="bar-label">刷新</span>
       </button>
     </div>
 
-    <div class="vp" @wheel="onWheel" @pointerdown="startPan"
+    <div ref="viewport" class="vp" @wheel="onWheel" @pointerdown="startPan"
          @dblclick="mode === 'fit' ? (mode = 'free', zoom = 1) : resetView()">
       <template v-if="cur && !showLive">
         <img class="main" :src="`/api/full?id=${cur.id}`" alt=""
@@ -170,7 +192,7 @@ const actions = [
                cursor: 'grab',
              } : undefined" draggable="false" />
       </template>
-      <div v-else-if="showLive && live" class="livewrap" :style="{ aspectRatio: live.ratio.replace(':', ' / ') }">
+      <div v-else-if="showLive && live" class="livewrap" :style="{ aspectRatio: live.ratio.replace(':', ' / '), width: `min(92%, 88cqh * ${live.ratio.replace(':', ' / ')}, 900px)` }">
         <Viewfinder :ratio="live.ratio" :step="live.step" :total="live.total"
                     :preview="live.preview" :label="live.label" />
       </div>
@@ -187,12 +209,12 @@ const actions = [
           <button v-if="!live" @click="emit('focus-prompt')">写提示词</button>
         </template>
       </div>
-      <div v-if="showLive && live" class="livebadge mono"><i></i>{{ live.label || '正在生成' }} STEP {{ live.step }}/{{ live.total }}</div>
+      <div v-if="showLive && live" class="livebadge mono"><i></i>实时预览 · {{ live.ratio }}</div>
     </div>
 
     <div v-if="cur && !showLive" class="meta">
       <div class="metarow mono">
-        <span class="chip">{{ summary?.unet }}</span>
+        <span class="chip" :title="summary?.unet">{{ summary?.unet }}</span>
         <span class="chip">Steps {{ summary?.steps }}</span>
         <span class="chip">CFG {{ summary?.cfg }}</span>
         <span class="chip">{{ summary?.sampler }} · {{ summary?.scheduler }}</span>
@@ -201,15 +223,17 @@ const actions = [
         <span v-if="summary?.loras" class="chip">LoRA {{ summary.loras }}</span>
       </div>
       <div class="acts" role="group" aria-label="对选中作品的操作">
-        <span class="dim">仅浏览不会改动你的配置；下列动作需主动点击</span>
         <button class="ghost tiny" :disabled="images.length < 2" @click="compareId = cur.id">A/B 对比</button>
-        <button v-for="a in actions" :key="a.k" class="ghost tiny" @click="emit('action', a.k, cur.id)">{{ a.t }}</button>
+        <button v-for="a in actions" :key="a.k" class="ghost tiny" :class="{ extra: !a.k.startsWith('reuse') && !moreActions, reuse: a.k === 'reuse-all' }"
+                @click="emit('action', a.k, cur.id)">{{ a.t }}</button>
+        <button class="ghost tiny expand" :aria-expanded="moreActions" @click="moreActions = !moreActions">{{ moreActions ? '收起' : '更多操作' }}</button>
       </div>
     </div>
 
     <div ref="strip" class="strip" aria-label="本批缩略图">
+      <button v-if="live" class="live-return" :aria-pressed="showLive" @click="select(0)">{{ showLive ? '实时预览' : '返回实时' }}</button>
       <button v-for="im in images" :key="im.id" type="button" class="th"
-              :aria-current="im.id === cur?.id ? 'true' : undefined"
+              :aria-current="!showLive && im.id === cur?.id ? 'true' : undefined"
               :aria-label="`第 ${images.indexOf(im) + 1} 张作品`" :title="`#${im.task_id} · ${im.w}×${im.h}`"
               @click="select(im.id)">
         <img :src="`/api/thumb?id=${im.id}&w=320`" loading="lazy" decoding="async" alt="" />
@@ -224,7 +248,24 @@ const actions = [
 </template>
 
 <style scoped>
-.stage{display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--bg-canvas)}
+.stage{display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--bg-canvas);container:canvas / inline-size}
+.live-return{position:sticky;left:0;flex:none;z-index:1;font-size:var(--fs-12);background:var(--bg-elevated)}
+.live-return[aria-pressed=true]{border-color:var(--border-selected)}
+.acts .expand{display:none}
+.acts .reuse{color:var(--text-primary);background:var(--bg-selected);border-color:var(--border-selected)}
+@container canvas (max-width:820px){
+  .acts .extra{display:none}
+  .acts .expand{display:inline-flex}
+  .meta .metarow{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin}
+  .metarow .chip:first-child{max-width:130px;overflow:hidden;text-overflow:ellipsis;flex:none}
+  .bar .loaded,.bar .ttl{display:none}
+}
+@container canvas (max-width:630px){
+  .bar .bar-label,.bar .zoomg .mono{display:none}
+  .stage .bar{gap:4px;padding-inline:6px}
+  .stage .bar button,.stage .acts button{padding-inline:5px}
+  .stage .meta{padding:6px 8px}
+}
 .bar{display:flex;align-items:center;gap:var(--sp2);flex:0 0 auto;flex-wrap:wrap;
   min-height:var(--studio-toolbar);padding:var(--sp1) var(--studio-gutter);background:var(--bg-surface);
   border-bottom:1px solid var(--border-subtle)}
@@ -236,7 +277,7 @@ const actions = [
 .navg,.zoomg{display:flex;align-items:center;gap:2px}
 .zoomg .mono{min-width:5ch;text-align:center}
 /* 用 flex 而不是 grid：grid 的 auto 行会被图片宽度撑成正方形，height:100% 失效后上下被裁 */
-.vp{position:relative;flex:1;min-height:0;display:flex;align-items:center;justify-content:center;
+.vp{position:relative;flex:1;min-height:0;container-type:size;display:flex;align-items:center;justify-content:center;
   overflow:hidden;padding:var(--sp3);background:var(--bg-canvas)}
 .main{display:block;flex:none;object-fit:contain;user-select:none}
 .main.fit{width:100%;height:100%}

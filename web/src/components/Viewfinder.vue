@@ -11,7 +11,7 @@ const ar = computed(() => {
   return a > 0 && b > 0 ? `${a} / ${b}` : '2 / 3'
 })
 const pct = computed(() => (props.total ? Math.round((props.step / props.total) * 100) : 0))
-const stepTxt = computed(() => (props.total ? `STEP ${String(props.step).padStart(2, '0')} / ${props.total}` : 'QUEUED'))
+const stepTxt = computed(() => props.total ? `采样 ${props.step} / ${props.total}` : props.preview ? '实时预览' : '等待采样进度')
 </script>
 
 <template>
@@ -33,7 +33,13 @@ const stepTxt = computed(() => (props.total ? `STEP ${String(props.step).padStar
 <style scoped>
 .finder{position:relative;width:100%;background:var(--bg-canvas);overflow:hidden;
   box-shadow:inset 0 0 0 1px var(--border-subtle)}
-.idle{position:absolute;inset:0;background:var(--bg-canvas)}
+.idle{position:absolute;inset:0;background:var(--bg-app)}
+.finder .c{z-index:1;pointer-events:none}
+.finder .hud{padding-inline:var(--sp3);text-align:center}
+.finder .hud .mono{font-family:var(--sans);font-size:var(--fs-body);letter-spacing:normal;overflow-wrap:anywhere}
+.finder .hud .sub{font-size:var(--fs-card);color:var(--text-secondary)}
+.finder .hud.onpreview .sub{color:#fff}
+.finder .thread i{background:var(--btn-primary-bg)}
 .pv{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;
   animation:fade .28s var(--ease)}
 .pvtag{position:absolute;right:6px;top:6px;padding:0 5px;border-radius:3px;

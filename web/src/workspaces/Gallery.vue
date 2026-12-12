@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 作品画廊：只做浏览、选片、评价、比较与资产管理。
-// 不加载提示词编辑器与生成参数；复用通过「送往创作工作台」显式确认。
+// 复用菜单直接把已选择的内容交给工作台，不自动提交任务。
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import Icon from '../components/Icon.vue'
 import Seg from '../components/Seg.vue'
@@ -85,8 +85,14 @@ const sel = reactive<Set<number>>(new Set())
 const focus = ref(0)
 const lastPick = ref(0)
 const hoverId = ref(0)
+const layoutOpen = ref(false)
 const temporaryDetail = ref(false)
 const detailVisible = computed(() => detailOpen.value || temporaryDetail.value)
+function showDetail(id: number, temporary = false) {
+  S.detailId = id
+  temporaryDetail.value = temporary
+  if (!temporary) detailOpen.value = true
+}
 function pickBatch(id: number) {
   if (id === f.batch) {
     load()
@@ -353,10 +359,7 @@ function onCardClick(im: ImageRow, e: MouseEvent) {
   }
   lastPick.value = im.id
   focus.value = Math.max(0, rows.value.findIndex(x => x.id === im.id))
-  S.detailId = im.id
-  S.inspMode = 'detail'
-  temporaryDetail.value = false
-  detailOpen.value = true
+  showDetail(im.id)
 }
 const updating = reactive(new Set<number>())
 const detailVersion = ref(0)
@@ -424,7 +427,7 @@ async function openReviewFolders() {
     const { count, archive } = await api.reviewFolders()
     if (archive.failed) sayReview(`已检查 ${count} 张作品`, archive)
     await api.openPath(archive.root)
-    if (!archive.failed) sayReview('已打开作品分类文件夹', archive)
+    if (!archive.failed) sayReview(`已检查全部批次的 ${count} 张评分或喜欢作品`, archive)
   } catch (e: any) { say('打开分类文件夹失败：' + e.message) }
   finally { reviewOpening.value = false }
 }
@@ -664,7 +667,6 @@ function openCtx(im: ImageRow, e: MouseEvent) {
   e.preventDefault()
   focus.value = Math.max(0, rows.value.findIndex(x => x.id === im.id))
   S.detailId = im.id
-  if (!detailVisible.value) detailOpen.value = true
   lastPick.value = im.id
   ctx.value = { x: Math.min(e.clientX, window.innerWidth - 190), y: Math.min(e.clientY, window.innerHeight - 210), im }
 }
@@ -719,12 +721,15 @@ useDialogFocus(computed(() => !!sheetBox.value), sheetPanel, () => {
   if (bulkBusy.value !== 'sheet') sheetBox.value = null
 })
 useDialogFocus(computed(() => !!delBox.value), deletePanel, () => { delBox.value = null })
-async function reuse(parts: Part[], seedMode: 'none' | 'same' | 'new' = 'none') {
-  const id = [...sel][0] ?? rows.value[focus.value]?.id ?? S.detailId
+const reuseBusy = ref(false)
+async function reuse(parts: Part[], seedMode: 'none' | 'same' | 'new' = 'none', viewerId?: number) {
+  if (reuseBusy.value) return
+  const id = viewerId ?? [...sel][0] ?? rows.value[focus.value]?.id ?? S.detailId
   reuseOpen.value = false
   if (!id) return say('先选择一张作品')
   const batch = S.batch
   if (!batch) return say('请先选择工作台目标批次')
+  reuseBusy.value = true
   try {
     if (seedMode !== 'none') {
       const r = await api.regen(id, seedMode, batch)
@@ -736,8 +741,10 @@ async function reuse(parts: Part[], seedMode: 'none' | 'same' | 'new' = 'none') 
     const d = wantsPrompt ? await api.imageDetail(id) : null
     if (S.ws !== 'gallery' || S.batch !== batch) return
     const label = parts.map(part => ({ prompt: '提示词', loras: 'LoRA', params: '参数' })[part]).join(' + ')
+    const prompt = wantsPrompt ? d?.prompts?.raw || d?.prompts?.final || '' : undefined
+    if (wantsPrompt && !prompt?.trim()) return say('这张作品没有可用的提示词')
     S.handoff = {
-      prompt: wantsPrompt ? d?.prompts?.raw || d?.prompts?.final || '' : undefined,
+      source: 'gallery', imageId: id, prompt,
       neg: wantsPrompt ? d?.prompts?.negative || '' : undefined,
       negDisabled: wantsPrompt && d?.disableNeg,
       label: `作品 #${id} · ${label}`,
@@ -749,6 +756,7 @@ async function reuse(parts: Part[], seedMode: 'none' | 'same' | 'new' = 'none') 
     }
     S.ws = 'work'
   } catch (e: any) { say('复用失败：' + e.message) }
+  finally { reuseBusy.value = false }
 }
 
 /* ---------------- 键盘 ---------------- */
@@ -757,7 +765,7 @@ function typing(e: KeyboardEvent) {
   return ['INPUT', 'TEXTAREA', 'SELECT'].includes(t?.tagName) || t?.isContentEditable
 }
 function key(e: KeyboardEvent) {
-  if (delBox.value || viewerIdx.value >= 0) return
+  if (delBox.value || viewerIdx.value >= 0 || e.defaultPrevented || e.isComposing || document.querySelector('[role=dialog], dialog[open]')) return
   if (typing(e)) return
   const cur = rows.value[focus.value]
   if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
@@ -819,9 +827,7 @@ async function locateWork(id: number) {
     }
     focus.value = Math.max(0, rows.value.findIndex(im => im.id === id))
     lastPick.value = id
-    S.detailId = id
-    S.inspMode = 'detail'
-    temporaryDetail.value = true
+    showDetail(id, true)
     await scrollToWork(id)
   } catch (e: any) {
     if (request === locateRevision) locateError.value = e.message === '404' ? '作品不存在' : e.message || '未知错误'
@@ -927,6 +933,20 @@ const ratioOpts = computed(() => {
         <input v-model.number="cardW" type="range" min="140" max="460" />
         <span class="mono">{{ cardW }}</span>
       </label>
+      <button class="ghost" :aria-expanded="layoutOpen" @click="layoutOpen = !layoutOpen"><Icon n="grid" :s="14"/>布局设置</button>
+      <div class="grow"></div>
+      <span class="mono dim">已加载 {{ pageRows.length }} / {{ total }} 张</span>
+      <select v-model="sort" aria-label="排序" class="sorts">
+        <option value="">最新优先</option>
+        <option value="old">最早优先</option>
+        <option value="rating">星级优先</option>
+        <option value="fav">收藏优先</option>
+      </select>
+      <button class="ghost" :class="{ on: detailVisible }" title="详情面板" @click="toggleDetail">
+        <Icon n="list" :s="14" /> 详情
+      </button>
+    </div>
+    <div v-show="layoutOpen" class="gbar layout-settings">
       <label class="rng" title="图片间距">间距
         <input v-model.number="gap" type="range" min="0" max="28" />
         <span class="mono">{{ gap }}</span>
@@ -938,16 +958,7 @@ const ratioOpts = computed(() => {
       <button class="ghost" :class="{ on: crop }" title="关闭则保留原始画幅比例"
               @click="crop = !crop">{{ crop ? '统一比例裁切' : '原始比例' }}</button>
       <div class="grow"></div>
-      <span class="mono dim">{{ pageRows.length }} / {{ total }} 张</span>
-      <select v-model="sort" aria-label="排序" class="sorts">
-        <option value="">最新优先</option>
-        <option value="old">最早优先</option>
-        <option value="rating">星级优先</option>
-        <option value="fav">收藏优先</option>
-      </select>
-      <button class="ghost" :class="{ on: detailVisible }" title="详情面板" @click="toggleDetail">
-        <Icon n="list" :s="14" /> 详情
-      </button>
+      <button class="ghost tiny" @click="layoutOpen = false">收起布局设置</button>
     </div>
 
     <!-- 筛选栏（独立一行，横向滚动，不换行不竖排文字） -->
@@ -1135,7 +1146,7 @@ const ratioOpts = computed(() => {
     <div v-if="reuseOpen" class="mask" @click.self="reuseOpen = false">
       <div ref="reusePanel" class="dlg" role="dialog" aria-modal="true" aria-label="复用这张作品的配置" tabindex="-1">
         <h4>复用这张作品的配置</h4>
-        <p class="mono dim">只读取历史快照，不修改已冻结的任务；复用后需在创作工作台确认再生成。</p>
+        <p class="dim">复用到「{{ S.batches.find(b => b.id === S.batch)?.name || '当前批次' }}」。选中的配置会直接生效，提示词替换后可撤销。不会自动开始生成。</p>
         <div class="reuse">
           <button @click="reuse(['prompt'])">仅复用提示词</button>
           <button @click="reuse(['loras'])">仅复用 LoRA</button>
@@ -1273,8 +1284,10 @@ const ratioOpts = computed(() => {
 
     <Viewer v-if="viewerIdx >= 0 && rows.length" :images="rows" :start="viewerIdx"
             :total="total" :has-more="hasMore" :loading-more="loadingMore || autoLoading"
-            :more-error="moreError" :load-next-page="loadViewerPage" @close="closeViewer" @deleted="onViewerDeleted">
+            :more-error="moreError" :load-next-page="loadViewerPage" @close="closeViewer" @deleted="onViewerDeleted"
+            @rate="rate" @fav="fav">
       <template #review="{ image }">
+        <button class="ghost reuse-current" :disabled="reuseBusy || !S.batch" :title="`将作品 #${image.id} 的提示词和参数应用到当前生成批次`" @click="reuse(['prompt','loras','params'], 'none', image.id)">复用此图</button>
         <div class="viewer-review" role="group" aria-label="收藏与评分">
           <button type="button" class="ghost" :class="{ marked: image.fav }" :disabled="updating.has(image.id)"
                   :aria-pressed="!!image.fav" :aria-label="image.fav ? '取消收藏' : '收藏'"
@@ -1443,4 +1456,16 @@ const ratioOpts = computed(() => {
 .warn{color:var(--warning)}
 .dim{color:var(--text-group)}
 .mono{font-family:var(--mono)}
+.gal .gbar{min-height:var(--page-bar);padding:0 var(--sp4);gap:var(--sp2)}
+.gal .gbar .segv{background:none;border:0;padding:0}
+.gal .gbar .segv button{height:var(--page-bar);border-radius:0;font-size:var(--fs-btn);padding-inline:var(--sp3)}
+.gal .gbar .segv button.on{background:none;box-shadow:inset 0 -2px var(--text-primary);color:var(--text-primary);font-weight:600}
+.gal .gbar.layout-settings{min-height:var(--studio-toolbar);background:var(--bg-app)}
+.gal .gfilter{flex-wrap:wrap;overflow:visible;background:var(--bg-app);gap:var(--sp2);padding:var(--sp2) var(--sp4)}
+.gal .gfilter input{flex:1 1 180px;max-width:340px}
+.gal .gsel{margin:0;border:0;border-radius:0;border-bottom:1px solid var(--border-subtle);background:var(--bg-elevated);max-width:100%;align-self:stretch;overflow-x:auto}
+.gal .gsel .grp{padding:0;border:0}
+.gal .gsel button.on{background:var(--bg-selected);color:var(--text-primary);border-color:var(--border-selected)}
+.gal .gdetail{max-width:38vw}
+@media(max-width:1450px){.gal .gbar{gap:5px;padding-inline:10px}.gal .gbar .segv button{padding-inline:7px}.gal .gfilter{gap:4px;padding-inline:10px}.gal .gfilter .w180{width:150px}}
 </style>

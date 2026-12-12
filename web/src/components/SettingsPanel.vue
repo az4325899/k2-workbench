@@ -142,6 +142,13 @@ async function caps(force: number) {
   S.caps = c as any
   say(c.stale ? '已读取缓存（ComfyUI 离线）' : `已刷新：${c.samplers.length} 采样器 / ${c.schedulers.length} 调度器`)
 }
+const groups = ['界面外观', '输出与显存', 'ComfyUI', '任务与恢复', '模型服务', '配置管理', '版本与更新']
+const page = ref(0)
+const settingsBody = ref<HTMLElement>()
+function showGroup(index: number) {
+  page.value = index
+  if (settingsBody.value) settingsBody.value.scrollTop = 0
+}
 </script>
 
 <template>
@@ -153,8 +160,12 @@ async function caps(force: number) {
         <button class="ghost" @click="S.settingsOpen = false">关闭</button>
       </header>
 
-      <div class="body scroll">
-        <section>
+      <div class="settings-grid">
+      <nav class="settings-nav scroll" aria-label="设置分类">
+        <button v-for="(label, i) in groups" :key="label" :aria-pressed="page === i" @click="showGroup(i)">{{ label }}</button>
+      </nav>
+      <div class="body scroll" ref="settingsBody">
+        <section v-show="page === 6">
           <div class="grp">版本与更新</div>
           <div class="row">
             <span class="mono">当前 {{ update?.current || '—' }}</span>
@@ -172,7 +183,7 @@ async function caps(force: number) {
             <pre class="logbox">{{ update.notes }}</pre>
           </details>
         </section>
-        <section>
+        <section v-show="page === 0">
           <div class="grp">界面外观</div>
           <label class="lbl" for="studio-theme">界面配色</label>
           <select id="studio-theme" :value="theme" @change="setTheme(($event.target as HTMLSelectElement).value)">
@@ -192,7 +203,7 @@ async function caps(force: number) {
           </div>
 
           <label class="lbl" style="margin-top:12px" for="studio-prompt-fs">提示词字号 {{ promptFs }} px</label>
-          <input id="studio-prompt-fs" type="range" min="13" max="20" step="1" :value="promptFs"
+          <input id="studio-prompt-fs" style="width:min(100%,340px)" type="range" min="13" max="20" step="1" :value="promptFs"
                  @input="promptFs = +($event.target as HTMLInputElement).value" />
 
           <label class="lbl" style="margin-top:12px">提示词字体</label>
@@ -201,19 +212,20 @@ async function caps(force: number) {
             <button class="ghost small" :aria-pressed="promptFont === 'mono'" @click="promptFont = 'mono'">等宽</button>
           </div>
 
+          <div class="type-sample" :style="{ fontFamily: promptFont === 'mono' ? 'var(--prompt-mono)' : 'var(--prompt-sans)', fontSize: `${promptFs}px` }">清晨的海岸 · Morning light, soft mist, distant waves.</div>
           <div class="row" style="margin-top:14px">
-            <button :disabled="isDefault" @click="resetAppearance">恢复默认外观</button>
-            <span class="hint">缩放与密度即时生效并记住；不使用整页 transform。</span>
+            <button :disabled="isDefault" @click="resetAppearance">恢复排版默认值</button>
+            <span class="hint">修改后即时生效，保存在此浏览器。</span>
           </div>
         </section>
-        <section>
+        <section v-show="page === 1">
           <div class="grp">输出</div>
           <label class="lbl">输出目录</label>
           <input :value="s.outDir" @change="w('outDir', ($event.target as HTMLInputElement).value)" />
           <div class="hint">必须是允许写入的目录；留空不会把当前目录当作授权目录。</div>
         </section>
 
-        <section>
+        <section v-show="page === 1">
           <div class="grp">显存策略</div>
           <Seg :model-value="s.vramPolicy || 'auto'"
                :options="[{ v: 'auto', t: '自动' }, { v: 'performance', t: '性能优先' }, { v: 'lowvram', t: '低显存' }]"
@@ -224,7 +236,7 @@ async function caps(force: number) {
           </div>
         </section>
 
-        <section>
+        <section v-show="page === 2">
           <div class="grp">ComfyUI 与模型目录</div>
           <label class="lbl">ComfyUI 安装目录（留空自动探测）</label>
           <input :value="s.comfyDir" placeholder="E:/ai/ComfyUI"
@@ -253,7 +265,7 @@ async function caps(force: number) {
           </details>
         </section>
 
-        <section>
+        <section v-show="page === 3">
           <div class="grp">断点续跑</div>
           <label class="lbl chk">
             <input type="checkbox" :checked="s.skipExisting !== false"
@@ -263,14 +275,14 @@ async function caps(force: number) {
           <div class="hint">同名同序号的成图已存在时不再重复生成，适合中断后继续。</div>
         </section>
 
-        <section>
+        <section v-show="page === 3">
           <div class="grp">重试与并发</div>
           <label class="lbl">单任务最大尝试次数</label>
           <input type="number" min="1" max="5" :value="s.maxRetry" @change="w('maxRetry', +($event.target as HTMLInputElement).value)" />
           <div class="hint">达到上限后任务不再自动派发，避免死循环。</div>
         </section>
 
-        <section>
+        <section v-show="page === 4">
           <div class="grp">Civitai 模型中心</div>
           <label class="lbl">API Key（留空则匿名浏览公开资源）</label>
           <input v-model="civForm.apiKey" type="password" :placeholder="civ.configured ? '已配置 ' + (civ.hint || '') + '（重新填写可替换）' : '粘贴 API Key'" />
@@ -321,7 +333,7 @@ async function caps(force: number) {
           </div>
         </section>
 
-        <section>
+        <section v-show="page === 2">
           <div class="grp">ComfyUI 能力</div>
           <div class="hint">
             上次获取：{{ S.caps.fetched_at ? new Date(S.caps.fetched_at * 1000).toLocaleString('zh-CN') : '—' }}
@@ -333,7 +345,7 @@ async function caps(force: number) {
           </div>
         </section>
 
-        <section>
+        <section v-show="page === 5">
           <div class="grp">个人配置</div>
           <div class="row">
             <button @click="exportCfg">导出配置</button>
@@ -343,6 +355,7 @@ async function caps(force: number) {
           </div>
           <div class="hint">导出包含输出目录、显存策略、默认参数与 LoRA 组合；导入会覆盖当前全局设置。</div>
         </section>
+      </div>
       </div>
     </div>
   </div>
@@ -376,4 +389,15 @@ section{padding:12px 0;border-bottom:1px solid var(--border-subtle)}
 .link:hover{color:var(--accent)}
 .noteswrap{margin-top:8px;font-size:var(--fs-11)}
 .noteswrap summary{cursor:pointer;color:var(--text-secondary)}
+.panel{width:min(840px,94vw);height:min(680px,88vh);max-height:92vh}
+.settings-grid{display:grid;grid-template-columns:calc(166px * var(--ui-scale)) minmax(0,1fr);min-height:0;flex:1}
+.settings-nav{background:var(--bg-app);border-right:1px solid var(--border-subtle);padding:var(--sp3) var(--sp2)}
+.settings-nav button{display:flex;justify-content:flex-start;width:100%;height:var(--studio-action);margin-bottom:var(--sp1);color:var(--text-secondary);border:0;background:none}
+.settings-nav button:hover{background:var(--bg-hover)}
+.settings-nav button[aria-pressed=true]{color:var(--text-primary);background:var(--bg-selected);font-weight:600}
+.settings-grid .body{padding:0 var(--sp5) var(--sp4);overflow-wrap:anywhere;overscroll-behavior:contain}
+.settings-grid section{padding-block:var(--sp4);border:0}
+.settings-grid .grp{padding-bottom:var(--sp4)}
+.type-sample{margin-top:var(--sp3);padding:var(--sp3);background:var(--bg-input);border-left:2px solid var(--border-selected);line-height:var(--lh-prompt)}
+.body .hint{margin-block:var(--sp2);color:var(--text-secondary)}
 </style>

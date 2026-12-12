@@ -7,7 +7,13 @@ import { api } from '../api'
 import { useDialogFocus } from '../stores/useDialog'
 
 type Tab = 'online' | 'local' | 'downloads' | 'fav'
-const tab = ref<Tab>('online')
+const tab = ref<Tab>(localStorage.getItem('ks_mc_tab') === 'online' ? 'online' : 'local')
+const refineOnline = ref(false)
+let onlineStarted = false
+watch(tab, value => {
+  if (value === 'local' || value === 'online') localStorage.setItem('ks_mc_tab', value)
+  if (value === 'online' && !onlineStarted) void search()
+})
 /* 切页记住在线列表的滚动位置：来回切不会把人甩回顶部 */
 const onlineList = ref<HTMLElement>()
 let onlineScroll = 0
@@ -148,6 +154,7 @@ function prepareSearch() {
 }
 
 async function search(reset = true) {
+  onlineStarted = true
   if (reset) {
     clearTimeout(searchTimer)
     prepareSearch()
@@ -666,7 +673,7 @@ async function mountToWork(a: any, useAuthorWeight = false) {
 /* ---------------- 生命周期 ---------------- */
 onMounted(() => {
   window.addEventListener('keydown', onPreviewKey)
-  search()
+  if (tab.value === 'online') void search()
   loadAssets()
   loadDls()
   api.civBaseModels().then(({ items }) => { baseModels.value = items }).catch(() => {})
@@ -690,8 +697,9 @@ onUnmounted(() => {
 <template>
   <main class="mc">
     <div class="tabs">
-      <button :class="{ on: tab === 'online' }" @click="switchTab('online')">在线探索</button>
+      <b class="page-name">模型资源中心</b>
       <button :class="{ on: tab === 'local' }" @click="switchTab('local')">本地资产</button>
+      <button :class="{ on: tab === 'online' }" @click="switchTab('online')">在线探索</button>
       <button :class="{ on: tab === 'downloads' }" title="后台下载进度" @click="switchTab('downloads')">
         下载管理 <b v-if="activeDls">{{ activeDls }}</b>
       </button>
@@ -711,12 +719,13 @@ onUnmounted(() => {
     </div>
 
     <!-- ================= 在线探索 ================= -->
-    <div v-if="tab === 'online'" class="body">
+    <div v-if="tab === 'online'" class="body online-body" :class="{ 'has-detail': !!sel }">
       <div class="explore">
-        <div class="filters">
-          <input v-model="q" placeholder="关键词（模型名/描述）" @keyup.enter="search(true)" />
-          <input v-model="tagQ" placeholder="标签" style="width:110px" @keyup.enter="search(true)" />
-          <input v-model="userQ" placeholder="作者" style="width:110px" @keyup.enter="search(true)" />
+        <div class="filters online-filters">
+          <input v-model="q" type="search" aria-label="搜索在线模型" placeholder="模型名称或描述" @keyup.enter="search(true)" />
+          <button class="ghost" :aria-expanded="refineOnline" @click="refineOnline = !refineOnline"><Icon n="filter" :s="14"/>标签与作者{{ tagQ || userQ ? ' · 已筛选' : '' }}</button>
+          <input v-show="refineOnline" v-model="tagQ" placeholder="标签" style="width:110px" @keyup.enter="search(true)" />
+          <input v-show="refineOnline" v-model="userQ" placeholder="作者" style="width:110px" @keyup.enter="search(true)" />
           <select v-model="types">
             <option value="LORA">LoRA</option>
             <option value="">全部类型</option>
@@ -770,14 +779,16 @@ onUnmounted(() => {
           </figure>
           <div v-if="loading" class="empty" role="status">正在搜索模型…</div>
           <div v-else-if="searchError" class="empty" role="alert">
-            <span>搜索失败（{{ searchError }}）</span><button class="ghost" @click="search()">重试</button>
+            <b>暂时无法读取在线模型</b>
+            <span class="hint">{{ searchError }}</span>
+            <div class="row"><button @click="search()">重新搜索</button><button class="ghost" @click="switchTab('local')">查看本地资产</button></div>
           </div>
           <div v-else-if="!shownOnline.length" class="empty" role="status">
             {{ online.length ? '当前已加载的模型中没有符合条件的结果' : '没有匹配的模型（试试切换底模或清空关键词）' }}
           </div>
         </div>
 
-        <div class="pager" role="group" aria-label="翻页">
+        <div v-if="shownOnline.length || cursor" class="pager" role="group" aria-label="翻页">
           <span class="mono dim">{{ shownOnline.length }} 个 · 第 {{ page }}/{{ pageCount }} 页</span>
           <button class="ghost tiny" :disabled="loading || loadingMore || page <= 1" @click="goPage(page - 1)">上一页</button>
           <template v-for="(p, i) in pageList" :key="p">
@@ -1254,4 +1265,24 @@ figcaption i.dim{color:var(--text-group)}
 .dacts{display:flex;gap:6px}
 .empty.small{padding:10px;font-size:var(--fs-11)}
 .filebtn{cursor:pointer}
+.tabs .page-name{font-size:var(--fs-page);color:var(--text-primary);font-weight:600;margin:0 var(--sp3) 0 0}
+.mc .tabs{flex:none;min-height:var(--page-bar);padding:0 var(--sp4);overflow-x:auto;white-space:nowrap}
+.mc .tabs>button{height:var(--page-bar);font-size:var(--fs-btn);border-radius:0}
+.mc .tabs>button.on{background:transparent;box-shadow:inset 0 -2px var(--text-primary);font-weight:600}
+.mc .filters.online-filters{flex-wrap:wrap;flex:none;max-height:25vh;overflow-y:auto;background:var(--bg-app)}
+.mc .online-filters button[aria-expanded=true],.mc .filters button.on{background:var(--bg-selected);color:var(--text-primary)}
+.mc .filters input,.mc .filters select{font-size:var(--fs-card)}
+.mc .filters .local-filter-fields{display:grid;grid-template-columns:minmax(145px,1.85fr) repeat(5,minmax(0,1fr));max-width:1160px;min-width:0;overflow:visible}
+.mc .filters .local-filter-fields>select{width:100%;max-width:none;text-overflow:ellipsis;padding-left:7px}
+.mc .local-filters{container:local-tools / inline-size}
+@container local-tools (max-width:980px){
+  .mc .filters .local-filter-fields{grid-template-columns:repeat(3,minmax(0,1fr))}
+}
+.mc .filters .local-filter-fields>input:not([style]){width:100%;min-width:0;text-overflow:ellipsis}
+.mc .grid .empty{grid-column:1/-1;line-height:1.7}
+.mc .online-body:not(.has-detail){grid-template-columns:minmax(0,1fr)}
+.mc .online-body .grid{flex:1;min-height:0}
+.mc .grid .empty[role=alert]{display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:40vh;color:var(--text-secondary);gap:var(--sp2);overflow-wrap:anywhere}
+.mc .grid .empty[role=alert] b{font-size:var(--fs-section);color:var(--text-primary)}
+.mc .grid .empty .hint{max-width:56ch}
 </style>

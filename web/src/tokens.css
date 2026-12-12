@@ -12,7 +12,7 @@
   /* ---- 字体 ---- */
   --sans:"Segoe UI","Microsoft YaHei UI","Microsoft YaHei","PingFang SC",system-ui,sans-serif;
   --mono:"Cascadia Mono","JetBrains Mono",Consolas,ui-monospace,monospace;
-  --fs-page:calc(20px * var(--ui-scale));
+  --fs-page:calc(17px * var(--ui-scale));
   --fs-section:calc(16px * var(--ui-scale));
   --fs-nav:calc(15px * var(--ui-scale));
   --fs-body:calc(14px * var(--ui-scale));
@@ -65,31 +65,31 @@
   --right-w:360px;
 
   /* ---- 专业深色（默认） ---- */
-  --bg-app:#181A1D;
-  --bg-canvas:#16181B;
-  --bg-surface:#222529;
-  --bg-elevated:#262A2E;
-  --bg-input:#1C1F23;
-  --bg-hover:#2B3036;
-  --bg-selected:#323840;
-  --border-subtle:#2A2E34;
-  --border-default:#373B43;
-  --border-selected:#4A515C;
-  --highlight-top:none;
-  --text-primary:#E8EBF0;
-  --text-secondary:#ADB5C0;
-  --text-group:#8A93A0;
-  --text-mono:#A6AFBB;
-  --accent:#729AF0;
-  --accent-hover:#8AACF4;
+  --bg-app:#121315;
+  --bg-canvas:#0B0B0C;
+  --bg-surface:#18191C;
+  --bg-elevated:#202226;
+  --bg-input:#121315;
+  --bg-hover:#292B30;
+  --bg-selected:#34363B;
+  --border-subtle:rgba(255,255,255,.06);
+  --border-default:#383A40;
+  --border-selected:#62656D;
+  --highlight-top:inset 0 1px rgba(255,255,255,.035);
+  --text-primary:#F0F1F3;
+  --text-secondary:#C1C4CA;
+  --text-group:#999EA8;
+  --text-mono:#B7BCC5;
+  --accent:#CBD0D9;
+  --accent-hover:#F2F3F4;
   --accent-fg:#14171B;
-  --success:#4FB47C;
-  --warning:#D8A24A;
-  --danger:#E2685F;
-  --btn-primary-bg:#729AF0;
+  --success:#8FD2AF;
+  --warning:#E9B570;
+  --danger:#F48D87;
+  --btn-primary-bg:#D2F578;
   --btn-primary-fg:#14171B;
-  --btn-primary-border:#729AF0;
-  --btn-primary-bg-hover:#8AACF4;
+  --btn-primary-border:#D2F578;
+  --btn-primary-bg-hover:#DFFA9D;
   --btn-primary-fg-hover:#14171B;
   --scroll-thumb:#3D434B;
   color-scheme:dark;
@@ -287,6 +287,7 @@ input[type=range]::-moz-range-thumb{width:12px;height:12px;border-radius:50%;bac
 
 /* 组件层尺寸别名：检查器与工作台共用，随界面缩放一起变 */
 :root{
+  --page-bar:calc(48px * var(--ui-scale));
   --studio-gutter:calc(14px * var(--ui-scale));
   --studio-toolbar:calc(40px * var(--ui-scale));
   --studio-control:var(--ctl-h);

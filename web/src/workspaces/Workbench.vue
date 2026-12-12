@@ -7,9 +7,10 @@ import Composer from '../components/Composer.vue'
 import CanvasStage from '../components/CanvasStage.vue'
 import InspirationDrawer from '../components/InspirationDrawer.vue'
 import { S, say, refresh, loadScope, openBatchTasks, selectBatch } from '../stores/useApp'
-import { D, applyFill, loadDraft, pendingCount, queueMode, requestFill, flushDraft, confirmFill } from '../stores/useDraft'
+import { D, applyFill, loadDraft, pendingCount, queueMode, requestFill, flushDraft, settleParams } from '../stores/useDraft'
 import { api, type ImageRow } from '../api'
 import { P } from '../stores/useProgress'
+import { useDialogFocus } from '../stores/useDialog'
 
 const composer = ref<InstanceType<typeof Composer> | null>(null)
 const creation = ref<InstanceType<typeof InspirationDrawer> | null>(null)
@@ -36,9 +37,6 @@ const live = computed(() => runningTask.value ? {
   label: String((runningTask.value as any).name || '正在生成'),
 } : null)
 const draftN = computed(() => S.tasks.filter(t => t.status === 'draft').length)
-const modeLabel = computed(() => ({
-  idle: '空闲', running: '生成中', paused: '已暂停', stopping: '收尾中', draining: '收尾中',
-} as Record<string, string>)[queueMode.value] || queueMode.value)
 
 /* ---------------- 布局：左栏宽度、折叠、最大化 ---------------- */
 function applyLeft() {
@@ -69,25 +67,38 @@ function toggleMax() {
 /* ---------------- 画布动作（全部显式触发） ---------------- */
 function gotoQueue(filter: string) { openBatchTasks(S.batch, filter) }
 const batchSaving = ref(false)
-async function editBatch(create: boolean) {
-  if (batchSaving.value) return
+const batchDialog = ref<HTMLElement>()
+const batchForm = ref<{ id: number; name: string; old: string }>()
+const batchError = ref('')
+function closeBatch() { if (!batchSaving.value) batchForm.value = undefined }
+useDialogFocus(computed(() => !!batchForm.value), batchDialog, closeBatch)
+function editBatch(create: boolean) {
   const current = S.batches.find(batch => batch.id === S.batch)
-  if (!create && !current) return
-  const name = window.prompt(create ? '新批次名称' : '重命名当前批次',
-    create ? `批次 ${S.batches.length + 1}` : current?.name)?.trim()
-  if (!name || (!create && name === current?.name)) return
+  if (batchSaving.value || (!create && !current)) return
+  batchError.value = ''
+  const old = create ? '' : current?.name || ''
+  batchForm.value = { id: create ? 0 : S.batch, name: create ? `批次 ${S.batches.length + 1}` : old, old }
+}
+async function saveBatch() {
+  const form = batchForm.value
+  if (!form || batchSaving.value) return
+  const create = !form.id
+  const name = form.name.trim()
+  if (!name || name === form.old) return
   batchSaving.value = true
   try {
     if (create) {
       const { id } = await api.newBatch(name)
       await selectBatch(id)
-    } else if (current) {
-      await api.renameBatch(current.id, name)
+    } else {
+      await api.renameBatch(form.id, name)
     }
-    S.batches = (await api.boot()).batches
+    batchForm.value = undefined
+    try { S.batches = (await api.boot()).batches }
+    catch { return say('批次已保存，列表读取失败，请刷新页面') }
     say(create ? `已新建批次「${name}」` : `已改名为「${name}」`)
   } catch (error) {
-    say('保存批次失败：' + (error as Error).message)
+    batchError.value = '保存批次失败：' + (error as Error).message
   } finally { batchSaving.value = false }
 }
 function openGallery() {
@@ -122,6 +133,7 @@ function promptOf(im: ImageRow, snap: any) {
   return { prompt: String(prompt || ''), neg: String(neg || '') }
 }
 async function applyParams(batch: number, snap: any, isCurrent: () => boolean) {
+  if (!await settleParams()) throw new Error('有参数未保存，请先重试')
   if (!isCurrent()) throw new Error('目标批次已切换，请重新选择作品复用')
   const patch: Record<string, any> = Object.fromEntries(
     reusableParams.filter(key => snap[key] != null).map(key => [key, snap[key]]))
@@ -148,13 +160,14 @@ async function applyParams(batch: number, snap: any, isCurrent: () => boolean) {
   S.scope = 'batch'
   S.selTasks.clear()
   await loadScope()
+  if (isCurrent() && !S.scopeData) throw new Error('读取已保存的参数失败，请重试')
   if (isCurrent()) S.inspMode = 'config'
 }
 
 async function onAction(key: string, id: number) {
   const im = S.images.find(x => x.id === id)
   if (!im) return
-  if (reuseBusy.value || (key.startsWith('reuse') && D.loadingFill)) return
+  if (reuseBusy.value || (key.startsWith('reuse') && (D.loadingFill || D.busy))) return
   if (key === 'matrix') {
     S.matrixSource = { batch: S.batch, imageId: id }
     S.ws = 'matrix'
@@ -170,7 +183,7 @@ async function onAction(key: string, id: number) {
   const revision = batchRevision
   const isCurrent = () => S.ws === 'work' && S.batch === batch && batchRevision === revision
   reuseBusy.value = true
-  const loadingPrompt = key === 'reuse-prompt' || key === 'reuse-all'
+  const loadingPrompt = key.startsWith('reuse')
   if (loadingPrompt) D.loadingFill = true
   try {
     if (key.startsWith('reuse')) {
@@ -186,6 +199,7 @@ async function onAction(key: string, id: number) {
       if (key === 'reuse-all') await applyParams(batch, snap, isCurrent)
       if (!isCurrent()) return
       D.pendingFill = null
+      if (S.handoff?.batch === undefined || S.handoff.batch === batch) S.handoff = null
       applyFill(prompt, neg, { origin: 'result', imageId: id })
       if (!neg && (snap.disableNeg || snap.negDisabled)) D.negMode = 'off'
       if (!leftOpen.value) toggleLeft()
@@ -219,48 +233,47 @@ function restoreCreation(e: Event) {
   creation.value?.show('create', '', (e as CustomEvent).detail)
 }
 function openPanel(kind: 'ai' | 'draw' | 'recipe') { creation.value?.show(kind, '') }
-function applyHandoff() {
+async function applyHandoff() {
   const h = S.handoff
-  if (!h || D.loadingFill) return
-  if (h.prompt !== undefined && !leftOpen.value) toggleLeft()
-  const batch = S.batch
-  if (h.batch !== undefined && h.batch !== batch) return say('请切回交接时的批次后再应用')
-  S.handoff = null
-  const prompt = h.prompt || ''
-  const neg = h.negDisabled ? '' : h.neg || ''
-  const origin = { origin: h.source || 'gallery', label: h.label }
-  const onFilled = () => {
-    if (h.negDisabled) { D.neg = ''; D.negMode = 'off' }
-    if (h.seed != null) { D.seedMode = 'fixed'; D.seed = h.seed }
-  }
-  const applyParams = h.applyParams
-  if (!applyParams) {
-    if (requestFill(prompt, neg, h.label, origin, undefined, onFilled)) say('已填入左侧编辑器，确认参数后生成')
+  if (!h || D.loadingFill || D.busy) return
+  if (h.source === 'library' && h.prompt != null && (D.prompt.trim() || D.neg.trim())) {
+    if (h.batch !== S.batch) return
+    S.handoff = null
+    if (!leftOpen.value) toggleLeft()
+    requestFill(h.prompt, h.neg || '', h.label, { origin: 'library', label: h.label })
     return
   }
+  const batch = S.batch
+  if (h.batch !== undefined && h.batch !== batch) return say('请切回原目标批次后再应用')
   const revision = batchRevision
   const isCurrent = () => revision === batchRevision && S.ws === 'work' && S.batch === batch
-  const write = async () => {
-    if (!isCurrent()) throw new Error('目标批次已切换')
-    await applyParams(batch)
-    if (!isCurrent()) return
-    S.scope = 'batch'
-    S.selTasks.clear()
+  D.loadingFill = true
+  S.handoff = null
+  try {
+    if (h.applyParams) {
+      if (!await settleParams()) throw new Error('有参数未保存，请先重试')
+      if (!isCurrent()) return
+      await h.applyParams(batch)
+      if (!isCurrent()) return
+      S.scope = 'batch'
+      S.selTasks.clear()
+      await loadScope()
+      if (!isCurrent()) return
+      if (!S.scopeData) throw new Error('配置已写入，读取失败，请重试')
+    }
+    if (h.prompt !== undefined) {
+      D.pendingFill = null
+      applyFill(h.prompt, h.negDisabled ? '' : h.neg || '', { origin: h.source || 'gallery', label: h.label, imageId: h.imageId })
+      if (h.negDisabled) D.negMode = 'off'
+      if (h.seed != null) { D.seedMode = 'fixed'; D.seed = h.seed }
+      if (!leftOpen.value) toggleLeft()
+    }
     S.inspMode = 'config'
-    await loadScope()
-  }
-  if (h.prompt === undefined) {
-    void write().then(() => {
-      if (isCurrent()) say('已应用到本批次参数')
-    }).catch(e => {
-      if (isCurrent() && !S.handoff) S.handoff = h
-      say('应用失败：' + e.message)
-    })
-    return
-  }
-  const conflicts = (D.prompt !== prompt || D.neg !== neg) && !!(D.prompt.trim() || D.neg.trim())
-  requestFill(prompt, neg, h.label, origin, write, onFilled, true)
-  if (!conflicts) void confirmFill()
+    say(`已应用 ${h.label}`)
+  } catch (error) {
+    if (isCurrent() && !S.handoff) S.handoff = { ...h, retry: true }
+    say('应用失败：' + (error as Error).message)
+  } finally { D.loadingFill = false }
 }
 
 function onSelect(id: number) {
@@ -268,10 +281,12 @@ function onSelect(id: number) {
   // 左侧「用选中作品」读的是 S.detailId；画布选中必须同步，否则按钮永远说没选图
   S.detailId = id
 }
-watch(() => S.batch, batch => { loadDraft(batch); selectedId.value = 0; S.detailId = 0 })
-watch(() => S.images, list => {
-  if (selectedId.value && !list.some(im => im.id === selectedId.value)) selectedId.value = 0
-})
+watch(() => S.batch, batch => { loadDraft(batch); onSelect(0); S.inspMode = 'config' })
+// 右侧详情跟随实际画布，不沿用画廊里另一张作品的 ID。
+watch([images, selectedId, runningTask], ([list, id, liveTask]) => {
+  if (id && !list.some(im => im.id === id)) selectedId.value = 0
+  S.detailId = selectedId.value || (liveTask ? 0 : list[0]?.id || 0)
+}, { immediate: true })
 let tick: number | undefined
 let refreshLater: number | undefined
 let refreshPending = false
@@ -291,7 +306,9 @@ watch(() => S.resultsLoading, loading => { if (!loading && refreshPending) sched
 function onVisible() { if (!document.hidden) scheduleRefresh() }
 
 onMounted(() => {
+  S.inspMode = 'config'
   loadDraft(S.batch)
+  if ((S.handoff?.source === 'gallery' || S.handoff?.source === 'library') && !S.handoff.retry) void applyHandoff()
   window.addEventListener('ks:restore-creation', restoreCreation)
   window.addEventListener('ks:wb-focus', focusPrompt as any)
   document.addEventListener('visibilitychange', onVisible)
@@ -323,8 +340,8 @@ function focusPrompt() {
       <button class="ghost ic" :aria-pressed="leftOpen" :title="leftOpen ? '收起创作输入区（只看画布）' : '展开创作输入区'"
               @click="toggleLeft"><Icon :n="leftOpen ? 'chevron-left' : 'chevron-right'" :s="15" /></button>
       <b class="ttl">创作工作台</b>
-      <span class="state mono" :class="queueMode"><i></i>{{ modeLabel }}</span>
-      <span class="mono dim">待生成 {{ pendingCount }} 张 · 完成 {{ S.stat.done || 0 }}</span>
+      <button class="ghost statlink" title="查看本批等待任务" @click="gotoQueue('pending')">等待 {{ pendingCount }}</button>
+      <button class="ghost statlink" title="查看本批作品" @click="openGallery">作品 {{ S.imgTotal }}</button>
       <div class="grow"></div>
       <button v-if="draftN" class="ghost tiny draftbtn" title="查看待修正任务" @click="gotoQueue('needs_fix')">待修正 {{ draftN }}</button>
       <button class="ghost" :disabled="batchSaving || !S.batch" @click="editBatch(false)">重命名批次</button>
@@ -332,8 +349,8 @@ function focusPrompt() {
       <button class="ghost" title="查看排队、失败与日志" @click="gotoQueue('all')">任务中心</button>
     </header>
 
-    <div v-if="S.handoff" class="handoff">
-      <b>{{ S.handoff.source === 'matrix' ? '来自矩阵' : '来自画廊' }}</b>
+    <div v-if="S.handoff && (S.handoff.batch === undefined || S.handoff.batch === S.batch)" class="handoff">
+      <b>{{ S.handoff.source === 'matrix' ? '来自矩阵' : S.handoff.source === 'library' ? '来自提示词库' : S.handoff.source === 'gallery' ? '来自画廊' : '图片参数' }}</b>
       <span class="mono ell">{{ S.handoff.label }}</span>
       <div class="grow"></div>
       <span v-if="S.handoff.applyParams" class="mono dim">应用到 {{ S.batches.find(batch => batch.id === S.handoff?.batch)?.name || '目标批次' }}</span>
@@ -353,6 +370,19 @@ function focusPrompt() {
                    @toggle-max="toggleMax" @focus-prompt="focusPrompt" />
     </div>
 
+    <Teleport to="body">
+      <div v-if="batchForm" class="batch-mask" @click.self="closeBatch">
+        <form ref="batchDialog" role="dialog" aria-labelledby="batch-heading" aria-modal="true" @submit.prevent="saveBatch">
+          <h3 id="batch-heading">{{ batchForm.id ? '重命名批次' : '新建批次' }}</h3>
+          <label class="field">批次名称<input v-model="batchForm.name" autofocus :disabled="batchSaving" @focus="($event.target as HTMLInputElement).select()" /></label>
+          <span v-if="batchError" role="alert">{{ batchError }}</span>
+          <div class="row"><span class="hint">{{ batchForm.id ? '仅修改名称，作品和队列不变' : '创建后切换到新批次' }}</span><div class="grow"></div>
+            <button type="button" class="ghost" :disabled="batchSaving" @click="closeBatch">取消</button>
+            <button class="primary" :disabled="batchSaving || !batchForm.name.trim() || batchForm.name.trim() === batchForm.old">{{ batchSaving ? '保存中…' : batchForm.id ? '保存' : '创建' }}</button>
+          </div>
+        </form>
+      </div>
+    </Teleport>
     <InspirationDrawer ref="creation" @fill="onFill" />
   </main>
 </template>
@@ -389,4 +419,16 @@ function focusPrompt() {
   .wb-body{grid-template-columns:minmax(0,1fr)}
   .wbleft{display:none}
 }
+.wbh{gap:var(--sp2);background:var(--bg-surface);box-shadow:var(--highlight-top)}
+.wbh .statlink{height:var(--ctl-h-sm);color:var(--text-secondary);padding-inline:6px}
+.wbh .ttl{margin-right:var(--sp2)}
+.batch-mask{position:fixed;inset:0;z-index:102;display:grid;place-items:center;background:#050507a6}
+.batch-mask form{width:min(450px,90vw);display:grid;gap:var(--sp4);padding:var(--sp5);border:1px solid var(--border-default);border-radius:var(--r-lg);background:var(--bg-surface)}
+.batch-mask [role=alert]{color:var(--danger)}
+.batch-mask button{flex:none}
+.wb-body{grid-template-columns:min(calc(var(--wb-left,400px) * var(--ui-scale)),45%) minmax(0,1fr)}
+.wbleft{max-width:100%}
+.wb.zen .wb-body,.wb.left-off .wb-body{grid-template-columns:minmax(0,1fr)}
+@container workbench (max-width:740px){.wbh .statlink{display:none}}
+@container workbench (max-width:640px){.wb:not(.zen,.left-off) .wb-body{grid-template-columns:minmax(0,1fr);position:relative}.wbleft{display:flex;position:absolute;inset:0 auto 0 0;z-index:8;box-shadow:10px 0 24px #0004}}
 </style>

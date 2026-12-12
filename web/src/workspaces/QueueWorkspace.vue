@@ -2,12 +2,38 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { S, say, refresh, pullState, onSelectionChanged } from '../stores/useApp'
 import { api, type RunResult, type Task } from '../api'
+import { useDialogFocus } from '../stores/useDialog'
 
 const batchFilter = ref(0)
 const filter = ref('all')
 const batchNames = computed(() => new Map(S.batches.map(b => [b.id, b.name])))
 const batchName = (id: number) => batchNames.value.get(id) || `批次 #${id}`
 const allTasks = ref<Task[]>([])
+const detailId = ref(0)
+const detailPanel = ref<HTMLElement>()
+const detailTask = computed(() => detailId.value ? allTasks.value.find(t => t.id === detailId.value) : undefined)
+const detailPrompt = ref('')
+const detailError = ref('')
+const detailLoading = ref(false)
+useDialogFocus(computed(() => !!detailTask.value), detailPanel, () => { detailId.value = 0 })
+watch(detailId, async (id, _, cleanup) => {
+  if (!id) return
+  let current = true
+  cleanup(() => { current = false })
+  detailPrompt.value = detailError.value = ''
+  detailLoading.value = true
+  try {
+    const { task } = await api.taskDetail(id)
+    if (current) detailPrompt.value = task.prompt || ''
+  } catch (error) {
+    if (current) detailError.value = (error as Error).message
+  } finally { if (current) detailLoading.value = false }
+})
+function taskAction(action: (task: Task) => void) {
+  const task = detailTask.value
+  detailId.value = 0
+  if (task) action(task)
+}
 const loaded = ref(false)
 const loading = ref(false)
 const loadError = ref('')
@@ -45,23 +71,38 @@ const filters = [
   ...['draft', 'pending', 'failed', 'interrupted', 'save_failed', 'recovery_required', 'completed', 'cancelled']
     .map(key => ({ key, label: stText(key), matches: (t: Task) => t.status === key })),
 ]
+const primaryKeys = ['all', 'pending', 'active', 'issues', 'completed', 'cancelled']
+const primaryFilters = primaryKeys.map(key => filters.find(f => f.key === key)!)
+const secondaryFilters = filters.filter(f => !primaryKeys.includes(f.key))
 const chosen = computed(() => filters.find(f => f.key === filter.value) || filters[0]!)
 const priorityOf = (t: Task) => t.priority || 0
 const priorityAvailable = computed(() => allTasks.value[0]?.priority !== undefined)
 const priorityTitle = computed(() => priorityAvailable.value
   ? '等待任务优先派发，当前正在生成的任务继续执行'
   : '重启 Studio 加载新版后端后可用')
+const search = ref('')
+const searched = computed(() => {
+  const query = search.value.trim().toLowerCase()
+  if (!query) return allTasks.value
+  if (/^#\d+$/.test(query)) return allTasks.value.filter(task => task.id === Number(query.slice(1)))
+  const terms = query.split(/\s+/)
+  return allTasks.value.filter(task => {
+    const line = [task.id, task.name, batchName(task.batch_id), task.error, task.save_error, task.recovery_reason, task.prompt_id].join(' ').toLowerCase()
+    return terms.every(term => line.includes(term))
+  })
+})
 const shown = computed(() => {
-  const matches = allTasks.value.filter(chosen.value.matches)
+  const matches = searched.value.filter(chosen.value.matches)
   return filter.value === 'pending' && priorityAvailable.value ? matches.sort((a, b) =>
     priorityOf(b) - priorityOf(a) || a.idx - b.idx || a.id - b.id) : matches
 })
-const counts = computed(() => Object.fromEntries(filters.map(f => [f.key, allTasks.value.filter(f.matches).length])))
+const counts = computed(() => Object.fromEntries(filters.map(f => [f.key, searched.value.filter(f.matches).length])))
 const selected = computed(() => allTasks.value.filter(t => S.selTasks.has(t.id) && selectable(t)))
 const selectedRepair = computed(() => selected.value.filter(repairable))
 const selectedCancel = computed(() => selected.value.filter(cancellable))
 const selectedDelete = computed(() => selected.value.filter(deletable))
 const retryTasks = computed(() => allTasks.value.filter(retryable))
+// 批量重试与补存的后端操作作用于整个批次，搜索期间不允许误操作隐藏的任务。
 const saveBatches = computed(() => [...new Set(allTasks.value.filter(t => t.status === 'save_failed').map(t => t.batch_id))])
 const pendingTasks = computed(() => selected.value.filter(t => t.status === 'pending'))
 function singleBatch(tasks: Task[]) {
@@ -75,8 +116,22 @@ const shownSelectable = computed(() => shown.value.filter(selectable))
 const allShownSelected = computed(() => shownSelectable.value.length > 0 && shownSelectable.value.every(t => S.selTasks.has(t.id)))
 
 /* ---------------- 虚拟滚动：只渲染可视行，表格上千条也不卡 ---------------- */
-const ROW_H = 36          // 与下方 CSS 的 tbody tr 高度一致
-const HEAD_H = 32         // 表头高度
+const rowHeight = ref(40)
+const headHeight = ref(36)
+const rowProbe = ref<HTMLElement>()
+const headProbe = ref<HTMLElement>()
+let sizeObserver: ResizeObserver | undefined
+onMounted(() => {
+  sizeObserver = new ResizeObserver(entries => {
+    for (const entry of entries) {
+      const h = entry.borderBoxSize[0]?.blockSize || entry.contentRect.height
+      if (h > 0) (entry.target === rowProbe.value ? rowHeight : headHeight).value = h
+    }
+  })
+  if (rowProbe.value) sizeObserver.observe(rowProbe.value)
+  if (headProbe.value) sizeObserver.observe(headProbe.value)
+})
+onUnmounted(() => sizeObserver?.disconnect())
 const OVERSCAN = 8
 const bodyEl = ref<HTMLElement>()
 const scrollTop = ref(0)
@@ -85,9 +140,10 @@ const viewH = ref(0)
 const range = computed(() => {
   const total = shown.value.length
   if (!viewH.value) return { start: 0, end: Math.min(total, 40) }
-  const top = Math.max(0, scrollTop.value - HEAD_H)
-  const start = Math.max(0, Math.floor(top / ROW_H) - OVERSCAN)
-  const end = Math.min(total, start + Math.ceil(viewH.value / ROW_H) + OVERSCAN * 2)
+  const top = Math.max(0, scrollTop.value - headHeight.value)
+  const page = Math.ceil(viewH.value / rowHeight.value)
+  const start = Math.max(0, Math.min(total - page, Math.floor(top / rowHeight.value)) - OVERSCAN)
+  const end = Math.min(total, start + page + OVERSCAN * 2)
   return { start, end }
 })
 const visible = computed(() => shown.value.slice(range.value.start, range.value.end))
@@ -99,7 +155,10 @@ function resetScroll() {
   scrollTop.value = 0
   if (bodyEl.value) bodyEl.value.scrollTop = 0
 }
-watch([filter, batchFilter], resetScroll)
+watch([filter, batchFilter, search], () => {
+  resetScroll()
+  if (S.selTasks.size) clearSelection()
+})
 
 async function loadLog() {
   logLoading.value = true
@@ -381,6 +440,8 @@ function deleteTasks(tasks: Task[]) {
 
 <template>
   <main class="queue">
+    <i aria-hidden="true" ref="rowProbe" class="measure row-measure"></i>
+    <i aria-hidden="true" ref="headProbe" class="measure head-measure"></i>
     <div class="bar">
       <b class="ttl">任务中心</b>
       <select v-model.number="batchFilter" class="batch-filter" aria-label="筛选任务批次" :disabled="busy">
@@ -388,23 +449,30 @@ function deleteTasks(tasks: Task[]) {
         <option v-if="batchFilter && !batchNames.has(batchFilter)" :value="batchFilter">{{ batchName(batchFilter) }}</option>
         <option v-for="b in S.batches" :key="b.id" :value="b.id">{{ batchName(b.id) }}{{ b.archived ? '（已归档）' : '' }}</option>
       </select>
+      <input v-model="search" class="task-search" type="search" aria-label="搜索任务" :disabled="busy"
+             placeholder="#编号 / 名称 / 批次 / 错误" title="输入 #编号 精确定位任务，多个关键词用空格分隔（Ctrl+F）" />
       <div class="grow"></div>
       <template v-if="running">
         <button class="ghost" :disabled="busy" @click="stopQueue(false)">停止派发</button>
         <button class="ghost danger" :disabled="busy" @click="stopQueue(true)">中断并放回队列</button>
       </template>
-      <button :disabled="busy || !retryBatch" :title="retryTasks.length && !retryBatch ? '请先筛选一个批次再批量重试' : ''"
+      <button :disabled="busy || !!search.trim() || !retryBatch" :title="search.trim() ? '请清空搜索后再批量重试' : retryTasks.length && !retryBatch ? '请先筛选一个批次再批量重试' : ''"
               @click="retryAll">批量重试失败及中断</button>
-      <button :disabled="busy || !saveBatches.length" @click="resaveAll">批量补存</button>
+      <button :disabled="busy || !!search.trim() || !saveBatches.length" :title="search.trim() ? '请清空搜索后再批量补存' : ''" @click="resaveAll">批量补存</button>
       <button class="ghost" :disabled="busy || loading" @click="load(true)">刷新</button>
       <button class="ghost" @click="showLog = !showLog; if (showLog) loadLog()">生成日志</button>
     </div>
 
-    <div class="filters">
-      <button v-for="f in filters" :key="f.key" class="ghost" :class="{ on: filter === f.key }"
+    <div class="filters" role="group" aria-label="筛选任务状态">
+      <button v-for="f in primaryFilters" :key="f.key" class="ghost" :class="{ on: filter === f.key }"
               :aria-pressed="filter === f.key" @click="filter = f.key">
         {{ f.label }} <b v-if="loaded">{{ counts[f.key] }}</b>
       </button>
+      <select class="status-filter" :value="secondaryFilters.some(f => f.key === filter) ? filter : ''" aria-label="更多任务状态"
+              @change="filter = ($event.target as HTMLSelectElement).value || 'all'">
+        <option value="">更多状态</option>
+        <option v-for="f in secondaryFilters" :key="f.key" :value="f.key">{{ f.label }} · {{ counts[f.key] || 0 }}</option>
+      </select>
     </div>
 
     <div v-if="selected.length" class="selection">
@@ -449,7 +517,7 @@ function deleteTasks(tasks: Task[]) {
         </tr></thead>
         <tbody>
           <tr v-if="range.start" class="pad top" aria-hidden="true"
-              :style="{ height: range.start * ROW_H + 'px' }"><td :colspan="batchFilter ? 6 : 7"></td></tr>
+              :style="{ height: range.start * rowHeight + 'px' }"><td :colspan="batchFilter ? 6 : 7"></td></tr>
           <tr v-for="t in visible" :key="t.id">
             <td><input v-if="selectable(t)" type="checkbox" :aria-label="`勾选任务 ${t.id}`"
                        :checked="S.selTasks.has(t.id)" :disabled="busy" @change="toggle(t.id)" /></td>
@@ -459,7 +527,7 @@ function deleteTasks(tasks: Task[]) {
             <td><span class="st" :class="t.status">{{ stText(t.status) }}</span>
               <span v-if="t.status === 'pending' && priorityOf(t)" class="prio">优先</span>
             </td>
-            <td class="why">
+            <td class="why" :title="t.save_error || t.recovery_reason || t.error || ''">
               <span>{{ t.save_error || t.recovery_reason || t.error || '—' }}</span>
               <small v-if="t.status === 'recovery_required' && t.prompt_id" class="mono">Prompt ID {{ t.prompt_id }}</small>
             </td>
@@ -474,27 +542,42 @@ function deleteTasks(tasks: Task[]) {
               <button v-if="cancellable(t)" :disabled="busy" class="ghost mini" @click="cancelTasks([t])">
                 {{ ['running', 'submitted'].includes(t.status) ? '中断取消' : '取消' }}
               </button>
-              <template v-if="repairable(t)">
-                <button :disabled="busy" class="ghost mini" @click="correct(t)">参数修正</button>
-                <button :disabled="busy" class="ghost mini" @click="refreeze([t.id])">重新冻结</button>
-                <button :disabled="busy" class="ghost mini" @click="editPrompt(t)">改提示词</button>
-              </template>
-              <button v-if="deletable(t)" :disabled="busy" class="ghost mini danger" @click="deleteTasks([t])">删除</button>
+              <button v-if="repairable(t)" :disabled="busy" class="ghost mini" @click="correct(t)">参数修正</button>
+              <button class="ghost mini task-more" :disabled="busy" :aria-label="`任务 ${t.id} 的详情与操作`" aria-haspopup="dialog" @click="detailId = t.id">详情与操作</button>
             </td>
           </tr>
           <tr v-if="range.end < shown.length" class="pad bottom" aria-hidden="true"
-              :style="{ height: (shown.length - range.end) * ROW_H + 'px' }"><td :colspan="batchFilter ? 6 : 7"></td></tr>
+              :style="{ height: (shown.length - range.end) * rowHeight + 'px' }"><td :colspan="batchFilter ? 6 : 7"></td></tr>
         </tbody>
       </table>
       <div v-else-if="!loaded && loading" class="empty" role="status">正在读取任务…</div>
       <div v-else-if="loaded" class="empty">
-        <b>{{ filter === 'all' ? (batchFilter ? '这个批次还没有任务' : '暂无任务') : `没有「${chosen.label}」任务` }}</b>
+        <template v-if="search.trim()">当前筛选中没有匹配任务 <button class="ghost" @click="search = ''">清空搜索</button></template>
+        <b v-else>{{ filter === 'all' ? (batchFilter ? '这个批次还没有任务' : '暂无任务') : `没有「${chosen.label}」任务` }}</b>
       </div>
+    </div>
+    <div v-if="detailTask" class="task-mask" @click.self="detailId = 0">
+      <section class="task-panel scroll" role="dialog" aria-modal="true" aria-label="任务详情与操作" ref="detailPanel">
+        <header class="row"><b>任务 #{{ detailTask.id }}</b><span class="hint">{{ stText(detailTask.status) }}</span><div class="grow"></div>
+          <button class="ghost tiny" @click="detailId = 0">关闭</button></header>
+        <p class="hint">{{ batchName(detailTask.batch_id) }} · {{ detailTask.name }}</p>
+        <p v-if="detailTask.save_error || detailTask.recovery_reason || detailTask.error" class="danger">{{ detailTask.save_error || detailTask.recovery_reason || detailTask.error }}</p>
+        <b>任务提示词</b>
+        <p v-if="detailError" role="alert">{{ detailError }}</p>
+        <p v-else class="task-prompt scroll">{{ detailLoading ? '正在读取…' : detailPrompt || '未记录提示词' }}</p>
+        <div class="row">
+          <button v-if="repairable(detailTask)" @click="taskAction(editPrompt)">改提示词</button>
+          <button v-if="repairable(detailTask)" @click="taskAction(t => refreeze([t.id]))">重新冻结</button>
+          <div class="grow"></div>
+          <button class="ghost danger" v-if="deletable(detailTask)" @click="taskAction(t => deleteTasks([t]))">删除任务</button>
+        </div>
+      </section>
     </div>
   </main>
 </template>
 
 <style scoped>
+.task-search{width:clamp(190px,18vw,320px);height:var(--studio-control);font-size:var(--fs-12)}
 .logpanel{max-height:220px;border-bottom:1px solid var(--border-subtle);background:var(--bg-input)}
 .logline{display:flex;gap:8px;padding:3px 12px;font-size:var(--fs-hint);color:var(--text-secondary)}
 .logline .dim{color:var(--text-group);min-width:64px}
@@ -553,4 +636,27 @@ tr:hover td.tools{background:var(--bg-hover)}
 .mini{padding:0 8px;font-size:var(--fs-hint)}
 .empty{display:flex;flex-direction:column;align-items:center;gap:6px;padding:60px 0;color:var(--text-group)}
 .empty b{color:var(--text-secondary);font-size:var(--fs-section)}
+.queue{position:relative;--task-row:calc(40px * var(--ui-scale) * var(--density));--task-head:calc(36px * var(--ui-scale))}
+.measure{position:absolute;visibility:hidden;pointer-events:none;width:1px;top:0;left:0}
+.row-measure,.queue tbody tr:not(.pad){height:var(--task-row)}
+.head-measure,.queue th{height:var(--task-head)}
+.queue .status-filter{width:calc(136px * var(--ui-scale));height:var(--ctl-h-sm);min-height:var(--ctl-h-sm);font-size:var(--fs-card)}
+.queue .filters{background:var(--bg-app);border-bottom:1px solid var(--border-subtle);gap:var(--sp2)}
+.filters button b{color:var(--text-secondary);font-weight:500}
+.queue .body{padding-inline:0;scrollbar-gutter:stable}
+.queue th{background:var(--bg-surface)}
+.queue .selection{padding-block:var(--sp2);background:var(--bg-elevated)}
+.queue tr:has(input:checked) td{background:var(--bg-selected)}
+.queue td.tools button{border-color:transparent;background:transparent}
+.queue td.tools button:hover{background:var(--bg-selected)}
+.queue .tools{width:1%;white-space:nowrap;text-align:right}
+.queue th:last-child{text-align:right;padding-right:var(--sp4)}
+.queue th:first-child,.queue th:nth-child(2){width:1%}
+.queue .why{width:22%}
+.task-mask{position:fixed;inset:0;z-index:98;display:grid;place-items:center;background:#050507a6}
+.task-panel{background:var(--bg-surface);border:1px solid var(--border-default);width:min(610px,92vw);max-height:82vh;padding:var(--sp4);border-radius:var(--r-lg);overflow-wrap:anywhere}
+.task-panel .hint{font-size:var(--fs-card);color:var(--text-secondary)}
+.task-panel header{font-size:var(--fs-section)}
+.task-prompt{white-space:pre-wrap;max-height:40vh;line-height:1.7;background:var(--bg-app);padding:var(--sp3)}
+.queue .tools button.danger{color:var(--danger)}
 </style>

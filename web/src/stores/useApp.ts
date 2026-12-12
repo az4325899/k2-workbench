@@ -1,4 +1,4 @@
-import { reactive } from 'vue'
+import { computed, reactive } from 'vue'
 import { api, ApiError, type Batch, type ImageRow, type ReviewArchive, type ReviewFolder, type ReviewMark, type ScopeView, type Settings, type Stat, type Task } from '../api'
 import { expectPrompt } from './useProgress'
 
@@ -39,10 +39,11 @@ export const S = reactive({
   imgLoaded: 0,
   inspMode: 'config' as 'config' | 'detail',
   detailId: 0,
-  // 画廊 → 创作工作台的交接（复用后等用户确认再生成，不静默提交）
+  // 只有画廊明确点选复用时直接应用。矩阵和拖入文件仍由用户选择。
   handoff: null as null | {
+    imageId?: number; retry?: boolean
     prompt?: string; neg?: string; seed?: number | null; label: string
-    applyParams?: (batch: number) => Promise<void>; batch?: number; negDisabled?: boolean; source?: 'matrix' | 'gallery'
+    applyParams?: (batch: number) => Promise<void>; batch?: number; negDisabled?: boolean; source?: 'matrix' | 'gallery' | 'library'
   },
   // 从工作台打开本批作品时，只覆盖这次进入画廊的初始筛选。
   galleryBatch: null as number | null,
@@ -57,6 +58,22 @@ export const S = reactive({
   zen: false,
   selTasks: new Set<number>(),
   scopeData: null as ScopeView | null,
+})
+
+/** 顶栏和底栏跟随实际运行批次，排除已取消的历史任务。 */
+export const queueSummary = computed(() => {
+  const stat = S.stat
+  const id = stat.run_batch && stat.run_batch !== S.batch && stat.run_counts ? stat.run_batch : S.batch
+  const counts = id === S.batch ? stat.counts : stat.run_counts
+  const n = (k: string) => Number(counts?.[k] || 0)
+  const done = counts ? n('completed') : stat.done || 0
+  const fail = counts ? n('failed') + n('interrupted') : stat.fail || 0
+  const pending = counts ? n('pending') : stat.pending || 0
+  const running = counts ? n('running') + n('submitted') + n('saving') + n('submitting') : stat.running || 0
+  const issues = n('save_failed') + n('recovery_required') + n('draft')
+  const total = done + fail + pending + running + issues
+  const percent = total ? Math.min(pending + running + issues ? 99 : 100, Math.round((done + fail) * 100 / total)) : 0
+  return { id, done, fail, pending, running, issues, total, percent }
 })
 
 /** 全局轻提示：右下角浮出，3.2s 自动消失；可带一个操作按钮 */

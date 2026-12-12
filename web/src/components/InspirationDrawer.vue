@@ -4,7 +4,8 @@
  * 标签四态：未选 → 选中 → 锁定 → 排除；锁定标签永不因重抽改变。
  * 结果可编辑、可收藏、可加入当前批次（先冻结预览，再确认入队）。
  */
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
+import { useDialogFocus } from '../stores/useDialog'
 import { S, say, refresh } from '../stores/useApp'
 import Icon from './Icon.vue'
 
@@ -84,7 +85,16 @@ async function loadCatalog() {
   if (!activeCat.value && cats.value.length) activeCat.value = cats.value[0].id
 }
 
-const tagsOf = (cid: number) => tags.value.filter(t => t.category_id === cid)
+const byCategory = computed(() => {
+  const groups = new Map<number, any[]>()
+  for (const t of tags.value) {
+    const entries = groups.get(t.category_id)
+    if (entries) entries.push(t)
+    else groups.set(t.category_id, [t])
+  }
+  return groups
+})
+const tagsOf = (cid: number) => byCategory.value.get(cid) || []
 const shown = computed(() => {
   const s = q.value.trim().toLowerCase()
   let list = activeCat.value ? tagsOf(activeCat.value) : tags.value
@@ -440,7 +450,8 @@ async function show(t = 'draw', _text = '', source: any = null) {
   if (tab.value === 'asset' && !prompts.value.length) loadPrompts().catch(() => {})
 }
 defineExpose({ show })
-onMounted(() => { loadCatalog().catch(e => say('标签库初始化失败：' + e.message)); loadProfiles().catch(() => {}) })
+const dialogPanel = ref<HTMLElement>()
+useDialogFocus(open, dialogPanel, () => { open.value = false })
 watch(tab, v => {
   if (v === 'recipe' && !recipes.value.length) loadRecipes().catch(() => {})
   if (v === 'asset' && !prompts.value.length) loadPrompts().catch(() => {})
@@ -450,7 +461,7 @@ watch(tab, v => {
 <template>
   <Teleport to="body">
   <div v-if="open" class="mask" @click.self="open = false">
-    <div class="panel" role="dialog" aria-label="灵感抽卡">
+    <div ref="dialogPanel" class="panel" :class="{ browsing: tab === 'asset' || tab === 'recipe' }" role="dialog" aria-modal="true" aria-label="灵感抽卡">
       <header>
         <b>灵感抽卡</b>
         <nav class="tabs">
@@ -461,7 +472,7 @@ watch(tab, v => {
         </nav>
         <div class="grow"></div>
         <span v-if="srcInfo" class="mono src">来源：{{ srcInfo.origin === 'ai' ? 'AI 抽卡' : srcInfo.origin === 'tags' ? '标签' : srcInfo.origin }}<template v-if="srcInfo.restored"> · 已恢复 {{ srcInfo.restored }} 个标签</template></span>
-        <button class="ghost" @click="open = false"><Icon n="x" /></button>
+        <button class="ghost" aria-label="关闭灵感抽卡" @click="open = false"><Icon n="x" /></button>
       </header>
 
       <!-- 左侧分类 -->
@@ -806,4 +817,24 @@ header b{font-size:var(--fs-13);letter-spacing:.02em}
 .wide-btn{width:100%;font-size:var(--fs-12)}
 .pv{border-left:2px solid var(--accent);padding-left:8px;font-size:var(--fs-11);display:flex;flex-direction:column;gap:2px;max-height:260px;overflow:auto}
 .pv b{font-size:var(--fs-11-5)}
+.panel{grid-template-columns:212px minmax(0,1fr) 296px;grid-template-rows:var(--page-bar) minmax(0,1fr)}
+.panel.browsing{grid-template-columns:minmax(0,1fr) 296px}
+.panel.browsing .cats{display:none}
+.panel .cats,.panel .side{background:var(--bg-app)}
+.panel .tabs button{height:var(--page-bar);border-radius:0}
+.panel .tabs button.on{box-shadow:inset 0 -2px var(--text-primary);background:none}
+.panel .main,.panel .side{overscroll-behavior:contain}
+.panel .cat .mini{flex-wrap:wrap;gap:var(--sp1)}
+.panel .cat input.n[type=number]{width:48px;flex:0 0 48px;padding:0 3px;min-height:26px}
+.panel .cat .m{height:var(--ctl-h-sm);padding:0 6px}
+.panel .cat .m.on{color:var(--text-primary);background:var(--bg-selected);border-color:var(--border-selected)}
+.panel .aibar{grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--sp3)}
+.aibar .field:first-child{grid-column:1/-1}
+.aibar .field select{min-width:0}
+.panel .row label,.panel button{white-space:nowrap;flex-shrink:0}
+.panel .side .row{flex-wrap:wrap}
+.panel .side .row input{min-width:0;flex:1}
+.panel .chip{border-radius:var(--r-sm)}
+.panel .chip.picked{box-shadow:inset 0 0 0 1px var(--border-selected)}
+.panel .aiops{flex-wrap:wrap}
 </style>

@@ -5,12 +5,12 @@ import Icon from '../components/Icon.vue'
 import { S, say } from '../stores/useApp'
 
 const items = [
-  { k: 'work', n: 'edit', t: '创作工作台' },
-  { k: 'gallery', n: 'image', t: '作品画廊' },
-  { k: 'lora', n: 'layers', t: '模型资源中心' },
-  { k: 'library', n: 'tag', t: '标签与提示词库' },
-  { k: 'matrix', n: 'matrix', t: '风格实验室' },
-  { k: 'queue', n: 'queue', t: '任务中心' },
+  { k: 'work', n: 'edit', t: '创作工作台', short: '创作' },
+  { k: 'gallery', n: 'image', t: '作品画廊', short: '画廊' },
+  { k: 'queue', n: 'queue', t: '任务中心', short: '任务' },
+  { k: 'matrix', n: 'matrix', t: '风格实验室', short: '矩阵' },
+  { k: 'lora', n: 'layers', t: '模型资源中心', short: '模型' },
+  { k: 'library', n: 'library', t: '标签与提示词库', short: '词库' },
 ]
 const open = ref(localStorage.getItem('ks_navOpen') === '1')
 const width = ref(Number(localStorage.getItem('ks_navW') || 152))
@@ -54,13 +54,17 @@ function go(k: string) {
     </button>
 
     <div class="items">
-      <button v-for="it in items" :key="it.k" :class="{ on: S.ws === it.k }" :title="it.t" @click="go(it.k)">
+      <button v-for="it in items" :key="it.k" :class="{ on: S.ws === it.k }" :title="it.t" :aria-label="it.t"
+              :aria-current="S.ws === it.k ? 'page' : undefined" @click="go(it.k)">
         <Icon :n="it.n" :s="18" />
-        <span v-if="open" class="txt">{{ it.t }}</span>
+        <span class="txt">{{ open ? it.t : it.short }}</span>
       </button>
     </div>
 
     <div class="bottom">
+      <button title="快捷键一览（?）" aria-label="快捷键一览" @click="S.shortcutsOpen = true">
+        <span class="help-mark">?</span><span v-if="open" class="txt">快捷键</span>
+      </button>
       <button title="系统设置" :class="{ on: S.settingsOpen }" @click="S.settingsOpen = true">
         <Icon n="gear" :s="18" />
         <span v-if="open" class="txt">系统设置</span>
@@ -86,4 +90,13 @@ button.on{background:var(--bg-selected);color:var(--text-primary);box-shadow:ins
 .bottom{display:flex;flex-direction:column;border-top:1px solid var(--border-subtle);padding-top:var(--sp2)}
 .resizer{position:absolute;top:0;right:-3px;bottom:0;width:6px;cursor:col-resize}
 .resizer:hover{background:color-mix(in srgb, var(--accent) 30%, transparent)}
+.rail{min-height:0;overflow-y:auto;scrollbar-width:thin}
+.rail:not(.open) .items button{height:calc(56px * var(--ui-scale));flex-direction:column;justify-content:center;gap:5px;padding:0;flex-shrink:0}
+.rail:not(.open) .txt{font-size:var(--fs-hint)}
+.rail:not(.open) .tgl,.rail:not(.open) .bottom button{padding:0;justify-content:center}
+.items button:nth-child(4){margin-bottom:var(--sp3)}
+.items button.on{background:var(--bg-elevated);box-shadow:inset 2px 0 var(--text-secondary)}
+.help-mark{display:grid;place-items:center;width:17px;height:17px;border-radius:50%;border:1px solid currentColor;font-size:12px}
+.rail.open{overflow:visible}
+@media(max-height:640px){.rail:not(.open) .items button{height:44px}}
 </style>

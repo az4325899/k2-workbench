@@ -35,7 +35,7 @@ import meta_reader
 from workflow_builder import build_refine_workflow
 from core import DB, SCH, notes, lora_lib, parse_prompts, now, jload, LORA_NOTES, SAMPLES
 
-APP_VERSION = "2.2.2"
+APP_VERSION = "2.3.0"
 app = FastAPI(title="Krea Studio", version=APP_VERSION)
 UPDATE_REPO = "az4325899/k2-workbench"
 # 标签库、作品列表等 JSON 体积变大后压缩返回，局域网/本机都能少传一半以上
@@ -71,6 +71,7 @@ class ImportReq(BaseModel):
     loraPresetIds: list[int] = Field(default_factory=list, max_length=60)
     negAll: str = ""
     cfg: float | None = Field(None, ge=0, le=20)
+    steps: int | None = Field(None, ge=1, le=80)
     secondPass: bool | None = None
     nativeEdge: int | None = Field(None, ge=256, le=4096)
     outputEdge: Literal[1024, 1440, 1920, 2560, 3072, 3840] | None = None
@@ -191,7 +192,7 @@ def tasks(batch: Optional[int] = None, offset: int = 0, limit: int = 0, compact:
     total = DB.q("SELECT COUNT(*) n FROM tasks" + where, args, one=True)["n"]
     order = " ORDER BY idx,id" if batch is not None else " ORDER BY id DESC"
     if brief:
-        cols = "id,batch_id,idx,name,status,attempts,error,prompt_id,w,h,save_error,recovery_reason,priority"
+        cols = "id,batch_id,idx,name,status,attempts,error,prompt_id,w,h,ratio,save_error,recovery_reason,priority"
     else:
         cols = ("id,batch_id,idx,name,prompt,neg,ratio,seed,status,attempts,error,prompt_id,w,h,out_path,"
                 "overrides,locked,save_error,recovery_reason,priority" + ("" if compact else ",snapshot"))
@@ -1966,13 +1967,16 @@ def image_reuse(p: dict):
     patch = {k: snap[k] for k in keys if k in snap} if "params" in parts else {}
     if "params" in parts:
         # 快照里前后缀是 prefix/suffix；目标批次若挂着导入组或续采样源图，必须让位
+        patch.update(upMode=snap.get("upMode") or "latent", outW=snap.get("outW") or 0,
+                     outH=snap.get("outH") or 0, upPasses=snap.get("upPasses") or 2)
         patch["pre"] = snap.get("prefix", snap.get("pre", "")) or ""
         patch["post"] = snap.get("suffix", snap.get("post", "")) or ""
         patch["injectTrigger"] = bool(snap.get("injectTrigger") or snap.get("injectedTriggers"))
         patch.update(importLoraPresetId=0, importLoraPresetName="", initImage="", srcW=0, srcH=0)
     # LoRA：优先用实际抽取结果（snap['loras']），退回 loraFixed
-    actual = snap.get("loras") or snap.get("loraFixed") or []
+    actual = snap.get("loras") if isinstance(snap.get("loras"), list) else snap.get("loraFixed") or []
     if "loras" in parts:
+        patch.update(importLoraPresetId=0, importLoraPresetName="")
         patch["loraMode"] = "fixed" if actual else "none"
         patch["loraFixed"] = actual
         patch["loraExclude"] = snap.get("loraExclude") or []
@@ -2585,8 +2589,20 @@ def import_prompts(r: ImportReq):
             q = q.replace(r.replaceFrom, r.replaceTo)
         x["prompt"] = q
 
-    def key_of(prompt, neg, ratio, preset_id):
-        return ((prompt or "").strip(), (neg or "").strip(), ratio or "", preset_id)
+    def group_key(pid, items):
+        # 同一组合可以有不同组名；任务用入库时的实际顺序与双权重比较。
+        if not pid:
+            return None
+        try:
+            if items:
+                return tuple((item['name'], float(item['weight']), float(item.get('clipWeight') or 0))
+                             for item in items if item.get('on') is not False)
+        except (AttributeError, TypeError, ValueError, KeyError):
+            pass
+        return ('legacy', pid)
+
+    def key_of(prompt, neg, ratio, group):
+        return ((prompt or "").strip(), (neg or "").strip(), ratio or "2:3", group)
 
     segs = len(re.findall(r"(?m)^[=]{3,}$", r.text)) + 1 if r.text.strip() else 0
     mismatch = bool(rows) and segs != len(rows) and segs > 1
@@ -2612,17 +2628,19 @@ def import_prompts(r: ImportReq):
             except ValueError:
                 override = {}
             key = key_of(t["prompt"], t["neg"], override.get("importLoraRatio", t["ratio"]),
-                         override.get("importLoraPresetId"))
+                         group_key(override.get("importLoraPresetId"), override.get("loraFixed")))
             exist[key] = t["id"]
 
+        group_keys = {p['id']: group_key(p['id'], p['items']) for p in presets}
         dup_rows, variants = [], []
         for x in rows:
             available_for_row = []
             for preset in presets or [None]:
-                ratio_key = ("random" if r.ratioMode == "random" else x["ratio"] or "2:3") if preset else x["ratio"]
-                key = key_of(x["prompt"], x["neg"], ratio_key, preset["id"] if preset else None)
+                ratio_key = "random" if r.ratioMode == "random" else x["ratio"] or "2:3"
+                key = key_of(x["prompt"], x["neg"], ratio_key, group_keys[preset['id']] if preset else None)
                 if key in exist:
-                    dup_rows.append({"name": x["name"], "task": exist[key], "prompt": x["prompt"][:80]})
+                    label = f'{preset["name"]} · {x["name"]}' if preset else x["name"]
+                    dup_rows.append({"name": label, "task": exist[key], "prompt": x["prompt"][:80]})
                     if r.onDuplicate != "keep":
                         continue
                 exist.setdefault(key, None)
@@ -2643,6 +2661,8 @@ def import_prompts(r: ImportReq):
         params = {}
         if r.cfg is not None:
             params["cfg"] = r.cfg
+        if r.steps is not None:
+            params["steps"] = r.steps
         if second_pass is not None:
             params.update(upMode="latent" if second_pass else "direct", upPasses=2)
             params["up"] = 1.5 if second_pass else 1
@@ -2663,6 +2683,8 @@ def import_prompts(r: ImportReq):
                 for preset, ratio_key in groups:
                     task_name = f'{preset["name"]} · {name}' if preset else name
                     overrides = dict(params)
+                    if r.ratioMode == 'random':
+                        overrides['importLoraRatio'] = ratio_key
                     if preset:
                         overrides.update(loraMode="fixed", loraFixed=[{**item, "on": True} for item in preset["items"]],
                                          importLoraPresetId=preset["id"], importLoraPresetName=preset["name"],
@@ -2675,6 +2697,8 @@ def import_prompts(r: ImportReq):
             cur = c.execute("INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,seed,status,created_at,overrides)"
                             " VALUES(?,?,?,?,?,?,?, 'pending', ?,?)", row)
             ids.append(cur.lastrowid)
+        if not ids:
+            return {"ok": True, "imported": False, **base, "added": 0, "tasks": [], "skippedDuplicate": len(dup_rows)}
         if r.negAll.strip():
             c.execute("UPDATE batches SET overrides=json_set(COALESCE(overrides,'{}'),'$.universalNeg',json(?))"
                       " WHERE id=?", (json.dumps(r.negAll.strip(), ensure_ascii=False), r.batch))
@@ -3173,7 +3197,7 @@ def compose(r: ComposeReq):
             mn = c.execute("SELECT MIN(idx) FROM tasks WHERE batch_id=?", (r.batch,)).fetchone()[0]
             idx0 = (mn if mn is not None else 0) - n
         else:
-            idx0 = (c.execute("SELECT COALESCE(MAX(idx),-1) FROM tasks WHERE batch_id=?", (r.batch,)).fetchone()[0] or -1) + 1
+            idx0 = c.execute("SELECT COALESCE(MAX(idx),-1) FROM tasks WHERE batch_id=?", (r.batch,)).fetchone()[0] + 1
         ids = []
         seed = r.seed
         # 插队必须真正抢在已提升优先级的任务前面：只改 idx 仍会被 priority DESC 压住

@@ -32,11 +32,26 @@ async function regenWithLoras() {
   } catch (e: any) { say('创建失败：' + e.message) }
 }
 
+let request = 0
+const reading = ref(false)
 async function load() {
-  if (!S.detailId) { d.value = null; return }
+  const revision = ++request
+  const id = S.detailId
+  d.value = null
+  msg.value = ''
+  showPrompt.value = editLoras.value = showRaw.value = false
+  draftLoras.value = []
+  newSeed.value = null
+  reading.value = !!id
+  if (!id) return
   try {
-    d.value = await api.imageDetail(S.detailId)
-  } catch (e: any) { msg.value = '读取失败：' + e.message }
+    const result = await api.imageDetail(id)
+    if (request === revision && S.detailId === id) d.value = result
+  } catch (e: any) {
+    if (request === revision) msg.value = '读取失败：' + e.message
+  } finally {
+    if (request === revision) reading.value = false
+  }
 }
 onMounted(load)
 watch(() => S.detailId, load)
@@ -275,6 +290,8 @@ ${p.value.negative || ''}`)
       </section>
     </template>
 
+    <div v-else-if="reading" class="empty" role="status">正在读取作品信息…</div>
+    <button v-else-if="msg" class="ghost" @click="load">重新读取</button>
     <div v-else class="empty">点击任意作品查看完整生成信息</div>
 
     <PromptModal v-if="showPrompt" :text="p.final || ''" :negative="p.negative || ''"

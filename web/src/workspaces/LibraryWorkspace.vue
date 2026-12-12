@@ -4,7 +4,13 @@
 import { computed, onMounted, ref } from 'vue'
 import Icon from '../components/Icon.vue'
 import { S, say } from '../stores/useApp'
-void S
+function sendPrompt(item: { prompt: string; negative?: string; neg?: string; title?: string; id: number }) {
+  if (!S.batch || !item.prompt?.trim()) return say('请选择生成批次和有效提示词')
+  if (S.handoff) return say('工作台有待处理内容，请先应用或丢弃')
+  S.handoff = { source: 'library', prompt: item.prompt, neg: item.negative ?? item.neg ?? '',
+    label: item.title || `提示词 #${item.id}`, batch: S.batch }
+  S.ws = 'work'
+}
 
 type Tab = 'tags' | 'prompts' | 'recipes'
 const tab = ref<Tab>('tags')
@@ -24,6 +30,12 @@ const cats = ref<any[]>([])
 const tags = ref<any[]>([])
 const activeCat = ref(0)
 const kw = ref('')
+const favoritesOnly = ref(false)
+const categoryCounts = computed(() => {
+  const counts = new Map<number, number>()
+  for (const t of tags.value) counts.set(t.category_id, (counts.get(t.category_id) || 0) + 1)
+  return counts
+})
 const editing = ref<any>(null)
 const newCat = ref('')
 
@@ -35,6 +47,7 @@ async function loadCatalog() {
   } catch (e: any) { say('读取标签库失败：' + e.message) }
 }
 const shownTags = computed(() => tags.value.filter(t => {
+  if (favoritesOnly.value && !t.fav) return false
   if (activeCat.value && t.category_id !== activeCat.value) return false
   const k = kw.value.trim().toLowerCase()
   if (!k) return true
@@ -213,7 +226,7 @@ onMounted(async () => {
         <button v-for="c in cats" :key="c.id" class="cat" :class="{ on: activeCat === c.id }"
                 @click="activeCat = c.id; editing = null">
           <span class="ell">{{ c.name }}</span>
-          <span class="mono dim">{{ tags.filter(t => t.category_id === c.id).length }}</span>
+          <span class="mono dim">{{ categoryCounts.get(c.id) || 0 }}</span>
           <span class="catops">
             <i title="重命名" @click.stop="renameCategory(c)"><Icon n="edit" :s="12" /></i>
             <i title="删除分类" @click.stop="delCategory(c)"><Icon n="x" :s="12" /></i>
@@ -227,7 +240,8 @@ onMounted(async () => {
 
       <section class="tags">
         <div class="tgbar">
-          <input v-model="kw" class="srch" placeholder="搜索标签：中文 / 英文 / 片段" />
+          <input v-model="kw" type="search" class="srch" aria-label="搜索标签" placeholder="中文名、英文名或提示词片段" />
+          <button class="ghost" :aria-pressed="favoritesOnly" @click="favoritesOnly = !favoritesOnly"><Icon n="heart" :s="14"/>仅收藏</button>
           <button :disabled="!activeCat" title="在当前分类新建标签" @click="newTag">
             <Icon n="plus" :s="13" /> 新建标签
           </button>
@@ -240,13 +254,16 @@ onMounted(async () => {
             <i v-if="t.fav" class="fav">♥</i>{{ t.name_cn }}
             <span v-if="!activeCat" class="catn mono">{{ cats.find(c => c.id === t.category_id)?.name || '' }}</span>
           </button>
-          <div v-if="!shownTags.length" class="empty">没有匹配的标签</div>
+          <div v-if="!shownTags.length" class="empty" role="status">
+            {{ favoritesOnly ? '当前范围没有收藏的标签' : '没有匹配的标签' }}
+            <button v-if="kw || favoritesOnly" class="ghost tiny" @click="kw = ''; favoritesOnly = false">清除筛选</button>
+          </div>
         </div>
       </section>
 
       <aside v-if="editing" class="editp">
         <template v-if="editing">
-          <div class="eh">编辑标签</div>
+          <div class="eh row">编辑标签<div class="grow"></div><button class="ghost tiny" aria-label="关闭标签编辑" @click="editing = null"><Icon n="x" /></button></div>
           <label class="fl">中文名称<input v-model="editing.name_cn" /></label>
           <label class="fl">英文名<input v-model="editing.name_en" placeholder="可空" /></label>
           <label class="fl">英文片段<input v-model="editing.fragment" /></label>
@@ -296,6 +313,7 @@ onMounted(async () => {
             <button v-for="n in 5" :key="n" class="ghost st" :class="{ on: n <= (p.rating || 0) }"
                     @click="starPrompt(p, n)">★</button>
             <button class="ghost st" :class="{ on: p.fav }" @click="favPrompt(p)">♥</button>
+            <button class="tiny" :disabled="!S.batch" @click="sendPrompt(p)">送到工作台</button>
             <button class="ghost tiny" @click="copyPrompt(p)">复制</button>
             <button class="ghost tiny danger" @click="delPrompt(p)">删除</button>
           </div>
@@ -399,4 +417,21 @@ onMounted(async () => {
 .st{font-size:var(--fs-12);padding:0 2px;color:var(--text-group);background:transparent;border:0;box-shadow:none}
 .st.on{color:var(--accent)}
 .ptxt{margin:0;font-size:var(--fs-11);color:var(--text-secondary);line-height:1.55;max-height:60px;overflow:hidden}
+.lib .lh{min-height:var(--page-bar);padding:0 var(--sp4)}
+.lib .lh .segv{background:transparent;border:0;padding:0}
+.lib .lh .segv button{height:var(--page-bar);padding-inline:var(--sp3);border-radius:0;font-size:var(--fs-btn);color:var(--text-secondary)}
+.lib .lh .segv button.on{box-shadow:inset 0 -2px var(--text-primary);color:var(--text-primary);background:none;font-weight:600}
+.lib .cat{flex:none;min-height:var(--ctl-h);font-size:var(--fs-card)}
+.lib .cats .addcat{flex:none;background:var(--bg-app);padding:var(--sp2) 0}
+.lib .chips:has(.empty){display:flex;align-content:center;justify-content:center}
+.lib .chips .empty{display:grid;justify-items:center;gap:var(--sp3);font-size:var(--fs-body)}
+.lib .chips{display:grid;grid-template-columns:repeat(auto-fill,minmax(184px,1fr));gap:1px;padding:var(--sp3);grid-auto-rows:var(--studio-action)}
+.lib .chip{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;justify-content:flex-start;height:100%;border-radius:0;border:0;background:var(--bg-surface);font-size:var(--fs-card)}
+.chip .catn{margin-left:auto;overflow:hidden;text-overflow:ellipsis}
+.lib .chip:hover,.lib .chip.edit,.lib button[aria-pressed=true]{background:var(--bg-selected);color:var(--text-primary)}
+.lib .editp{padding:var(--sp4);gap:var(--sp2)}
+.editp .eh{font-size:var(--fs-13);color:var(--text-primary);font-weight:600}
+.lib .editp .acts{position:sticky;bottom:0;flex-wrap:wrap;background:var(--bg-surface)}
+.lib .prow{border:0;border-bottom:1px solid var(--border-subtle);border-radius:0;margin:0;padding:var(--sp3) var(--sp4)}
+.lib .prow .ptxt{font:var(--fs-body)/1.65 var(--sans);color:var(--text-secondary)}
 </style>

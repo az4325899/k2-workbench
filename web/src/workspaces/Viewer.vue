@@ -10,7 +10,7 @@ const props = defineProps<{
   loadingMore?: boolean; moreError?: string; loadNextPage?: () => Promise<void>
   initialCompare?: boolean; readOnly?: boolean
 }>()
-const emit = defineEmits<{ close: []; deleted: [id: number] }>()
+const emit = defineEmits<{ close: []; deleted: [id: number]; rate: [image: ImageRow, stars: number]; fav: [image: ImageRow] }>()
 
 const currentId = ref(props.images[props.start]?.id)
 const idx = computed(() => Math.max(0, props.images.findIndex(im => im.id === currentId.value)))
@@ -153,6 +153,13 @@ function startSplit(e: PointerEvent) {
   window.addEventListener('pointerup', up)
 }
 function key(e: KeyboardEvent) {
+  if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey ||
+      (e.target as HTMLElement)?.closest?.('input, textarea, select, [contenteditable=true]') ||
+      document.querySelector('dialog[open], [role=dialog][aria-modal=true]')) return
+  if (!props.readOnly && cur.value && !deleting.value && !e.repeat) {
+    if (/^[0-5]$/.test(e.key)) { e.preventDefault(); emit('rate', cur.value, Number(e.key)); return }
+    if (e.key.toLowerCase() === 'f') { e.preventDefault(); emit('fav', cur.value); return }
+  }
   if (e.key === 'Escape') { compare.value ? (compare.value = false) : emit('close') }
   if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
     e.preventDefault()
@@ -274,7 +281,7 @@ header button.on{background:var(--bg-selected);color:var(--text-primary)}
 .diff h5{margin:10px 0 6px;font-size:var(--fs-11);color:var(--text-group);letter-spacing:.06em;text-transform:uppercase}
 .drow{display:grid;grid-template-columns:88px 1fr 1fr;gap:6px;font-size:var(--fs-11);padding:3px 0;
   border-bottom:1px solid rgba(255,255,255,.04);color:var(--text-group)}
-.drow.diff{background:rgba(210,245,120,.06);color:var(--text-primary)}
+.drow.diff{background:var(--bg-selected);color:var(--text-primary)}
 .drow .a,.drow .b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pgroup{display:flex;flex-direction:column;gap:4px;font-size:var(--fs-11)}
 .pl{color:var(--text-secondary)}
@@ -289,4 +296,9 @@ header button.on{background:var(--bg-selected);color:var(--text-primary)}
 .strip img{display:block;width:100%;height:100%;object-fit:contain}
 .strip button.strip-more{width:auto;padding-inline:10px;color:#E4E5E7;border-color:#46484D}
 .strip-error{flex:none;color:var(--text-secondary);font-size:var(--fs-12)}
+.vw header{min-width:0;flex-wrap:wrap;gap:var(--sp2);padding:var(--sp2) var(--studio-gutter);height:auto;flex:none;background:var(--bg-app)}
+.vw header button{font-size:var(--fs-card);height:var(--ctl-h-sm);white-space:nowrap}
+.vw header button[title="永久删除当前作品"]{color:var(--danger);border-left:1px solid var(--border-default);margin-left:var(--sp2)}
+.vw header button.on{background:var(--bg-selected);color:var(--text-primary)}
+@media(max-width:1450px){.vw header{gap:4px}.vw header button{padding-inline:6px}.vw header .mono{font-size:var(--fs-hint)}}
 </style>

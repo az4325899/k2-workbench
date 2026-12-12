@@ -8,7 +8,12 @@ import { useDialogFocus } from '../stores/useDialog'
 
 const open = ref(true)
 const panelEl = ref<HTMLElement>()
-useDialogFocus(open, panelEl, () => { S.drawer = '' })
+function closeImport() {
+  if (busy.value || presetSaving.value) return
+  if (activePreset.value) { editingPresetId.value = undefined; return }
+  S.drawer = ''
+}
+useDialogFocus(open, panelEl, closeImport)
 
 const targetId = S.batch
 const target = S.batches.find(b => b.id === targetId)
@@ -16,7 +21,7 @@ const targetName = target ? target.name || `批次 #${targetId}` : ''
 const targetAvailable = computed(() => !!target && S.batches.some(b => b.id === targetId))
 type ImportSettings = {
   prefix: string; suffix: string; replaceFrom: string; replaceTo: string; multiplicity: number
-  loraPresetIds: number[]; negAll: string; onDuplicate: 'keep' | 'skip'; cfg?: number
+  loraPresetIds: number[]; negAll: string; onDuplicate: 'keep' | 'skip'; cfg?: number; steps?: number
   secondPass: boolean | null; nativeEdge: number | null; outputEdge: number | null; ratioMode: string
 }
 const importSettingsKey = 'ks_lastImportSettings'
@@ -24,9 +29,23 @@ function readImportSettings(): Partial<ImportSettings> {
   try { return JSON.parse(localStorage.getItem(importSettingsKey) || '{}') || {} }
   catch { return {} }
 }
-const saved = readImportSettings()
+// 未提交的内容只在当前标签页、当前批次恢复。成功导入或明确清空时移除。
+const draftKey = `ks_import_draft_${targetId}`
+function readDraft(): Partial<ImportSettings> & { text?: string } {
+  try { return JSON.parse(sessionStorage.getItem(draftKey) || '{}') || {} } catch { return {} }
+}
+const restored = readDraft()
+const saved = restored.text ? restored : readImportSettings()
 const storedText = (value: unknown, fallback = '') => typeof value === 'string' ? value : fallback
-const text = ref('')
+const text = ref(storedText(restored.text))
+const draftWarning = ref('')
+function persistImport() {
+  try {
+    if (text.value.trim()) sessionStorage.setItem(draftKey, JSON.stringify(importBody()))
+    else sessionStorage.removeItem(draftKey)
+    draftWarning.value = ''
+  } catch { draftWarning.value = '当前标签页无法暂存，请先复制内容' }
+}
 const pre = ref(storedText(saved.prefix))
 const postSuffix = ref(storedText(saved.suffix))
 const rf = ref(storedText(saved.replaceFrom))
@@ -36,6 +55,13 @@ const multi = ref(typeof saved.multiplicity === 'number' && Number.isInteger(sav
 const multiInvalid = computed(() => !Number.isInteger(multi.value) || multi.value < 1 || multi.value > 8)
 const loraPresets = ref<(LoraPreset & { cover: string })[]>([])
 const brokenCovers = ref(new Set<string>())
+const presetQuery = ref('')
+const onlyPicked = ref(false)
+const visiblePresets = computed(() => {
+  const q = presetQuery.value.trim().toLowerCase()
+  return loraPresets.value.filter(p => (!onlyPicked.value || presetIds.value.includes(p.id)) &&
+    (!q || [p.name, ...p.items.flatMap(i => [i.name, S.notes[i.name]?.zh])].join(' ').toLowerCase().includes(q)))
+})
 const presetIds = ref(Array.isArray(saved.loraPresetIds)
   ? [...new Set(saved.loraPresetIds.filter(id => Number.isSafeInteger(id) && id > 0))] : [])
 const missingPresets = ref(0)
@@ -57,7 +83,19 @@ function onPresetSaved(preset: LoraPreset) {
   presetRevision.value++
   editingPresetId.value = undefined
 }
-const variantsPerPrompt = computed(() => Math.max(1, presetIds.value.length) * multi.value)
+const equalGroups = computed(() => {
+  const seen = new Map<string, string>()
+  const pairs: string[] = []
+  for (const id of presetIds.value) {
+    const group = loraPresets.value.find(p => p.id === id)
+    if (!group) continue
+    const key = JSON.stringify(group.items.map(i => [i.name, i.weight, i.clipWeight ?? 0]))
+    if (seen.has(key)) pairs.push(`「${group.name}」与「${seen.get(key)}」`)
+    else seen.set(key, group.name)
+  }
+  return pairs
+})
+const variantsPerPrompt = computed(() => Math.max(1, presetIds.value.length - (keepDup.value ? 0 : equalGroups.value.length)) * multi.value)
 type ImportPreview = {
   signature: string
   prompts: number
@@ -74,6 +112,22 @@ const previewError = ref('')
 let previewTimer: number | undefined
 const cfg = ref<number | ''>(typeof saved.cfg === 'number' && saved.cfg >= 0 && saved.cfg <= 20 ? saved.cfg : '')
 const cfgInvalid = computed(() => cfg.value !== '' && (!Number.isFinite(cfg.value) || cfg.value < 0 || cfg.value > 20))
+const steps = ref<number | ''>(typeof saved.steps === 'number' && Number.isInteger(saved.steps) && saved.steps >= 1 && saved.steps <= 80 ? saved.steps : '')
+const stepsInvalid = computed(() => steps.value !== '' && (!Number.isInteger(steps.value) || steps.value < 1 || steps.value > 80))
+const stepsSupported = ref<boolean>()
+onMounted(async () => {
+  try {
+    const response = await fetch('/openapi.json', { cache: 'no-store' })
+    if (!response.ok) return
+    const fields = (await response.json()).components?.schemas?.ImportReq?.properties
+    if (fields) stepsSupported.value = !!fields.steps
+  } catch { /* 提交时会重新检查接口能力 */ }
+})
+const effectiveSteps = computed(() => {
+  const eff = S.scopeData?.effective || S.settings || {}
+  const n = Number(eff.steps)
+  return Number.isFinite(n) && n > 0 ? n : '—'
+})
 const secondPass = ref<'inherit' | 'on' | 'off'>(saved.secondPass === true ? 'on' : saved.secondPass === false ? 'off' : 'inherit')
 /** 当前批次生效的二段步数：开启二段前先确认它够用，避免导完才在启动时失败 */
 const effectiveUpSteps = computed(() => {
@@ -110,7 +164,8 @@ function quickDirect(edge: number) {
 }
 const keepDup = ref(saved.onDuplicate === 'keep')
 const busy = ref(false)
-const readyToImport = computed(() => targetAvailable.value && !cfgInvalid.value && !multiInvalid.value
+const readyToImport = computed(() => targetAvailable.value && !cfgInvalid.value && !stepsInvalid.value && !multiInvalid.value
+  && (stepsSupported.value !== false || steps.value === '')
   && !sizeError.value && !activePreset.value && !presetSaving.value
   && (!presetIds.value.length || (!presetLoading.value && !presetError.value)))
 const last = ref<{ added: number; duplicate: number; total: number; mismatch: boolean } | null>(null)
@@ -138,6 +193,7 @@ function importBody(): ImportSettings & { batch: number; text: string } {
     multiplicity: multi.value, loraPresetIds: [...presetIds.value],
     negAll: negAll.value, onDuplicate: keepDup.value ? 'keep' : 'skip',
     ...(cfg.value !== '' ? { cfg: cfg.value } : {}),
+    ...(steps.value !== '' ? { steps: steps.value } : {}),
     secondPass: secondPass.value === 'inherit' ? null : secondPass.value === 'on',
     nativeEdge: nativeEdge.value === '' || directPreset.value ? null : nativeEdge.value,
     outputEdge: outputEdge.value === '' ? null : outputEdge.value,
@@ -191,9 +247,15 @@ watch([previewSignature, readyToImport], () => {
   if (previewTimer) clearTimeout(previewTimer)
   previewError.value = ''
   if (!text.value.trim() || !readyToImport.value) return
-  previewTimer = window.setTimeout(() => { void runPreview() }, 450)
+  previewTimer = window.setTimeout(() => { void runPreview() }, 350)
+}, { immediate: true })
+watch(previewSignature, persistImport)
+onMounted(() => window.addEventListener('pagehide', persistImport))
+onUnmounted(() => {
+  window.removeEventListener('pagehide', persistImport)
+  if (previewTimer) clearTimeout(previewTimer)
+  persistImport()
 })
-onUnmounted(() => { if (previewTimer) clearTimeout(previewTimer) })
 
 async function doImport(dryRun = false, start = false) {
   if (busy.value || !readyToImport.value) return
@@ -202,7 +264,7 @@ async function doImport(dryRun = false, start = false) {
   if (!body.text.trim()) { say('先粘贴提示词'); return }
   busy.value = true
   try {
-    if (body.cfg !== undefined || body.secondPass !== null || body.nativeEdge !== null
+    if (body.cfg !== undefined || body.steps !== undefined || body.secondPass !== null || body.nativeEdge !== null
         || body.outputEdge !== null || body.ratioMode !== 'source' || body.negAll.trim() || body.loraPresetIds.length) {
       const schema = await fetch('/openapi.json', { cache: 'no-store' })
       if (!schema.ok) throw new Error('无法确认批量导入设置是否受支持')
@@ -215,6 +277,10 @@ async function doImport(dryRun = false, start = false) {
       if (!fields?.cfg || !fields?.outputEdge || !fields?.negAll
           || (body.outputEdge !== null && !outputChoices?.includes(body.outputEdge))) {
         say('当前 Studio 后端尚未加载新版导入设置，请重启 Studio 后再导入。')
+        return
+      }
+      if (body.steps !== undefined && !fields?.steps) {
+        say('当前 Studio 后端尚未加载导入步数设置，请重启 Studio 后再导入，或清空步数沿用批次。')
         return
       }
     }
@@ -245,19 +311,23 @@ async function doImport(dryRun = false, start = false) {
     last.value = r
     const dup = r.duplicate || 0
     duplicates.value = r.duplicates || []
-    const dupHint = dup
-      ? `（${dup} 条内容与已有条目完全相同，已跳过；要全部保留请勾选「保留重复」再导入）`
-      : ''
+    if (!r.added) {
+      preview.value = previewFrom(signature, { ...r, wouldAdd: 0 })
+      say(dup ? '没有新增任务。勾选「保留重复」可再次导入' : '没有识别到有效条目，请检查输入')
+      return
+    }
+    const dupHint = dup ? `（${body.onDuplicate === 'keep' ? '保留' : '跳过'}重复 ${dup} 条）` : ''
     const started = start && r.ok && !r.error && r.added > 0
     const startHint = start && !started && r.added > 0
       ? `；任务已导入，但未开始：${r.error || '队列未接受'}`
       : started ? '；已开始生成' : ''
     sayAction(`导入 ${r.added} 条，识别 ${r.total} 条` + dupHint + startHint,
         '查看这批任务', () => openBatchTasks(targetId, 'pending'))
-    const b2 = await api.boot(); S.batches = b2.batches
-    await refresh()
-    S.drawer = ''
     text.value = ''
+    persistImport()
+    S.drawer = ''
+    void api.boot().then(data => { S.batches = data.batches }).catch(() => say('导入已完成，批次统计刷新失败'))
+    void refresh()
   } catch (e: any) {
     say('导入失败：' + e.message)
   } finally {
@@ -272,27 +342,31 @@ async function pickFile(e: Event) {
 </script>
 
 <template>
-  <div class="mask" @click.self="S.drawer = ''">
+  <div class="mask" @click.self="closeImport">
     <div ref="panelEl" class="drawer" role="dialog" aria-modal="true" aria-labelledby="studio-import-title" tabindex="-1">
       <header>
         <b id="studio-import-title">导入提示词</b>
         <span class="mono" v-if="last">{{ last.added }} 新增 / {{ last.duplicate }} 重复 / {{ last.total }} 识别</span>
         <div class="grow"></div>
-        <label class="file">选择文件<input type="file" accept=".txt,.md,.csv,.json" @change="pickFile" /></label>
-        <button class="ghost" @click="S.drawer = ''"><Icon n="x" /></button>
+        <span v-if="draftWarning" role="alert">{{ draftWarning }}</span>
+        <span v-else-if="text.trim()" class="hint">已暂存到当前标签页</span>
+        <button v-if="text.trim()" class="ghost tiny" :disabled="busy" @click="text = ''">清空内容</button>
+        <label class="file">选择文件<input type="file" :disabled="busy" accept=".txt,.md,.csv,.json" @change="pickFile" /></label>
+        <button class="ghost" aria-label="关闭导入" :disabled="busy || presetSaving" @click="closeImport"><Icon n="x" /></button>
       </header>
-      <div class="drawer-body">
+      <div class="import-grid" :inert="busy">
+      <div class="drawer-body scroll">
         <p class="target" aria-live="polite">
           <template v-if="targetName">导入目标 <strong>{{ targetName }}</strong><span v-if="!targetAvailable">（批次已删除）</span></template>
           <template v-else>请先选择用于创作的批次，再打开导入。</template>
         </p>
-        <textarea v-model="text" class="mono" rows="14"
-                  placeholder="粘贴 GPT 生成的结构化提示词；支持 001 · 名字 / 正向提示词 / 反向提示词 / 建议比例，也支持 markdown 与中英标签"></textarea>
+        <textarea v-model="text" class="mono" rows="14" autofocus aria-label="待导入提示词"
+                  placeholder="粘贴提示词，或选择文件。支持编号、Markdown 标题和中英文字段。&#10;&#10;## A01｜海岸&#10;Morning light on the coast&#10;&#10;## A02｜山林&#10;A misty mountain forest"></textarea>
         <div class="parsebar" aria-live="polite">
           <span v-if="previewing" class="dim">正在解析…</span>
           <template v-else-if="currentPreview">
             <span>有效 <b>{{ currentPreview.prompts }}</b> 条</span>
-            <span v-if="currentPreview.duplicate">重复 <b>{{ currentPreview.duplicate }}</b> 条已跳过</span>
+            <span v-if="currentPreview.duplicate">{{ keepDup ? '保留' : '跳过' }}重复 <b>{{ currentPreview.duplicate }}</b> 条</span>
             <span>预计 <b>{{ currentPreview.tasks }}</b> 张</span>
             <span v-if="currentPreview.mismatch" class="warn">分隔符数量与条数不一致，导入前会再确认</span>
           </template>
@@ -300,35 +374,52 @@ async function pickFile(e: Event) {
           <span v-else class="dim">{{ text.trim() ? '修改后自动解析' : '输入或选择文件后自动解析' }}</span>
         </div>
         <div v-if="currentPreview" class="parse-list">
-          <div v-for="(p, i) in currentPreview.preview.slice(0, 5)" :key="i" class="parse-row">
+          <div class="hint">解析预览 · 显示 {{ currentPreview.preview.length }} / {{ currentPreview.prompts }} 条</div>
+          <div v-for="(p, i) in currentPreview.preview" :key="i" class="parse-row" :title="`${p.name} · ${p.prompt}`">
             <b class="mono">{{ String(i + 1).padStart(3, '0') }}</b>
             <span class="pname">{{ p.name }}</span>
             <span class="mono dim">{{ p.ratio }}</span>
             <span class="ptext">{{ p.prompt }}</span>
           </div>
           <details v-if="currentPreview.duplicates.length" class="dupbox">
-            <summary>重复项 {{ currentPreview.duplicate }} 条（按当前设置会跳过）</summary>
+            <summary>重复项 {{ currentPreview.duplicate }} 条（{{ keepDup ? '保留' : '跳过' }}）</summary>
             <div v-for="(d, i) in currentPreview.duplicates.slice(0, 8)" :key="i" class="parse-row">
-              <b class="mono">#{{ d.task }}</b><span class="pname">{{ d.name }}</span><span class="ptext">{{ d.prompt }}</span>
+              <b class="mono">{{ d.task ? '#' + d.task : '本次' }}</b><span class="pname" :title="d.name">{{ d.name }}</span><span class="ptext">{{ d.prompt }}</span>
             </div>
           </details>
         </div>
-        <div class="opts">
+        <details class="rewrite" :open="!!(saved.prefix || saved.suffix || saved.replaceFrom)">
+          <summary>前后缀与查找替换</summary>
+          <div class="rewrite-fields">
           <div><label class="lbl">统一前缀</label><input v-model="pre" placeholder="masterpiece, very aesthetic" /></div>
           <div><label class="lbl">统一后缀</label><input v-model="postSuffix" placeholder="best quality" /></div>
           <div><label class="lbl">查找替换</label>
             <div class="row"><input v-model="rf" placeholder="原文" /><input v-model="rt" placeholder="替换为" /></div>
           </div>
-          <div><label class="lbl" for="import-multiplicity">{{ presetIds.length ? '每组张数' : '每条张数' }}</label>
+          </div>
+        </details>
+      </div>
+      <div class="configuration scroll">
+        <div class="opts">
+          <div class="qty"><label class="lbl" for="import-multiplicity">{{ presetIds.length ? '每组张数' : '每条张数' }}</label>
             <input id="import-multiplicity" v-model.number="multi" type="number" min="1" max="8" :aria-invalid="multiInvalid" />
           </div>
           <fieldset class="preset-field">
             <legend>LoRA 组预设</legend>
+            <div v-if="loraPresets.length" class="preset-tools">
+              <input v-model="presetQuery" type="search" aria-label="查找 LoRA 预设" placeholder="组名或 LoRA 名称" />
+              <button class="ghost tiny" :aria-pressed="onlyPicked" @click="onlyPicked = !onlyPicked">仅已选</button>
+              <button class="ghost tiny" :disabled="presetSaving || !!activePreset || !visiblePresets.length" @click="presetIds = [...new Set([...presetIds, ...visiblePresets.map(p => p.id)])]">{{ presetQuery || onlyPicked ? '全选结果' : '全选预设' }}</button>
+              <button class="ghost tiny" :disabled="!presetIds.length || presetSaving || !!activePreset" @click="presetIds = []">清空勾选</button>
+              <span class="hint">{{ presetIds.length ? `已选 ${presetIds.length} 组` : '沿用批次设置' }} · 每条提示词 {{ variantsPerPrompt }} 张</span>
+            </div>
+            <p v-for="pair in equalGroups" :key="pair" class="hint missing-presets">{{ pair }} 配置相同，{{ keepDup ? '已选择保留重复' : '默认只导入一组' }}</p>
             <span v-if="presetLoading" class="hint">正在读取预设…</span>
             <span v-else-if="presetError" class="hint">{{ presetError }} <button type="button" class="ghost tiny" @click="loadPresets">重试</button></span>
             <span v-else-if="!loraPresets.length" class="hint">暂无组预设，沿用批次 LoRA 设置</span>
             <div v-else class="preset-options">
-              <article v-for="preset in loraPresets" :key="preset.id" class="preset-option" :aria-label="preset.name"
+              <div v-if="!visiblePresets.length" class="hint">没有匹配的预设 <button class="ghost tiny" @click="presetQuery = ''; onlyPicked = false">查看全部</button></div>
+              <article v-for="preset in visiblePresets" :key="preset.id" class="preset-option" :aria-label="preset.name"
                        :class="{ selected: presetIds.includes(preset.id) }">
               <label class="preset-head">
                 <span class="preset-cover" aria-hidden="true">
@@ -350,7 +441,6 @@ async function pickFile(e: Event) {
               <LoraPresetMembers :key="activePreset.id" :preset="activePreset" editing
                                  @saved="onPresetSaved" @cancel="editingPresetId = undefined" @saving="presetSaving = $event" />
             </div>
-            <small v-if="loraPresets.length" class="hint">{{ presetIds.length ? `已选 ${presetIds.length} 组 · 每条提示词 ${variantsPerPrompt} 张` : '可多选，每条提示词套用所选的每一组；未选时沿用批次 LoRA 设置' }}</small>
             <small v-if="missingPresets" class="hint missing-presets" role="status">上次选择的 {{ missingPresets }} 组已不在预设列表，请核对本次勾选。</small>
           </fieldset>
           <div>
@@ -400,19 +490,33 @@ async function pickFile(e: Event) {
                       @click="quickDirect(standardOutputEdge)">{{ standardOutputEdge }} 直出</button>
             </div>
           </div>
+          <div>
+            <label class="lbl" for="import-steps">采样步数（仅本次导入）</label>
+            <input id="import-steps" v-model.number="steps" type="number" min="1" max="80" step="1" :disabled="stepsSupported === false"
+                   placeholder="留空沿用批次设置" aria-describedby="import-steps-hint" :aria-invalid="stepsInvalid" />
+            <small id="import-steps-hint" class="hint cfg-hint" :class="{ warn: stepsInvalid || stepsSupported === false }" role="status">
+              <template v-if="stepsSupported === false">
+                当前服务仅支持批次步数（{{ effectiveSteps }} 步）。待队列结束后重启 Studio 即可自定义。
+                <button v-if="steps !== ''" class="tiny" type="button" @click="steps = ''">沿用批次</button>
+              </template>
+              <template v-else>{{ stepsInvalid ? '请输入 1–80 的整数' : `主采样步数，当前批次为 ${effectiveSteps} 步，二段步数不变` }}</template>
+            </small>
+          </div>
           <div style="grid-column:1/-1"><label class="lbl">通用反向提示词</label>
             <textarea v-model="negAll" rows="2" placeholder="这批里没写反向的条目都用它（留空则用系统默认）"></textarea>
           </div>
-          <label class="keepdup"><input v-model="keepDup" type="checkbox" /> 保留重复条目（源文件里有相同内容也全部导入）</label>
+          <label class="keepdup"><input v-model="keepDup" type="checkbox" /> 保留重复条目及相同配置组</label>
         </div>
       </div>
+      </div>
       <footer>
-        <span v-if="previewing" class="mono dim" role="status">正在解析…</span>
+        <button v-if="stepsSupported === false && steps !== ''" type="button" class="ghost tiny" @click="steps = ''">当前版本不支持自定义步数，点击沿用批次</button>
+        <span v-else-if="previewing" class="mono dim" role="status">正在解析…</span>
         <span v-else-if="currentPreview" class="mono" role="status">
-          {{ currentPreview.prompts }} 条提示词 · 新增 {{ currentPreview.tasks }} 张<template v-if="currentPreview.duplicate"> · 跳过重复 {{ currentPreview.duplicate }} 条</template>
+          {{ currentPreview.prompts }} 条 × 每条 {{ variantsPerPrompt }} 张<template v-if="currentPreview.duplicate"> · {{ keepDup ? '保留' : '跳过' }}重复 {{ currentPreview.duplicate }} 条</template> · 预计新增 {{ currentPreview.tasks }} 张
         </span>
         <div class="grow"></div>
-        <button class="ghost" @click="S.drawer = ''">取消</button>
+        <button class="ghost" :disabled="busy || presetSaving" @click="closeImport">{{ activePreset ? '退出编辑' : '关闭' }}</button>
         <button class="ghost" :disabled="busy || previewing || !readyToImport || !text.trim()" @click="runPreview">重新解析</button>
         <button class="ghost" :disabled="busy || !readyToImport || !text.trim()" @click="doImport(false, false)">加入队列</button>
         <button class="primary" :disabled="busy || !readyToImport || !text.trim()" @click="doImport(false, true)">{{ busy ? '处理中…' : '加入并开始' }}</button>
@@ -456,6 +560,11 @@ textarea{margin:12px 14px;width:auto;resize:vertical;line-height:1.5;font-size:v
 .preset-copy strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--fs-12);font-weight:600}
 .preset-head{display:flex;align-items:center;gap:8px;min-width:0;cursor:pointer}
 .preset-head input{flex:none;margin:0}
+.preset-tools{display:flex;align-items:center;flex-wrap:wrap;gap:4px;margin-bottom:6px}
+.preset-tools input{min-width:115px;flex:1 1 148px}
+.preset-tools button[aria-pressed=true]{background:var(--bg-selected);color:var(--text-primary)}
+.preset-tools .hint{white-space:nowrap}
+.preset-tools .hint{margin-left:auto;color:var(--text-secondary)}
 .preset-edit{justify-self:start}
 .preset-editor{display:grid;gap:var(--sp2);padding:var(--sp2);margin-block:var(--sp2);border-top:1px solid var(--border-default)}
 .preset-editor p{margin:0}
@@ -481,4 +590,31 @@ footer{display:flex;align-items:center;gap:10px;padding:10px 14px;border-top:1px
 .quick button.on{background:var(--bg-selected);color:var(--text-primary)}
 .keepdup{grid-column:1/-1;display:flex;align-items:center;gap:6px;font-size:var(--fs-11-5);color:var(--text-secondary)}
 .opts textarea{margin:4px 0 0;width:100%;resize:vertical;font-size:var(--fs-12)}
+.drawer{width:min(1400px,95vw);height:min(900px,91vh);max-height:94vh}
+.drawer header b{font-size:var(--fs-section)}
+.import-grid{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1fr) minmax(570px,52%)}
+.drawer-body,.configuration{min-height:0;min-width:0;overscroll-behavior:contain;scrollbar-gutter:stable}
+.drawer-body{background:var(--bg-app);border-right:1px solid var(--border-subtle);padding-block:var(--sp2)}
+.drawer .drawer-body>textarea{flex:1 0 152px;resize:none;font-size:var(--fs-13);line-height:1.65;padding:var(--sp3);margin:var(--sp3) var(--studio-gutter)}
+.drawer .parse-list{max-height:26vh;margin-top:var(--sp2);padding:var(--sp2);border:0;background:transparent}
+.parse-list .parse-row{grid-template-columns:40px minmax(70px,30%) 48px minmax(0,1fr);min-height:30px}
+.rewrite{padding:var(--sp2) var(--studio-gutter);color:var(--text-secondary);font-size:var(--fs-card)}
+.rewrite summary{cursor:pointer;padding-block:var(--sp1)}
+.rewrite-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp2)}
+.rewrite-fields>div:last-child{grid-column:1/-1}
+.configuration .opts{grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp3);padding:var(--sp4)}
+.configuration .opts>div{min-width:0}
+.configuration .qty{display:flex;align-items:center;gap:var(--sp3)}
+.qty label{margin:0;white-space:nowrap}.qty input{max-width:90px}
+.configuration .keepdup{grid-column:2;grid-row:1;font-size:var(--fs-hint);color:var(--text-secondary)}
+.opts .preset-field{order:1;padding:var(--sp2) 0 0;border:0;border-top:1px solid var(--border-default);border-radius:0}
+.preset-field legend{padding:0 var(--sp3) 0 0;font-weight:600;color:var(--text-primary)}
+.opts .preset-options{max-height:none;overflow:visible;grid-template-columns:repeat(2,minmax(0,1fr))}
+.preset-options .preset-option{background:var(--bg-app);padding:var(--sp2)}
+.preset-options .preset-option.selected{background:var(--bg-elevated);border-color:var(--border-selected)}
+.drawer footer{background:var(--bg-elevated);flex-wrap:wrap;gap:var(--sp2)}
+.drawer footer .mono{font:500 var(--fs-card) var(--sans);color:var(--text-primary)}
+.drawer footer button{flex:none}
+@media(max-width:1100px){.import-grid{grid-template-columns:minmax(0,1fr) 55%}.opts .preset-options{grid-template-columns:1fr}.quick{flex-wrap:wrap}}
+@media(max-width:840px){.import-grid{display:block;overflow:auto}.drawer-body,.configuration{overflow:visible}.drawer-body{min-height:320px}}
 </style>

@@ -2,7 +2,7 @@
 // 左侧创作输入区：只负责提示词与创作工具的输入、编辑和草稿保护。
 // 参数与生成按钮在右侧参数区（唯一入口），这里不再重复。
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { S, say, selectBatch } from '../stores/useApp'
+import { S, say } from '../stores/useApp'
 import { D, requestFill, canRedo, canUndo, clearDraft, confirmFill, redo, undo } from '../stores/useDraft'
 import { api } from '../api'
 import { useDialogFocus } from '../stores/useDialog'
@@ -228,14 +228,11 @@ defineExpose({ focusPrompt })
 <template>
   <section class="comp" aria-label="创作输入区">
     <header class="batchrow">
-      <select class="batchsel" :value="S.batch" aria-label="生成目标批次" title="生成目标批次（在作品画廊管理批次）"
-              @change="selectBatch(+($event.target as HTMLSelectElement).value)">
-        <option v-if="!S.batch" :value="0" disabled>未选择批次</option>
-        <option v-for="b in S.batches.filter(b => !b.archived || b.id === S.batch)" :key="b.id" :value="b.id">{{ b.name }}</option>
-      </select>
-      <span class="draft-state mono" :title="'草稿自动保存在本批次'">草稿 {{ savedAtText }} 已存</span>
+      <b>提示词编辑</b><div class="grow"></div>
+      <span class="draft-state mono" role="status" :title="D.storageError || '草稿自动保存在本批次'">{{ D.storageError ? '未能保存' : D.dirty ? '编辑中' : D.savedAt ? `已存 ${savedAtText}` : '新草稿' }}</span>
     </header>
 
+    <div v-if="D.storageError" class="confirm" role="alert">{{ D.storageError }}</div>
     <div v-if="D.pendingFill" class="confirm" role="alert">
       <div class="confirm-msg">
         载入{{ D.pendingFill.label ? `「${D.pendingFill.label}」` : '新内容' }}会替换当前草稿（{{ D.prompt.length }} 字）
@@ -267,7 +264,7 @@ defineExpose({ focusPrompt })
         <button class="ghost tiny" @click="clearDraft">清空</button>
         <button class="ghost tiny" title="全屏长文本编辑" @click="openLongEditor">长文本</button>
       </div>
-      <textarea ref="positiveField" v-model="D.prompt" class="ta pos" aria-label="正向提示词"
+      <textarea ref="positiveField" v-model="D.prompt" :readonly="D.loadingFill" class="ta pos" aria-label="正向提示词" aria-keyshortcuts="Control+Enter Control+Shift+Enter"
                 placeholder="输入正向提示词（支持长篇英文自然语言；{红|蓝} 随机、__通配符__、(word:1.2) 权重）"
                 title="支持 {红|蓝} 随机、__通配符__（data/wildcards/*.txt）；权重 (word:1.2) 原样传给 ComfyUI"></textarea>
 
@@ -416,4 +413,16 @@ defineExpose({ focusPrompt })
 .dim{color:var(--text-group);font-size:var(--fs-10-5)}
 .tiny{padding:0 6px;font-size:var(--fs-10-5);line-height:18px;background:transparent;border-color:var(--border-subtle);box-shadow:none}
 .tiny.on{background:var(--bg-selected);color:var(--text-primary)}
+.batchrow{min-height:calc(43px * var(--ui-scale));background:var(--bg-surface);box-shadow:var(--highlight-top)}
+.batchrow b{font-size:var(--fs-13);font-weight:600}
+.comp .promptwrap{gap:var(--sp2);padding-block:var(--sp3)}
+.ph{gap:var(--sp1)}
+.prompttools{order:1;justify-content:space-between;gap:2px}
+.prompttools button{padding-inline:4px;font-size:var(--fs-hint)}
+.neghead,.ta.neg{order:2}
+.comp textarea.ta{border-color:var(--border-subtle);background:var(--bg-input);padding:var(--sp3);line-height:1.7}
+.comp textarea.ta:focus{border-color:var(--border-selected);box-shadow:none}
+.createtools button{border:1px solid var(--border-default);font-size:var(--fs-card)}
+.comp .promptwrap .pos{flex-basis:180px;max-height:none}
+.comp .promptwrap .pos[style*="height"]{flex-basis:auto}
 </style>

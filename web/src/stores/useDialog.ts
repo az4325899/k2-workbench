@@ -8,7 +8,8 @@ export function useDialogFocus(open: Ref<boolean>, panel: Ref<HTMLElement | unde
   let active = false
 
   function onKey(event: KeyboardEvent) {
-    if (!active) return
+    if (!active || event.isComposing || event.defaultPrevented) return
+    if (event.key === 'Escape' && (event.target as HTMLElement)?.closest?.('.track input.num')) return
     if (event.key === 'Escape') {
       event.stopPropagation()
       close()

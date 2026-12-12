@@ -1,13 +1,12 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import Icon from '../components/Icon.vue'
-import { S, refresh, say } from '../stores/useApp'
+import { S, refresh, say, queueSummary, selectBatch } from '../stores/useApp'
 import { api } from '../api'
-defineEmits<{ (e: 'import'): void }>()
+defineEmits<{ (e: 'import'): void; (e: 'commands'): void }>()
 const online = computed(() => !S.stateError && !!(S.stat.comfy ?? S.comfy))
 const busy = computed(() => ['running', 'paused', 'stopping', 'draining'].includes(S.stat.mode))
-const pct = computed(() => S.stat.total
-  ? Math.round(((S.stat.done || 0) + (S.stat.fail || 0)) / S.stat.total * 100) : 0)
+const pct = computed(() => queueSummary.value.percent)
 
 /* 一键启动本机 ComfyUI：已在运行则直接返回；启动后轮询到就绪 */
 const launching = ref(false)
@@ -49,16 +48,22 @@ async function startComfy() {
   <header class="top">
     <div class="brand">KREA<span>STUDIO</span></div>
     <div class="sep"></div>
-    <div class="proj">{{ S.batches.find(b => b.id === S.batch)?.name || '未选择批次' }}</div>
+    <span class="batch-label">生成批次</span>
+    <select class="proj" :disabled="!S.ready" :value="S.batch" aria-label="生成目标批次" title="切换生成目标，不更改已提交任务"
+            @change="selectBatch(Number(($event.target as HTMLSelectElement).value))">
+      <option v-if="!S.batch" disabled value="0">未选择批次</option>
+      <option v-for="b in S.batches.filter(b => !b.archived || b.id === S.batch)" :key="b.id" :value="b.id">{{ b.name }}</option>
+    </select>
     <div class="grow"></div>
+    <button class="command" aria-label="搜索命令或批次" :disabled="!S.ready" @click="$emit('commands')"><Icon n="search" :s="15"/>命令与批次 <kbd>Ctrl K</kbd></button>
     <!-- 全局生成进度 / 队列状态：任何页面都能看到 -->
     <button class="prog" :class="{ live: busy }" title="打开任务中心" @click="S.ws = 'queue'">
       <i></i>
       <span v-if="S.stateError || S.bootError">状态不可用</span>
       <span v-else-if="!S.ready">连接中…</span>
-      <span v-else-if="busy">{{ S.stat.mode === 'paused' ? '已暂停' : ['stopping', 'draining'].includes(S.stat.mode) ? '收尾中' : '生成中' }} {{ S.stat.done }}/{{ S.stat.total }}</span>
+      <span v-else-if="busy">{{ S.stat.mode === 'paused' ? '已暂停' : ['stopping', 'draining'].includes(S.stat.mode) ? '收尾中' : '生成中' }} {{ queueSummary.done }}/{{ queueSummary.total }}</span>
       <span v-else>空闲</span>
-      <span v-if="!S.stateError && S.stat.total" class="bar"><b :style="{ width: pct + '%' }"></b></span>
+      <span v-if="!S.stateError && queueSummary.total" class="bar"><b :style="{ width: pct + '%' }"></b></span>
     </button>
     <button v-if="!online" class="status start" :class="{ busy: launching }" :disabled="launching || !S.ready || !!S.stateError"
             title="在本机后台启动 ComfyUI（不会重启已有实例）" @click="startComfy">
@@ -99,4 +104,16 @@ async function startComfy() {
 .prog .bar{width:60px;height:4px;background:color-mix(in srgb, var(--text-primary) 14%, transparent);border-radius:2px;overflow:hidden}
 .prog .bar b{display:block;height:100%;background:color-mix(in srgb, var(--text-primary) 40%, transparent);transition:width .3s}
 .prog.live .bar b{background:var(--accent)}
+.top{min-width:0;gap:var(--sp2);white-space:nowrap;background:var(--bg-app);box-shadow:var(--highlight-top)}
+.brand{padding-inline:6px 12px;letter-spacing:.08em}
+.batch-label{font-size:var(--fs-hint);color:var(--text-group)}
+.top .proj{width:clamp(124px,15vw,300px);min-width:80px;background-color:var(--bg-surface);font-size:var(--fs-card);color:var(--text-primary)}
+.command{color:var(--text-secondary);font-size:var(--fs-card);gap:var(--sp2);background:var(--bg-surface);height:var(--ctl-h-sm);margin-right:var(--sp2)}
+kbd{font:var(--fs-hint) var(--mono);color:var(--text-group)}
+.prog:not(.live) .bar{display:none}
+.status.ok i,.prog.live i,.prog.live .bar b{background:var(--btn-primary-bg)}
+.status.start{border-color:var(--border-default)}
+.status.start:not(.busy) i{background:var(--warning)}
+@media(max-width:1450px){.batch-label,.command kbd,.status.mono,.prog .bar{display:none}.brand{padding:0}}
+@media(max-width:1030px){.command,.sep,.top .status.ok{display:none}}
 </style>

@@ -2,30 +2,12 @@
 // 底部状态栏：全局唯一的队列控制台，明确区分「暂停派发 / 停止派发 / 中断当前任务」。
 import { computed, ref, watch } from 'vue'
 import Icon from '../components/Icon.vue'
-import { S, pullState, say, openBatchTasks } from '../stores/useApp'
+import { S, pullState, say, openBatchTasks, queueSummary as scope } from '../stores/useApp'
 import { api } from '../api'
 import { P } from '../stores/useProgress'
 
-/** 正在生成的是另一个批次时，底部计数切到那个批次，避免显示已完成批次的 100% */
-const cross = computed(() => {
-  const id = Number((S.stat as any).run_batch || 0)
-  const counts = (S.stat as any).run_counts
-  if (!id || id === S.batch || !counts) return null
-  const n = (k: string) => Number(counts[k] || 0)
-  const done = n('completed')
-  const fail = n('failed') + n('interrupted')
-  const pending = n('pending') + n('draft')
-  const running = n('running') + n('submitted') + n('saving') + n('submitting')
-  return { id, done, fail, pending, running, total: done + fail + pending + running }
-})
-const scope = computed(() => cross.value
-  ? { done: cross.value.done, fail: cross.value.fail, pending: cross.value.pending, running: cross.value.running, total: cross.value.total }
-  : { done: S.stat.done || 0, fail: S.stat.fail || 0, pending: S.stat.pending || 0,
-      running: S.stat.running || 0, total: S.stat.total || 0 })
-const pct = computed(() => {
-  const t = scope.value.total || 0
-  return t ? Math.round((scope.value.done + scope.value.fail) / t * 100) : 0
-})
+const cross = computed(() => scope.value.id !== S.batch ? scope.value : null)
+const pct = computed(() => scope.value.percent)
 const mode = computed(() => String(S.stat.mode || 'idle'))
 const modeTxt = computed(() => ({ idle: '空闲', running: '运行中', paused: '已暂停', stopping: '收尾中', draining: '收尾中' } as Record<string, string>)[mode.value] || '—')
 const lastUpdate = computed(() => S.stateUpdatedAt ? new Date(S.stateUpdatedAt).toLocaleTimeString('zh-CN', { hour12: false }) : '')
@@ -109,10 +91,11 @@ async function control(kind: 'pause' | 'resume' | 'stop' | 'interrupt') {
     <span class="k">等待 <b>{{ scope.pending }}</b></span>
     <span class="k">运行 <b>{{ scope.running }}</b></span>
     <span class="k">失败 <b>{{ scope.fail }}</b></span>
+    <button v-if="scope.issues" class="ghost tiny" @click="openBatchTasks(scope.id, 'issues')">待处理 {{ scope.issues }}</button>
     <span class="k mono dim">用时 {{ cross ? '—' : fmt(S.stat.elapsed) }}</span>
     <span class="k mono dim">剩余 {{ !cross && S.stat.eta ? fmt(S.stat.eta) : '—' }}</span>
     <div class="grow"></div>
-    <div class="ctl" role="group" aria-label="队列控制">
+    <div v-if="live" class="ctl" role="group" aria-label="队列控制">
       <button v-if="mode === 'running'" class="ghost" :disabled="busy || !!S.stateError"
               title="暂停派发：当前这张跑完并保存，之后不再派发" @click="control('pause')">
         <Icon n="pause" :s="13" />暂停派发
@@ -152,4 +135,12 @@ async function control(kind: 'pause' | 'resume' | 'stop' | 'interrupt') {
 .danger{color:var(--danger)}
 .grow{flex:1}
 .dim{color:var(--text-group);font-weight:400}
+.foot .bar.live i{background:var(--btn-primary-bg)}
+.foot .ctl{border-left:1px solid var(--border-default);padding-left:var(--sp2)}
+.foot .k.now{max-width:30vw;display:flex;align-items:center;gap:var(--sp1)}
+.foot .k.now b{min-width:0;white-space:nowrap;flex:1}
+.foot .k.now .dim{font-size:var(--fs-hint);max-width:45%;overflow:hidden;text-overflow:ellipsis}
+.foot .state-error{min-width:0;text-overflow:ellipsis;overflow:hidden}
+@media(max-width:1500px){.foot{gap:var(--sp2)}.foot .bar{width:84px}.foot .k.mono.dim{display:none}.foot button{padding-inline:6px}.foot .k.now{max-width:18vw}}
+@media(max-width:1400px){.foot .k.now .dim{display:none}.foot .k.now b{font-size:var(--fs-card)}.foot .k.now{min-width:95px}.foot .bar{width:64px}}
 </style>

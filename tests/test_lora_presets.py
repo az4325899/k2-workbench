@@ -150,6 +150,46 @@ def test_import_returns_ids_and_can_start(env, monkeypatch):
     assert len(db.q("SELECT id FROM tasks WHERE batch_id=?", (bid,))) == 2
 
 
+def test_import_compares_weighted_members_not_names(env):
+    client, db, bid = env
+    a = {"name": "a.safetensors", "weight": .5, "clipWeight": 0}
+    b = {"name": "b.safetensors", "weight": .7, "clipWeight": -.2}
+    groups = [{"id": i, "name": str(i), "items": items} for i, items in enumerate(
+        ([a, b], [a, b], [b, a], [a, {**b, 'clipWeight': 0}]), 1)]
+    db.set_settings({"loraPresets": groups})
+    data = {"batch": bid, "text": "Mountains at dusk", "loraPresetIds": [1, 2, 3, 4]}
+    preview = client.post('/api/import', json={**data, 'dryRun': True}).json()
+    assert (preview['wouldAdd'], preview['duplicate']) == (3, 1)
+    assert client.post('/api/import', json=data).json()['added'] == 3
+    assert client.post('/api/import', json=data).json()['added'] == 0
+    groups[0]['items'] = [{**a, 'weight': .55}, b]
+    db.set_settings({"loraPresets": groups})
+    assert client.post('/api/import', json=data).json()['added'] == 1
+    assert client.post('/api/import', json={**data, 'onDuplicate': 'keep'}).json()['added'] == 4
+
+
+def test_reuse_respects_empty_actual_loras_and_direct_size(env):
+    client, db, bid = env
+    snapshot = json.dumps({'loras': [], 'loraFixed': [{'name': 'stale'}], 'upMode': 'direct'})
+    image = db.x('INSERT INTO images(task_id,batch_id,path,w,h,seed,loras,prompt,snapshot,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                 (1, bid, 'test.png', 64, 96, 1, '[]', 'p', snapshot, 1))
+    patch = client.post('/api/image/reuse', json={'batch': bid, 'id': image}).json()['applied']
+    assert patch['loraFixed'] == [] and patch['loraMode'] == 'none' and patch['upMode'] == 'direct'
+
+
+def test_import_steps_override_only_this_import(env):
+    client, db, bid = env
+    base = {"batch": bid, "text": "Snowy mountains"}
+    tasks = client.post("/api/import", json={**base, "steps": 20}).json()["tasks"]
+    row = db.q("SELECT overrides FROM tasks WHERE id=?", (tasks[0],), one=True)
+    assert json.loads(row["overrides"])["steps"] == 20
+    assert core.effective_settings(bid, row)["steps"] == 20
+    plain = client.post("/api/import", json={**base, "text": "Another scene"}).json()["tasks"]
+    assert json.loads(db.q("SELECT overrides FROM tasks WHERE id=?", (plain[0],), one=True)["overrides"] or "{}").get("steps") is None
+    assert client.post("/api/import", json={**base, "steps": 0}).status_code == 422
+    assert client.post("/api/import", json={**base, "steps": 81}).status_code == 422
+
+
 def test_preset_rejects_empty(env):
     client, _, _ = env
     r = client.post("/api/lora/presets", json={"name": "空组", "items": []})
