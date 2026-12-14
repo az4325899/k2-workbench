@@ -114,7 +114,7 @@ def test_hires_workflow_latent_and_pixel():
 # ---------------------------------------------------------------- 接口
 def test_hires_endpoint_creates_task(env):
     client, db, tmp, bid, out = env
-    iid, _ = _seed_image(db, bid, out)
+    iid, src_path = _seed_image(db, bid, out)
     r = client.post(f"/api/images/{iid}/hires",
                     json={"scale": 1.35, "rounds": 1, "denoise": 0.45, "seedMode": "keep"})
     assert r.status_code == 200, r.text
@@ -131,6 +131,7 @@ def test_hires_endpoint_creates_task(env):
     assert snap["hires"]["seed"] == 4242 and snap["hires"]["denoise"] == 0.45
     assert snap["hires"]["sampler"] == "er_sde" and snap["hires"]["cfg"] == 1.3
     assert snap["derived_from_image"] == iid and snap["seed"] == 4242
+    assert snap["outDir"] == str(Path(src_path).parent)
     assert any(n["class_type"] == "LatentUpscale" for n in snap["workflow"].values())
     assert any(n["class_type"] == "KSampler" for n in snap["workflow"].values())
     # 同参数同 seed → 复用

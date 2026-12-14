@@ -39,7 +39,7 @@ from workflow_builder import (build_hires_workflow, build_inpaint_workflow, buil
                               hires_plan, inpaint_plan)
 from core import DB, SCH, notes, lora_lib, parse_prompts, now, jload, LORA_NOTES, SAMPLES
 
-APP_VERSION = "2.8.0"
+APP_VERSION = "2.8.1"
 app = FastAPI(title="Krea Studio", version=APP_VERSION)
 UPDATE_REPO = "az4325899/k2-workbench"
 # 标签库、作品列表等 JSON 体积变大后压缩返回，局域网/本机都能少传一半以上
@@ -3947,7 +3947,8 @@ def hires_image(image_id: int, r: HiresReq):
     snap.update(seed=seed, bw=width, bh=height, fw=plan["outW"], fh=plan["outH"],
                 stage2w=plan["outW"], stage2h=plan["outH"], outW=plan["outW"], outH=plan["outH"],
                 ratio=ratio, workflow=graph, frozen_at=now(), derived_from_image=im["id"],
-                steps=steps, denoise=denoise, up=1, upMode="direct", upPasses=1, hires=meta)
+                steps=steps, denoise=denoise, up=1, upMode="direct", upPasses=1, hires=meta,
+                outDir=os.path.dirname(path))   # 与源图同目录，方便对照打开
     cfg_hash = core.sha(json.dumps([im["id"], graph, digest], sort_keys=True))
     name = f"后置二采 · 作品{im['id']} · ×{plan['scale']}"[:100]
     source_info = {"origin": "hires", **meta}
