@@ -491,7 +491,7 @@ watch(() => S.batch, v => {
       <!-- 画布 -->
       <main class="center">
         <div class="tools" role="toolbar" aria-label="涂抹工具">
-          <button class="ghost tiny" :aria-pressed="tool === 'brush'" :class="{ on: tool === 'brush' }" title="画笔 (B)" @click="tool = 'brush'"><Icon n="edit" :s="14" />画笔</button>
+          <button class="ghost tiny" :aria-pressed="tool === 'brush'" :class="{ on: tool === 'brush' }" title="画笔 (B)" @click="tool = 'brush'"><Icon n="brush" :s="14" />画笔</button>
           <button class="ghost tiny" :aria-pressed="tool === 'eraser'" :class="{ on: tool === 'eraser' }" title="橡皮 (E)" @click="tool = 'eraser'">橡皮</button>
           <label class="bs"><span class="dim">笔刷</span>
             <input v-model.number="brushPx" type="range" min="8" max="300" step="2" aria-label="笔刷大小" />
@@ -511,7 +511,7 @@ watch(() => S.batch, v => {
 
         <div ref="stageEl" class="stage scroll" :class="{ panning: zoom > 1 }">
           <div v-if="!source" class="empty">
-            <Icon n="edit" :s="28" />
+            <Icon n="brush" :s="28" />
             <b>从左侧选一张作品开始重绘</b>
             <span class="hint">步骤：选图 → 涂抹要替换的区域 → 修改提示词 → 开始重绘</span>
           </div>

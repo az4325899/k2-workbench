@@ -7,7 +7,7 @@ import { S, say } from '../stores/useApp'
 const items = [
   { k: 'work', n: 'edit', t: '创作工作台', short: '创作' },
   { k: 'gallery', n: 'image', t: '作品画廊', short: '画廊' },
-  { k: 'repaint', n: 'edit', t: '图片重绘', short: '重绘' },
+  { k: 'repaint', n: 'brush', t: '图片重绘', short: '重绘' },
   { k: 'queue', n: 'queue', t: '任务中心', short: '任务' },
   { k: 'matrix', n: 'matrix', t: '风格实验室', short: '矩阵' },
   { k: 'lora', n: 'layers', t: '模型资源中心', short: '模型' },
