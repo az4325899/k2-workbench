@@ -35,7 +35,7 @@ import meta_reader
 from workflow_builder import build_refine_workflow
 from core import DB, SCH, notes, lora_lib, parse_prompts, now, jload, LORA_NOTES, SAMPLES
 
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.4.0"
 app = FastAPI(title="Krea Studio", version=APP_VERSION)
 UPDATE_REPO = "az4325899/k2-workbench"
 # 标签库、作品列表等 JSON 体积变大后压缩返回，局域网/本机都能少传一半以上
@@ -169,6 +169,34 @@ def _models_bundle() -> dict:
     return out
 
 
+def notes_with_covers() -> dict:
+    """备注优先；没设固定样图/没写自测效果的 LoRA 用资产里的作者样图与作者说明兜底。"""
+    raw = notes() or {}
+    covers = lib.lora_cover_map()
+    authored = lib.lora_author_notes()
+    asset_effects = lib.lora_effect_map()
+
+    def enrich(name: str, base: dict | None) -> dict:
+        entry = dict(base) if isinstance(base, dict) else {}
+        if not entry.get("img") and covers.get(name):
+            entry["img"] = covers[name]
+            entry["imgFrom"] = "author"
+        if not str(entry.get("effect") or "").strip():
+            if asset_effects.get(name):
+                entry["effect"] = asset_effects[name]
+                entry["effectFrom"] = "asset"
+            elif authored.get(name):
+                entry["effect"] = authored[name]
+                entry["effectFrom"] = "author"
+        return entry
+
+    merged = {name: enrich(name, note) for name, note in raw.items()}
+    for name in set(covers) | set(authored) | set(asset_effects):
+        if name not in merged:
+            merged[name] = enrich(name, None)
+    return merged
+
+
 @app.get("/api/bootstrap")
 def bootstrap():
     projs = DB.q("SELECT * FROM projects ORDER BY id")
@@ -179,7 +207,7 @@ def bootstrap():
     bundle = _models_bundle()
     lib = lora_lib()
     return {"projects": projs, "batches": bats, "settings": DB.get_settings(),
-            "notes": notes(), "lib": lib, "state": SCH.stats(),
+            "notes": notes_with_covers(), "lib": lib, "state": SCH.stats(),
             "models": {"unet": bundle["unet"], "clip": bundle["clip"], "vae": bundle["vae"]},
             "combos": DB.get_settings().get("loraCombos", []),
             "comfy": core.comfy_alive(), "comfy_down": core.comfy_down_reason()}
@@ -2510,7 +2538,7 @@ def full(id: int):
 
 @app.get("/api/lora/catalog")
 def lora_catalog():
-    return {"lib": lora_lib(), "notes": notes()}
+    return {"lib": lora_lib(), "notes": notes_with_covers()}
 
 
 @app.get("/api/lora_sample")
@@ -2541,7 +2569,7 @@ def lora_sample(f: str):
 
 @app.get("/api/lora_lib")
 def lora_lib_api():
-    return {"lib": lora_lib(), "notes": notes(), "files": sorted(os.listdir(core.LORA_DIR))
+    return {"lib": lora_lib(), "notes": notes_with_covers(), "files": sorted(os.listdir(core.LORA_DIR))
             if os.path.isdir(core.LORA_DIR) else []}
 
 

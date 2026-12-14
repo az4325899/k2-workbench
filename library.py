@@ -7,6 +7,7 @@
 - 资产身份以文件哈希为准；用户手写备注优先级高于远程资料
 """
 import hashlib
+import html
 import json
 import os
 import re
@@ -137,6 +138,90 @@ def asset_list(with_images: bool = True) -> list:
             d["images"] = [dict(x) for x in core.DB.q(
                 "SELECT * FROM asset_images WHERE asset_id=? ORDER BY is_cover DESC, sort, id", (r["id"],))]
         out.append(d)
+    return out
+
+
+def lora_cover_map() -> dict:
+    """LoRA 文件名 → 可直接请求的样图路径（相对 data/assets）。
+
+    只在用户没有固定样图时兜底：优先资产封面（用户指定或下载时的作者图），
+    其次作者样图，最后任意一张可用样图；返回前确认文件仍存在。
+    """
+    ensure_tables()
+    root = os.path.realpath(ASSET_DIR)
+    rows = core.DB.q("SELECT id, file, cover FROM assets WHERE COALESCE(file,'')<>''")
+    images = core.DB.q("SELECT asset_id, path, kind FROM asset_images "
+                       "ORDER BY is_cover DESC, sort, id")
+    grouped = {}
+    for image in images:
+        grouped.setdefault(image["asset_id"], []).append(image)
+    out = {}
+    for row in rows:
+        candidates = ([row["cover"]] if row.get("cover") else [])
+        candidates += [image["path"] for image in grouped.get(row["id"], [])]
+        for candidate in candidates:
+            if not candidate or not os.path.isfile(candidate):
+                continue
+            full = os.path.realpath(candidate)
+            if not full.startswith(root + os.sep):
+                continue
+            out[row["file"]] = os.path.relpath(full, root).replace("\\", "/")
+            break
+    return out
+
+
+_PROMO_LINE = re.compile(
+    r"(ko-?fi|patreon|afdian|ifdian|爱发电|请我喝|喝一杯咖啡|打赏|referral code|优惠码|"
+    r"affiliate|buzz for|关注我|点赞|收藏|转发|交流群|qq群|微信群|粉丝群|个人主页|"
+    r"付费款|隐藏款|限定款|商业授权|接单|"
+    r"fuel my passion|makes a difference|support me|buy me a coffee|donat|sponsor|subscribe|commission)", re.I)
+_AUTHOR_BREAK = re.compile(r"</(?:p|div|li|h[1-6]|pre|blockquote|tr|ul|ol)\s*>|<br\s*/?>", re.I)
+
+
+def author_note_text(raw: str, limit: int = 800) -> str:
+    """把作者原始简介（HTML）转成卡片可读的纯文本，去掉推广与纯链接行。"""
+    if not raw:
+        return ""
+    text = _AUTHOR_BREAK.sub("\n", str(raw))
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = html.unescape(text)
+    kept = []
+    for line in text.splitlines():
+        line = re.sub(r"\s+", " ", line).strip()
+        if not line or set(line) <= set("-—_=.*· "):
+            continue
+        if re.match(r"^(?:https?://|www\.|☕)", line, re.I):
+            continue
+        if _PROMO_LINE.search(line):
+            continue
+        kept.append(line)
+    if not kept:
+        kept = [re.sub(r"\s+", " ", line).strip() for line in text.splitlines()
+                if line and line.strip() and not re.match(r"^https?://", line.strip(), re.I)]
+        kept = [line for line in kept if line][:2]
+    joined = "\n".join(kept)
+    return joined[:limit].rstrip() + ("…" if len(joined) > limit else "")
+
+
+def lora_author_notes() -> dict:
+    """LoRA 文件名 → 清洗后的作者原始说明；没有说明的 LoRA 不出现。"""
+    ensure_tables()
+    out = {}
+    for row in core.DB.q("SELECT file, description FROM assets WHERE COALESCE(file,'')<>''"):
+        text = author_note_text(row.get("description") or "")
+        if text:
+            out[row["file"]] = text
+    return out
+
+
+def lora_effect_map() -> dict:
+    """资产里已写入的效果说明（用户在模型中心编辑的那份）。"""
+    ensure_tables()
+    out = {}
+    for row in core.DB.q("SELECT file, effect FROM assets WHERE COALESCE(file,'')<>''"):
+        text = str(row.get("effect") or "").strip()
+        if text:
+            out[row["file"]] = text
     return out
 
 

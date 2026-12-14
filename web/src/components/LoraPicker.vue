@@ -59,8 +59,9 @@ const catalog = computed(() => [...new Set([...S.lib, ...mounted.value])].map(na
   const title = String(note.zh || '').trim() || (name.split(/[\\/]/).pop() || name).replace(/\.(safetensors|pt|ckpt)$/i, '') || name
   const img = note.img ? `/api/lora_sample?f=${encodeURIComponent(note.img)}` : ''
   const effect = String(note.effect ?? '').trim()
+  const effectFrom = String(note.effectFrom ?? '')
   const keywords = [title, name, effect, note.trigger, note.tags].filter(Boolean).join(' ').toLowerCase()
-  return { name, title, img, effect, keywords, category: catOf(name) }
+  return { name, title, img, effect, effectFrom, keywords, category: catOf(name) }
 }))
 const cats = computed(() => ['全部', '已挂载', ...new Set(catalog.value.map(item => item.category)), presetCategory])
 const list = computed(() => {
@@ -257,7 +258,7 @@ async function removePreset(preset: LoraPreset) {
       </div>
       <div v-else ref="grid" class="grid scroll" :aria-busy="saving">
         <label v-for="item in list" :key="item.name" class="card" :class="{ on: mounted.has(item.name) }"
-               :title="[`${item.title} · ${item.name}`, item.effect].filter(Boolean).join('\n')">
+               :title="[`${item.title} · ${item.name}`, item.effect && (item.effectFrom === 'author' ? `作者说明（未写自测）：\n${item.effect}` : item.effect)].filter(Boolean).join('\n')">
           <input class="mount-check" type="checkbox" :checked="mounted.has(item.name)" :aria-label="item.title"
                  :aria-disabled="saving || undefined" @change="toggle(item.name, $event)" />
           <span class="preview">
@@ -266,7 +267,7 @@ async function removePreset(preset: LoraPreset) {
           </span>
           <span class="card-copy">
             <span class="t">{{ item.title }}</span>
-            <span class="effect" :class="{ missing: !item.effect }">{{ item.effect || '暂无效果说明' }}</span>
+            <span class="effect" :class="{ missing: !item.effect }"><em v-if="item.effect && item.effectFrom === 'author'" class="src" title="还没写自测效果，先展示作者原始说明">作者说明</em>{{ item.effect || '暂无效果说明' }}</span>
           </span>
         </label>
         <div v-if="!list.length" class="none" role="status">
@@ -326,6 +327,9 @@ input.mount-check[type=checkbox]{appearance:auto;position:absolute;z-index:1;top
 .t{color:var(--text-primary);font-size:var(--fs-14);font-weight:600;line-height:1.4}
 .effect{color:var(--text-secondary);font-size:var(--fs-12);line-height:1.5;-webkit-line-clamp:3}
 .effect.missing{color:var(--text-group)}
+.effect .src{font-style:normal;font-size:var(--fs-10-5);line-height:1.35;color:var(--text-group);
+  border:1px solid var(--border-default);border-radius:3px;padding:0 4px;margin-right:5px;
+  display:inline-block;vertical-align:1px;white-space:nowrap}
 @media(max-width:640px){
   .panel{width:calc(100vw - 16px);height:calc(100dvh - 16px)}
   .grid{grid-template-columns:repeat(auto-fill,minmax(min(180px,100%),1fr));gap:8px;padding-inline:10px}
