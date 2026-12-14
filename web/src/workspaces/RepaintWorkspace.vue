@@ -30,7 +30,7 @@ const panning = ref(false)
 
 const tool = ref<'brush' | 'eraser'>('brush')
 const brushPx = ref(64)
-const brushAlpha = ref(45)   // 画笔透明度（%），橡皮不受影响
+const brushAlpha = ref(35)   // 遮罩显示透明度（%），作用于整层，橡皮不受影响
 const coverage = ref(0)
 const ink = ref(false)
 const hover = ref<{ x: number; y: number } | null>(null)
@@ -226,9 +226,10 @@ function styleBrush(c: CanvasRenderingContext2D) {
     c.fillStyle = '#000'
   } else {
     c.globalCompositeOperation = 'source-over'
-    const tint = `rgba(255,72,92,${Math.max(0.15, Math.min(0.85, brushAlpha.value / 100))})`
-    c.strokeStyle = tint
-    c.fillStyle = tint
+    // 画布内始终用不透明色绘制遮罩几何，显示透明度交给 canvas 的 CSS opacity，
+    // 这样调透明度会整体变淡，反复描画也不会越叠越实把底图压死。
+    c.strokeStyle = 'rgb(255,72,92)'
+    c.fillStyle = 'rgb(255,72,92)'
   }
 }
 
@@ -265,10 +266,10 @@ function onWheel(e: WheelEvent) {
   e.preventDefault()
   if (e.deltaY) zoomAt(e.deltaY < 0 ? 1.12 : 1 / 1.12, e)
 }
-/** 画布用手涂抹，平移单独占用：按住空格 + 左键拖动，或鼠标中键拖动（仅自由缩放时） */
+/** 画布用手涂抹，平移单独占用：右键拖动、按住空格 + 左键拖动，或鼠标中键拖动（仅自由缩放时） */
 function stageDown(e: PointerEvent) {
   if (!source.value || viewMode.value !== 'free') return
-  if (!(e.button === 1 || (e.button === 0 && spaceHeld.value))) return
+  if (!(e.button === 2 || e.button === 1 || (e.button === 0 && spaceHeld.value))) return
   e.preventDefault()
   panning.value = true
   const sx = e.clientX - panX.value
@@ -502,12 +503,22 @@ function saveSettings() {
 function onKey(e: KeyboardEvent) {
   if (S.ws !== 'repaint' || e.defaultPrevented || e.isComposing) return
   const t = e.target as HTMLElement | null
-  if (t && (['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName) || t.isContentEditable)) return
-  if (document.querySelector('dialog[open], .vw, .card-mask, .task-mask, .batch-mask')) return
   const k = e.key.toLowerCase()
   const meta = e.ctrlKey || e.metaKey
-  if (meta && k === 'z') { e.preventDefault(); if (e.shiftKey) doRedo(); else doUndo(); return }
-  if (meta && k === 'y') { e.preventDefault(); doRedo(); return }
+  const input = t && t.tagName === 'INPUT' ? t as HTMLInputElement : null
+  // 滑块 / 复选或按钮型输入不占用文本撤销，Ctrl+Z 仍撤销遮罩；文本域内保留系统撤销
+  const sliderOrToggle = !!input && ['range', 'checkbox', 'radio', 'button'].includes(input.type)
+  const editingText = !!t && (t.isContentEditable || t.tagName === 'TEXTAREA'
+    || (!!input && !sliderOrToggle))
+  if (meta && (k === 'z' || k === 'y') && !editingText) {
+    if (document.querySelector('dialog[open], .vw, .card-mask, .task-mask, .batch-mask')) return
+    e.preventDefault()
+    if (k === 'y' || e.shiftKey) doRedo()
+    else doUndo()
+    return
+  }
+  if (t && (['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName) || t.isContentEditable)) return
+  if (document.querySelector('dialog[open], .vw, .card-mask, .task-mask, .batch-mask')) return
   if (meta || e.altKey) return
   if (k === 'b') tool.value = 'brush'
   else if (k === 'e') tool.value = 'eraser'
@@ -520,7 +531,7 @@ onMounted(() => {
     const saved = JSON.parse(localStorage.getItem('ks_repaint') || '{}') || {}
     if (saved.tool === 'brush' || saved.tool === 'eraser') tool.value = saved.tool
     if (Number.isFinite(saved.brush)) brushPx.value = Math.max(8, Math.min(400, Math.round(saved.brush)))
-    if (Number.isFinite(saved.alpha)) brushAlpha.value = Math.max(15, Math.min(85, Math.round(saved.alpha)))
+    if (Number.isFinite(saved.alpha)) brushAlpha.value = Math.max(10, Math.min(100, Math.round(saved.alpha)))
     if (Number.isFinite(saved.denoise)) form.denoise = Math.max(0.2, Math.min(0.95, saved.denoise))
     if (Number.isFinite(saved.feather)) form.feather = Math.max(0, Math.min(48, Math.round(saved.feather)))
     if ([768, 1024, 1280, 1536].includes(saved.edge)) form.edge = saved.edge
@@ -603,16 +614,16 @@ watch(() => S.batch, v => {
 
       <!-- 画布 -->
       <main class="center">
-        <div class="tools" role="toolbar" aria-label="涂抹工具" title="滚轮以指针为中心缩放；自由缩放后按住空格拖动或鼠标中键拖动可平移画布">
+        <div class="tools" role="toolbar" aria-label="涂抹工具" title="滚轮以指针为中心缩放；自由缩放后右键拖动、按住空格拖动或鼠标中键拖动可平移画布；Ctrl+Z 撤销、Ctrl+Shift+Z 重做">
           <button class="ghost tiny" :aria-pressed="tool === 'brush'" :class="{ on: tool === 'brush' }" title="画笔 (B)" @click="tool = 'brush'"><Icon n="brush" :s="14" />画笔</button>
           <button class="ghost tiny" :aria-pressed="tool === 'eraser'" :class="{ on: tool === 'eraser' }" title="橡皮 (E)" @click="tool = 'eraser'">橡皮</button>
           <label class="bs"><span class="dim">笔刷</span>
             <input v-model.number="brushPx" type="range" min="8" max="300" step="2" aria-label="笔刷大小" />
             <span class="mono num">{{ brushPx }}px</span>
           </label>
-          <label class="bs" title="画笔透明度，橡皮不受影响">
-            <span class="dim">透明</span>
-            <input v-model.number="brushAlpha" type="range" min="15" max="85" step="5" aria-label="画笔透明度" />
+          <label class="bs" title="遮罩显示透明度，调整后所有已涂区域一起变淡；橡皮不受影响">
+            <span class="dim">遮罩</span>
+            <input v-model.number="brushAlpha" type="range" min="10" max="100" step="5" aria-label="遮罩透明度" />
             <span class="mono num">{{ brushAlpha }}%</span>
           </label>
           <span class="sep"></span>
@@ -630,7 +641,7 @@ watch(() => S.batch, v => {
         </div>
 
         <div ref="stageEl" class="stage" :class="{ panready: spaceHeld && viewMode === 'free', panning }"
-             @wheel="onWheel" @pointerdown="stageDown">
+             @wheel="onWheel" @pointerdown="stageDown" @contextmenu.prevent>
           <div v-if="!source" class="empty">
             <Icon n="brush" :s="28" />
             <b>从左侧选一张作品开始重绘</b>
@@ -638,7 +649,8 @@ watch(() => S.batch, v => {
           </div>
           <div v-else class="board" :style="boardStyle" @pointerleave="leave">
             <img ref="imgEl" class="src" :src="`/api/full?id=${source.id}`" alt="源图" draggable="false" @load="onImageLoad" @error="onImageFail" />
-            <canvas v-show="imgReady" ref="canvasEl" :class="[tool, { grab: spaceHeld && viewMode === 'free' }]" aria-label="涂抹遮罩画布"
+            <canvas v-show="imgReady" ref="canvasEl" :class="[tool, { grab: spaceHeld && viewMode === 'free' }]"
+                    :style="{ opacity: Math.max(0.1, Math.min(1, brushAlpha / 100)) }" aria-label="涂抹遮罩画布"
                     @pointerdown="down" @pointermove="move" @pointerup="up" @pointercancel="up" @pointerleave="leave" @contextmenu.prevent></canvas>
             <div v-if="imgReady && hover && !spaceHeld" class="cursor" :style="cursorStyle"></div>
             <div v-if="imgFailed" class="overlay">源图文件缺失或无法读取</div>

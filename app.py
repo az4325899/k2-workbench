@@ -38,7 +38,7 @@ import meta_reader
 from workflow_builder import build_inpaint_workflow, build_refine_workflow, inpaint_plan
 from core import DB, SCH, notes, lora_lib, parse_prompts, now, jload, LORA_NOTES, SAMPLES
 
-APP_VERSION = "2.7.0"
+APP_VERSION = "2.7.1"
 app = FastAPI(title="Krea Studio", version=APP_VERSION)
 UPDATE_REPO = "az4325899/k2-workbench"
 # 标签库、作品列表等 JSON 体积变大后压缩返回，局域网/本机都能少传一半以上
