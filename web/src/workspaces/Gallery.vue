@@ -675,6 +675,19 @@ function sendRepaint(im: ImageRow) {
   S.repaintTarget = { id: im.id }
   S.ws = 'repaint'
 }
+/** 右键菜单：点击菜单外任意位置、滚动滚轮或按 Esc 都收起 */
+function closeCtxOutside(e: Event) {
+  if (!ctx.value) return
+  const target = e.target as HTMLElement | null
+  if (target && typeof target.closest === 'function' && target.closest('.ctxmenu')) return
+  ctx.value = null
+}
+function closeCtxOnKey(e: KeyboardEvent) {
+  if (e.key !== 'Escape' || !ctx.value) return
+  e.preventDefault()
+  e.stopPropagation()
+  ctx.value = null
+}
 function copyTaskId(im: ImageRow) {
   navigator.clipboard.writeText(String(im.task_id)).then(() => say('已复制任务号 ' + im.task_id)).catch(() => {})
   ctx.value = null
@@ -871,11 +884,19 @@ onMounted(() => {
   const ro = new ResizeObserver(() => { if (stageEl.value) stageW.value = stageEl.value.clientWidth })
   if (stageEl.value) { stageW.value = stageEl.value.clientWidth; ro.observe(stageEl.value) }
   window.addEventListener('keydown', onKeyDown)
+  window.addEventListener('pointerdown', closeCtxOutside, true)
+  window.addEventListener('wheel', closeCtxOutside, { capture: true, passive: true })
+  window.addEventListener('scroll', closeCtxOutside, true)
+  window.addEventListener('keydown', closeCtxOnKey, true)
   const selAll = () => { rows.value.forEach(r => sel.add(r.id)); say(`已全选 ${sel.size} 张`) }
   window.addEventListener('ks:select-all', selAll)
   unsubScroll = () => {
     ro.disconnect()
     window.removeEventListener('keydown', onKeyDown)
+    window.removeEventListener('pointerdown', closeCtxOutside, true)
+    window.removeEventListener('wheel', closeCtxOutside, true)
+    window.removeEventListener('scroll', closeCtxOutside, true)
+    window.removeEventListener('keydown', closeCtxOnKey, true)
     window.removeEventListener('ks:select-all', selAll)
   }
   const id = S.galleryFocus

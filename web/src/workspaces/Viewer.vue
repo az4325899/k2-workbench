@@ -131,13 +131,21 @@ function onWheel(e: WheelEvent) {
   zoom.value = Math.min(6, Math.max(0.4, zoom.value * (e.deltaY < 0 ? 1.1 : 0.9)))
 }
 function startPan(e: PointerEvent) {
-  if (zoom.value <= 1) return
+  // 放大或缩小后都能拖动；只有刚好回到初始 100% 时不进入拖动态
+  if (zoom.value === 1 || e.button !== 0) return
+  e.preventDefault()
   dragging.value = true
   const sx = e.clientX - panX.value, sy = e.clientY - panY.value
   const move = (ev: PointerEvent) => { panX.value = ev.clientX - sx; panY.value = ev.clientY - sy }
-  const up = () => { dragging.value = false; window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up) }
+  const up = () => {
+    dragging.value = false
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', up)
+    window.removeEventListener('pointercancel', up)
+  }
   window.addEventListener('pointermove', move)
   window.addEventListener('pointerup', up)
+  window.addEventListener('pointercancel', up)
 }
 function startSplit(e: PointerEvent) {
   const el = e.currentTarget as HTMLElement | null
@@ -193,7 +201,7 @@ watch(() => props.start, selectImage)
 
     <div class="stage" @wheel="onWheel">
       <div v-if="!compare" class="single" @pointerdown="startPan"
-           :style="{ transform: `translate(${panX}px,${panY}px) scale(${zoom})`, cursor: zoom > 1 ? 'grab' : 'default' }">
+           :style="{ transform: `translate(${panX}px,${panY}px) scale(${zoom})`, cursor: zoom === 1 ? 'default' : dragging ? 'grabbing' : 'grab' }">
         <img v-if="cur" :src="`/api/full?id=${cur.id}`" alt="" draggable="false" />
       </div>
 

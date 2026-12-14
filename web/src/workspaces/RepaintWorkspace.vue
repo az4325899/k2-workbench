@@ -20,10 +20,17 @@ const stageEl = ref<HTMLElement>()
 const canvasEl = ref<HTMLCanvasElement>()
 const imgEl = ref<HTMLImageElement>()
 const vp = reactive({ w: 0, h: 0 })
-const zoom = ref(1)
+// 与工作台 CanvasStage 相同的缩放模型：fit=适应窗口；free 时 zoom=1 表示原图 1:1 像素
+const viewMode = ref<'fit' | 'free'>('fit')
+const viewZoom = ref(1)
+const panX = ref(0)
+const panY = ref(0)
+const spaceHeld = ref(false)
+const panning = ref(false)
 
 const tool = ref<'brush' | 'eraser'>('brush')
 const brushPx = ref(64)
+const brushAlpha = ref(45)   // 画笔透明度（%），橡皮不受影响
 const coverage = ref(0)
 const ink = ref(false)
 const hover = ref<{ x: number; y: number } | null>(null)
@@ -51,16 +58,21 @@ const dims = computed(() => {
   if (!s) return { w: 0, h: 0 }
   return { w: natW.value || s.w || 0, h: natH.value || s.h || 0 }
 })
-const fit = computed(() => {
+const fitScale = computed(() => {
   const { w, h } = dims.value
   if (!w || !h || !vp.w || !vp.h) return 1
-  return Math.max(0.02, Math.min((vp.w - 28) / w, (vp.h - 28) / h, 2))
+  return Math.max(0.02, Math.min((vp.w - 28) / w, (vp.h - 28) / h))
 })
-const zoomPct = computed(() => Math.round(zoom.value * 100))
+const viewScale = computed(() => (viewMode.value === 'fit' ? fitScale.value : viewZoom.value))
+const zoomPct = computed(() => Math.round(viewZoom.value * 100))
+const zoomLabel = computed(() => (viewMode.value === 'fit' ? '适应' : `${zoomPct.value}%`))
 const boardStyle = computed(() => {
   const { w, h } = dims.value
-  const s = fit.value * zoom.value
-  return { width: `${Math.max(1, Math.round(w * s))}px`, height: `${Math.max(1, Math.round(h * s))}px` }
+  const s = viewScale.value
+  return {
+    width: `${Math.max(1, w * s)}px`, height: `${Math.max(1, h * s)}px`,
+    transform: viewMode.value === 'free' ? `translate(${panX.value}px, ${panY.value}px)` : 'none',
+  }
 })
 const snap = computed<any>(() => {
   try { return JSON.parse(source.value?.snapshot || '{}') || {} } catch { return {} }
@@ -111,7 +123,7 @@ function pickSource(row: ImageRow) {
   natH.value = 0
   imgReady.value = false
   imgFailed.value = false
-  zoom.value = 1
+  resetView()
   notice.value = null
   resetMask()
   form.prompt = row.prompt || ''
@@ -214,13 +226,67 @@ function styleBrush(c: CanvasRenderingContext2D) {
     c.fillStyle = '#000'
   } else {
     c.globalCompositeOperation = 'source-over'
-    c.strokeStyle = 'rgba(255,72,92,0.62)'
-    c.fillStyle = 'rgba(255,72,92,0.62)'
+    const tint = `rgba(255,72,92,${Math.max(0.15, Math.min(0.85, brushAlpha.value / 100))})`
+    c.strokeStyle = tint
+    c.fillStyle = tint
   }
 }
 
+/* ---------------- 缩放 / 平移（与工作台画布一致） ---------------- */
+function resetView() {
+  viewMode.value = 'fit'
+  viewZoom.value = 1
+  panX.value = 0
+  panY.value = 0
+}
+function zoomActual() {
+  viewMode.value = 'free'
+  viewZoom.value = 1
+  panX.value = 0
+  panY.value = 0
+}
+function zoomAt(factor: number, event?: MouseEvent) {
+  const vpEl = stageEl.value
+  if (!vpEl || !source.value) return
+  const before = viewScale.value
+  if (!(before > 0)) return
+  const after = Math.min(6, Math.max(0.02, before * factor))
+  if (after === before) return
+  const bounds = vpEl.getBoundingClientRect()
+  const dx = event ? event.clientX - bounds.left - bounds.width / 2 : 0
+  const dy = event ? event.clientY - bounds.top - bounds.height / 2 : 0
+  panX.value = dx - (dx - panX.value) * after / before
+  panY.value = dy - (dy - panY.value) * after / before
+  viewMode.value = 'free'
+  viewZoom.value = after
+}
+function onWheel(e: WheelEvent) {
+  if (!source.value) return
+  e.preventDefault()
+  if (e.deltaY) zoomAt(e.deltaY < 0 ? 1.12 : 1 / 1.12, e)
+}
+/** 画布用手涂抹，平移单独占用：按住空格 + 左键拖动，或鼠标中键拖动（仅自由缩放时） */
+function stageDown(e: PointerEvent) {
+  if (!source.value || viewMode.value !== 'free') return
+  if (!(e.button === 1 || (e.button === 0 && spaceHeld.value))) return
+  e.preventDefault()
+  panning.value = true
+  const sx = e.clientX - panX.value
+  const sy = e.clientY - panY.value
+  const move = (ev: PointerEvent) => { panX.value = ev.clientX - sx; panY.value = ev.clientY - sy }
+  const up = () => {
+    panning.value = false
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', up)
+    window.removeEventListener('pointercancel', up)
+  }
+  window.addEventListener('pointermove', move)
+  window.addEventListener('pointerup', up)
+  window.addEventListener('pointercancel', up)
+}
+
 function down(e: PointerEvent) {
-  if (!ctx || !imgReady.value || e.button !== 0) return
+  if (!ctx || !imgReady.value || e.button !== 0 || spaceHeld.value) return
   e.preventDefault()
   canvasEl.value?.setPointerCapture(e.pointerId)
   activePointer = e.pointerId
@@ -269,7 +335,7 @@ function recalcCoverage() {
   let hit = 0, total = 0
   for (let p = 0; p < cv.width * cv.height; p += step) {
     total += 1
-    if (data[p * 4 + 3] > 24) hit += 1
+    if (data[p * 4 + 3] > 8) hit += 1
   }
   ink.value = hit > 0
   coverage.value = total ? (hit * step) / (cv.width * cv.height) * 100 : 0
@@ -327,7 +393,7 @@ function exportMask(): string | null {
   const img = octx.createImageData(W, H)
   const d = img.data
   for (let i = 0, j = 0; i < src.length; i += 4, j += 4) {
-    const on = src[i + 3] > 24
+    const on = src[i + 3] > 8
     d[j] = d[j + 1] = d[j + 2] = on ? 255 : 0
     d[j + 3] = 255
   }
@@ -335,7 +401,15 @@ function exportMask(): string | null {
   return out.toDataURL('image/png')
 }
 
-function setZoom(next: number) { zoom.value = Math.max(0.5, Math.min(4, next)) }
+function onSpaceKey(e: KeyboardEvent) {
+  if (S.ws !== 'repaint' || e.code !== 'Space') return
+  const t = e.target as HTMLElement | null
+  if (t && (['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName) || t.isContentEditable)) return
+  if (document.querySelector('dialog[open], .vw, .card-mask')) return
+  if (e.type === 'keydown') { e.preventDefault(); spaceHeld.value = true }
+  else spaceHeld.value = false
+}
+function clearSpace() { spaceHeld.value = false }
 
 /* ---------------- 提交 ---------------- */
 async function submit() {
@@ -418,7 +492,7 @@ function saveSettings() {
   persistTimer = window.setTimeout(() => {
     try {
       localStorage.setItem('ks_repaint', JSON.stringify({
-        tool: tool.value, brush: brushPx.value, denoise: form.denoise, feather: form.feather,
+        tool: tool.value, brush: brushPx.value, alpha: brushAlpha.value, denoise: form.denoise, feather: form.feather,
         edge: form.edge, mode: form.mode, sourceBatch: sourceBatch.value,
       }))
     } catch { /* ignore */ }
@@ -446,6 +520,7 @@ onMounted(() => {
     const saved = JSON.parse(localStorage.getItem('ks_repaint') || '{}') || {}
     if (saved.tool === 'brush' || saved.tool === 'eraser') tool.value = saved.tool
     if (Number.isFinite(saved.brush)) brushPx.value = Math.max(8, Math.min(400, Math.round(saved.brush)))
+    if (Number.isFinite(saved.alpha)) brushAlpha.value = Math.max(15, Math.min(85, Math.round(saved.alpha)))
     if (Number.isFinite(saved.denoise)) form.denoise = Math.max(0.2, Math.min(0.95, saved.denoise))
     if (Number.isFinite(saved.feather)) form.feather = Math.max(0, Math.min(48, Math.round(saved.feather)))
     if ([768, 1024, 1280, 1536].includes(saved.edge)) form.edge = saved.edge
@@ -460,6 +535,9 @@ onMounted(() => {
   if (S.repaintTarget) void applyTarget()
   else void loadSources()
   window.addEventListener('keydown', onKey)
+  window.addEventListener('keydown', onSpaceKey)
+  window.addEventListener('keyup', onSpaceKey)
+  window.addEventListener('blur', clearSpace)
   nextTick(() => {
     measure()
     if (stageEl.value && 'ResizeObserver' in window) {
@@ -467,11 +545,14 @@ onMounted(() => {
       ro.observe(stageEl.value)
     }
   })
-  watch(() => [tool.value, brushPx.value, form.denoise, form.feather, form.edge, form.mode, sourceBatch.value], saveSettings)
+  watch(() => [tool.value, brushPx.value, brushAlpha.value, form.denoise, form.feather, form.edge, form.mode, sourceBatch.value], saveSettings)
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey)
+  window.removeEventListener('keydown', onSpaceKey)
+  window.removeEventListener('keyup', onSpaceKey)
+  window.removeEventListener('blur', clearSpace)
   ro?.disconnect()
   window.clearTimeout(persistTimer)
 })
@@ -512,6 +593,7 @@ watch(() => S.batch, v => {
         <div v-else-if="!rows.length" class="listmsg">当前批次还没有作品</div>
         <div class="thumbs scroll">
           <button v-for="im in rows" :key="im.id" class="thumb" :class="{ on: source?.id === im.id }" :title="`作品 #${im.id} · ${im.name || ''}`"
+                  :style="{ aspectRatio: `${im.w || 16} / ${im.h || 9}` }"
                   :aria-label="`选择作品 ${im.id}`" :aria-pressed="source?.id === im.id" @click="pickSource(im)">
             <img :src="thumbOf(im.id)" loading="lazy" alt="" />
             <span class="mono">{{ im.id }}</span>
@@ -521,26 +603,34 @@ watch(() => S.batch, v => {
 
       <!-- 画布 -->
       <main class="center">
-        <div class="tools" role="toolbar" aria-label="涂抹工具">
+        <div class="tools" role="toolbar" aria-label="涂抹工具" title="滚轮以指针为中心缩放；自由缩放后按住空格拖动或鼠标中键拖动可平移画布">
           <button class="ghost tiny" :aria-pressed="tool === 'brush'" :class="{ on: tool === 'brush' }" title="画笔 (B)" @click="tool = 'brush'"><Icon n="brush" :s="14" />画笔</button>
           <button class="ghost tiny" :aria-pressed="tool === 'eraser'" :class="{ on: tool === 'eraser' }" title="橡皮 (E)" @click="tool = 'eraser'">橡皮</button>
           <label class="bs"><span class="dim">笔刷</span>
             <input v-model.number="brushPx" type="range" min="8" max="300" step="2" aria-label="笔刷大小" />
             <span class="mono num">{{ brushPx }}px</span>
           </label>
+          <label class="bs" title="画笔透明度，橡皮不受影响">
+            <span class="dim">透明</span>
+            <input v-model.number="brushAlpha" type="range" min="15" max="85" step="5" aria-label="画笔透明度" />
+            <span class="mono num">{{ brushAlpha }}%</span>
+          </label>
           <span class="sep"></span>
           <button class="ghost tiny" :disabled="!undoStack.length" title="撤销 (Ctrl+Z)" @click="doUndo">撤销</button>
           <button class="ghost tiny" :disabled="!redoStack.length" title="重做 (Ctrl+Shift+Z)" @click="doRedo">重做</button>
           <button class="ghost tiny" :disabled="!ink" title="清空遮罩" @click="clearMask">清空</button>
           <span class="sep"></span>
-          <button class="ghost tiny" title="缩小" @click="setZoom(zoom / 1.25)">−</button>
-          <button class="ghost tiny" title="适应窗口" @click="zoom = 1">{{ zoomPct }}%</button>
-          <button class="ghost tiny" title="放大" @click="setZoom(zoom * 1.25)">＋</button>
+          <button class="ghost tiny" :aria-pressed="viewMode === 'fit'" :disabled="!source" title="适应窗口" @click="resetView">适应</button>
+          <button class="ghost tiny" :aria-pressed="viewMode === 'free' && viewZoom === 1" :disabled="!source" title="原图 100% 像素" @click="zoomActual">100%</button>
+          <button class="ghost tiny" :disabled="!source" title="缩小（也可滚轮）" @click="zoomAt(1 / 1.2)">−</button>
+          <span class="mono dim zoomlbl">{{ zoomLabel }}</span>
+          <button class="ghost tiny" :disabled="!source" title="放大（也可滚轮）" @click="zoomAt(1.2)">＋</button>
           <div class="grow"></div>
           <span class="mono dim" title="涂抹面积占整张图的比例">遮罩 {{ coverageText }}</span>
         </div>
 
-        <div ref="stageEl" class="stage scroll" :class="{ panning: zoom > 1 }">
+        <div ref="stageEl" class="stage" :class="{ panready: spaceHeld && viewMode === 'free', panning }"
+             @wheel="onWheel" @pointerdown="stageDown">
           <div v-if="!source" class="empty">
             <Icon n="brush" :s="28" />
             <b>从左侧选一张作品开始重绘</b>
@@ -548,9 +638,9 @@ watch(() => S.batch, v => {
           </div>
           <div v-else class="board" :style="boardStyle" @pointerleave="leave">
             <img ref="imgEl" class="src" :src="`/api/full?id=${source.id}`" alt="源图" draggable="false" @load="onImageLoad" @error="onImageFail" />
-            <canvas v-show="imgReady" ref="canvasEl" :class="tool" aria-label="涂抹遮罩画布"
+            <canvas v-show="imgReady" ref="canvasEl" :class="[tool, { grab: spaceHeld && viewMode === 'free' }]" aria-label="涂抹遮罩画布"
                     @pointerdown="down" @pointermove="move" @pointerup="up" @pointercancel="up" @pointerleave="leave" @contextmenu.prevent></canvas>
-            <div v-if="imgReady && hover" class="cursor" :style="cursorStyle"></div>
+            <div v-if="imgReady && hover && !spaceHeld" class="cursor" :style="cursorStyle"></div>
             <div v-if="imgFailed" class="overlay">源图文件缺失或无法读取</div>
             <div v-else-if="!imgReady" class="overlay">正在载入源图…</div>
           </div>
@@ -655,11 +745,11 @@ watch(() => S.batch, v => {
 .sh{display:flex;align-items:center;justify-content:space-between;padding:var(--sp2) var(--sp3);font-size:var(--fs-card);
   color:var(--text-secondary);border-bottom:1px solid var(--border-subtle);flex:none}
 .listmsg{padding:var(--sp4) var(--sp3);color:var(--text-secondary);font-size:var(--fs-card);display:flex;flex-wrap:wrap;gap:var(--sp2);align-items:center}
-.thumbs{flex:1;min-height:0;overflow:auto;display:grid;grid-template-columns:minmax(0,1fr);gap:var(--sp2);
-  align-content:start;padding:var(--sp2)}
-.thumb{position:relative;display:block;width:100%;padding:0;border:1px solid var(--border-subtle);background:var(--bg-app);border-radius:var(--r-sm);
-  overflow:hidden;aspect-ratio:4/3;cursor:pointer;min-width:0}
-.thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.thumbs{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:var(--sp2);
+  align-items:stretch;padding:var(--sp2)}
+.thumb{position:relative;display:block;flex:none;width:100%;height:auto;aspect-ratio:16/9;padding:0;border:1px solid var(--border-subtle);
+  background:var(--bg-app);border-radius:var(--r-sm);overflow:hidden;cursor:pointer;min-width:0;line-height:0}
+.thumb img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block}
 .thumb span{position:absolute;left:4px;bottom:4px;font-size:var(--fs-hint);padding:0 4px;border-radius:2px;background:#000000b0;color:#fff}
 .thumb:hover{border-color:var(--border-selected)}
 .thumb.on{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
@@ -674,10 +764,15 @@ watch(() => S.batch, v => {
 .bs{display:flex;align-items:center;gap:6px;font-size:var(--fs-card);color:var(--text-secondary);white-space:nowrap}
 .bs input{width:110px}
 .tools .num{width:44px;text-align:right;color:var(--text-secondary)}
-.stage{position:relative;flex:1;min-height:0;overflow:auto;padding:14px;display:flex}
+.stage{position:relative;flex:1;min-height:0;overflow:hidden;padding:14px;display:flex;align-items:center;justify-content:center;user-select:none}
+.stage.panready{cursor:grab}
+.stage.panning{cursor:grabbing}
+.stage.panready canvas{cursor:grab !important}
+.stage.panning canvas{cursor:grabbing !important}
+.tools .zoomlbl{min-width:4.2ch;text-align:right;color:var(--text-secondary);font-size:var(--fs-hint)}
 .empty{display:flex;flex-direction:column;align-items:center;gap:var(--sp2);color:var(--text-group);text-align:center;padding:var(--sp6)}
 .empty b{color:var(--text-secondary);font-size:var(--fs-section);font-weight:600}
-.board{position:relative;flex:none;margin:auto;background:#000;box-shadow:0 0 0 1px var(--border-subtle);user-select:none;touch-action:none}
+.board{position:relative;flex:none;background:#000;box-shadow:0 0 0 1px var(--border-subtle);user-select:none;touch-action:none;transform-origin:center center}
 .board img.src{display:block;width:100%;height:100%;-webkit-user-drag:none;pointer-events:none}
 .board canvas{position:absolute;inset:0;width:100%;height:100%;cursor:crosshair;touch-action:none}
 .board .cursor{position:absolute;border-radius:50%;border:1px solid #fff;box-shadow:0 0 0 1px #000a,inset 0 0 0 1px #0006;
