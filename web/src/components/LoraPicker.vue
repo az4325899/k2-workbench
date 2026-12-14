@@ -60,8 +60,11 @@ const catalog = computed(() => [...new Set([...S.lib, ...mounted.value])].map(na
   const img = note.img ? `/api/lora_sample?f=${encodeURIComponent(note.img)}` : ''
   const effect = String(note.effect ?? '').trim()
   const effectFrom = String(note.effectFrom ?? '')
-  const keywords = [title, name, effect, note.trigger, note.tags].filter(Boolean).join(' ').toLowerCase()
-  return { name, title, img, effect, effectFrom, keywords, category: catOf(name) }
+  const effectZh = String(note.effectZh ?? '').trim()
+  const effectLang = String(note.effectLang ?? '')
+  const effectTranslating = !!note.effectTranslating
+  const keywords = [title, name, effect, effectZh, note.trigger, note.tags].filter(Boolean).join(' ').toLowerCase()
+  return { name, title, img, effect, effectFrom, effectZh, effectLang, effectTranslating, keywords, category: catOf(name) }
 }))
 const cats = computed(() => ['全部', '已挂载', ...new Set(catalog.value.map(item => item.category)), presetCategory])
 const list = computed(() => {
@@ -76,7 +79,29 @@ onMounted(() => {
   void refreshCatalog()
   void loadPresets()
 })
-onUnmounted(() => { disposed = true })
+onUnmounted(() => {
+  disposed = true
+  if (translateTimer) window.clearTimeout(translateTimer)
+})
+
+// 英文作者说明在后台翻译；未拿到译文时每 2.5 秒静默刷新，最多约 40 秒
+let translateTimer: number | undefined
+let translatePolls = 0
+function scheduleTranslatePoll() {
+  if (disposed || translateTimer || translatePolls >= 16) return
+  if (!catalog.value.some(item => item.effectTranslating && !item.effectZh)) return
+  translateTimer = window.setTimeout(async () => {
+    translateTimer = undefined
+    translatePolls += 1
+    try {
+      const result = await api.loraCatalog()
+      if (disposed) return
+      S.lib = result.lib
+      S.notes = result.notes
+      scheduleTranslatePoll()
+    } catch { /* 下次打开再取 */ }
+  }, 2500)
+}
 
 async function refreshCatalog() {
   loading.value = true
@@ -87,6 +112,7 @@ async function refreshCatalog() {
     S.lib = result.lib
     S.notes = result.notes
     if (!cats.value.includes(cat.value)) cat.value = '全部'
+    scheduleTranslatePoll()
   } catch (error) {
     catalogError.value = `更新 LoRA 列表失败：${(error as Error).message}`
   } finally { loading.value = false }
@@ -258,7 +284,7 @@ async function removePreset(preset: LoraPreset) {
       </div>
       <div v-else ref="grid" class="grid scroll" :aria-busy="saving">
         <label v-for="item in list" :key="item.name" class="card" :class="{ on: mounted.has(item.name) }"
-               :title="[`${item.title} · ${item.name}`, item.effect && (item.effectFrom === 'author' ? `作者说明（未写自测）：\n${item.effect}` : item.effect)].filter(Boolean).join('\n')">
+               :title="[`${item.title} · ${item.name}`, item.effect && (item.effectFrom === 'author' ? `作者说明（未写自测${item.effectZh ? '，原文如下' : ''}）：\n${item.effect}` : item.effect)].filter(Boolean).join('\n')">
           <input class="mount-check" type="checkbox" :checked="mounted.has(item.name)" :aria-label="item.title"
                  :aria-disabled="saving || undefined" @change="toggle(item.name, $event)" />
           <span class="preview">
@@ -267,7 +293,7 @@ async function removePreset(preset: LoraPreset) {
           </span>
           <span class="card-copy">
             <span class="t">{{ item.title }}</span>
-            <span class="effect" :class="{ missing: !item.effect }"><em v-if="item.effect && item.effectFrom === 'author'" class="src" title="还没写自测效果，先展示作者原始说明">作者说明</em>{{ item.effect || '暂无效果说明' }}</span>
+            <span class="effect" :class="{ missing: !item.effect }"><em v-if="item.effect && item.effectFrom === 'author'" class="src" :title="item.effectLang === 'en' ? '还没写自测效果，展示作者原始说明（已自动翻译）' : '还没写自测效果，先展示作者原始说明'">{{ item.effectLang === 'en' && item.effectZh ? '作者说明 · 已译' : item.effectLang === 'en' ? '作者说明 · 英文' : '作者说明' }}</em>{{ item.effectZh || item.effect || '暂无效果说明' }}<template v-if="item.effectTranslating && !item.effectZh"> · 翻译中…</template></span>
           </span>
         </label>
         <div v-if="!list.length" class="none" role="status">

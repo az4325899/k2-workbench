@@ -35,7 +35,7 @@ import meta_reader
 from workflow_builder import build_refine_workflow
 from core import DB, SCH, notes, lora_lib, parse_prompts, now, jload, LORA_NOTES, SAMPLES
 
-APP_VERSION = "2.4.0"
+APP_VERSION = "2.5.0"
 app = FastAPI(title="Krea Studio", version=APP_VERSION)
 UPDATE_REPO = "az4325899/k2-workbench"
 # 标签库、作品列表等 JSON 体积变大后压缩返回，局域网/本机都能少传一半以上
@@ -175,6 +175,8 @@ def notes_with_covers() -> dict:
     covers = lib.lora_cover_map()
     authored = lib.lora_author_notes()
     asset_effects = lib.lora_effect_map()
+    translated: dict[str, str] = {}
+    pending: dict[str, str] = {}
 
     def enrich(name: str, base: dict | None) -> dict:
         entry = dict(base) if isinstance(base, dict) else {}
@@ -188,12 +190,24 @@ def notes_with_covers() -> dict:
             elif authored.get(name):
                 entry["effect"] = authored[name]
                 entry["effectFrom"] = "author"
+        if entry.get("effectFrom") == "author" and tr.is_english_note(entry["effect"]):
+            entry["effectLang"] = "en"
+            cached = tr.lookup(name, entry["effect"])
+            if cached:
+                entry["effectZh"] = cached
+            else:
+                pending[name] = entry["effect"]
         return entry
 
     merged = {name: enrich(name, note) for name, note in raw.items()}
     for name in set(covers) | set(authored) | set(asset_effects):
         if name not in merged:
             merged[name] = enrich(name, None)
+    if pending:
+        accepted = tr.translate_async(pending)
+        for name in accepted:
+            if name in merged:
+                merged[name]["effectTranslating"] = True
     return merged
 
 
@@ -391,6 +405,7 @@ def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", rati
 # ================================================================== Civitai 模型中心
 import civitai as civ          # noqa: E402
 import library as lib          # noqa: E402
+import translator as tr        # noqa: E402
 
 
 def _civ_err(e):
@@ -3948,3 +3963,5 @@ def _startup():
     # 后台先探一次 ComfyUI：离线时尽早进入熔断，首屏不用逐项等超时
     import threading
     threading.Thread(target=core.comfy_alive, daemon=True).start()
+    # 后台预热英文作者说明的中文译文，打开 LoRA 挂载管理时直接看到中文
+    threading.Thread(target=tr.prewarm, daemon=True).start()
