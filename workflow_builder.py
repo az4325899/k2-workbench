@@ -336,6 +336,104 @@ def build_inpaint_workflow(source: dict, image: str, mask: str, plan: dict,
     return graph
 
 
+def hires_plan(width: int, height: int, scale: float = 1.35, rounds: int = 1,
+               mode: str = "latent", up_max: int = 4096) -> dict:
+    """后置二采的逐轮尺寸规划（8 对齐，等比；超上限直接拒绝，不静默缩水）。"""
+    width, height = int(width), int(height)
+    if width < 64 or height < 64 or max(width, height) > 4096:
+        raise ValueError("源图尺寸超出后置二采范围（64–4096）")
+    if not (1.05 <= float(scale) <= 2.0):
+        raise ValueError("每轮放大倍率需在 1.05–2.0 之间")
+    rounds = int(rounds)
+    if rounds not in (1, 2):
+        raise ValueError("后置二采轮次只支持 1–2 轮")
+    if mode not in ("latent", "pixel"):
+        raise ValueError("不支持的放大模式")
+    up_max = max(2048, min(8192, int(up_max)))
+    targets, w, h = [], width, height
+    for _ in range(rounds):
+        nw = max(64, int(round(w * float(scale) / 8.0)) * 8)
+        nh = max(64, int(round(nw * h / float(w) / 8.0)) * 8)
+        if max(nw, nh) > up_max or max(nw, nh) > 4096:
+            raise ValueError(f"二采后长边 {max(nw, nh)}px 超过上限 {min(up_max, 4096)}px："
+                             f"调小倍率或轮次")
+        targets.append({"w": nw, "h": nh})
+        w, h = nw, nh
+    return {"scale": round(float(scale), 3), "rounds": rounds, "mode": mode,
+            "width": width, "height": height, "targets": targets,
+            "outW": targets[-1]["w"], "outH": targets[-1]["h"], "upMax": up_max}
+
+
+def build_hires_workflow(source: dict, image: str, plan: dict, seed: int,
+                         denoise: float, denoise2: float, steps: int,
+                         cfg: float | None, prefix: str,
+                         sampler: str | None = None, scheduler: str | None = None) -> dict:
+    """后置二采：以成品图为起点逐轮放大重采样（latent 或像素放大），不改模型/LoRA/条件链。
+
+    image 为 ComfyUI input 下的相对路径；plan 来自 hires_plan()。
+    每轮 VAEEncodeTiled → 放大 → KSampler → VAEDecodeTiled，第二轮的起点是第一轮的解码结果。
+    """
+    sampler_in = next((node["inputs"] for node in source.values() if node.get("class_type") == "KSampler"), None)
+    decoder = next((node["inputs"] for node in source.values()
+                    if node.get("class_type") in ("VAEDecode", "VAEDecodeTiled")), None)
+    if not sampler_in or not decoder or not {"model", "positive", "negative"} <= sampler_in.keys() or "vae" not in decoder:
+        raise ValueError("原作品缺少可复用的采样或 VAE 节点")
+    graph = {}
+
+    def keep(value):
+        if not (isinstance(value, list) and len(value) == 2 and isinstance(value[0], str)
+                and isinstance(value[1], int) and value[0] in source):
+            return
+        node_id = value[0]
+        if node_id in graph:
+            return
+        node = source[node_id]
+        graph[node_id] = node
+        for item in node.get("inputs", {}).values():
+            keep(item)
+
+    vae = decoder["vae"]
+    for link in (sampler_in["model"], sampler_in["positive"], sampler_in["negative"], vae):
+        keep(link)
+    if any(not isinstance(link, list) or not link or link[0] not in graph
+           for link in (sampler_in["model"], sampler_in["positive"], sampler_in["negative"], vae)):
+        raise ValueError("原作品的模型或提示词条件链不完整")
+
+    def add(node, inputs):
+        key = str(len(graph) + 1000)
+        while key in graph:
+            key = str(int(key) + 1)
+        graph[key] = {"class_type": node, "inputs": inputs}
+        return [key, 0]
+
+    if not plan.get("targets"):
+        raise ValueError("后置二采缺少目标尺寸")
+    tile = {"tile_size": 512, "overlap": 64, "temporal_size": 64, "temporal_overlap": 8}
+    pixels = add("LoadImage", {"image": image})
+    for i, target in enumerate(plan["targets"]):
+        tw, th = int(target["w"]), int(target["h"])
+        if plan.get("mode") == "pixel":
+            scaled = add("ImageScale", {"image": pixels, "upscale_method": "lanczos",
+                                        "width": tw, "height": th, "crop": "disabled"})
+            latent = add("VAEEncodeTiled", {**tile, "pixels": scaled, "vae": vae})
+        else:
+            latent = add("VAEEncodeTiled", {**tile, "pixels": pixels, "vae": vae})
+            latent = add("LatentUpscale", {"samples": latent, "upscale_method": "nearest-exact",
+                                           "width": tw, "height": th, "crop": "disabled"})
+        inputs = {**sampler_in, "latent_image": latent, "seed": seed + i * 17,
+                  "steps": int(steps), "denoise": float(denoise if i == 0 else denoise2)}
+        if cfg is not None:
+            inputs["cfg"] = float(cfg)
+        if sampler:
+            inputs["sampler_name"] = sampler
+        if scheduler:
+            inputs["scheduler"] = scheduler
+        ks = add("KSampler", inputs)
+        pixels = add("VAEDecodeTiled", {**tile, "samples": ks, "vae": vae})
+    add("SaveImage", {"images": pixels, "filename_prefix": prefix})
+    return graph
+
+
 MIN_UP_STEPS = 4        # 二阶段最少步数：1–3 步会把 LatentUpscale 的伪影固化（实测网格纹）
 
 def validate_upscale(s: dict) -> list[str]:

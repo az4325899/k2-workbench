@@ -35,10 +35,11 @@ from PIL import Image, ImageChops, ImageFilter
 
 import core
 import meta_reader
-from workflow_builder import build_inpaint_workflow, build_refine_workflow, inpaint_plan
+from workflow_builder import (build_hires_workflow, build_inpaint_workflow, build_refine_workflow,
+                              hires_plan, inpaint_plan)
 from core import DB, SCH, notes, lora_lib, parse_prompts, now, jload, LORA_NOTES, SAMPLES
 
-APP_VERSION = "2.7.1"
+APP_VERSION = "2.8.0"
 app = FastAPI(title="Krea Studio", version=APP_VERSION)
 UPDATE_REPO = "az4325899/k2-workbench"
 # 标签库、作品列表等 JSON 体积变大后压缩返回，局域网/本机都能少传一半以上
@@ -139,6 +140,21 @@ class InpaintReq(BaseModel):
     feather: int = Field(default=12, ge=0, le=96)
     mode: Literal["auto", "full"] = "auto"
     edge: int = Field(default=1024, ge=512, le=2048)
+    batch: int | None = Field(default=None, gt=0)
+
+
+class HiresReq(BaseModel):
+    scale: float = Field(default=1.35, ge=1.1, le=2.0)
+    rounds: int = Field(default=1, ge=1, le=2)
+    denoise: float = Field(default=0.42, ge=0.2, le=0.6)
+    denoise2: float | None = Field(default=None, ge=0.2, le=0.6)
+    steps: int | None = Field(default=None, ge=4, le=40)
+    cfg: float | None = Field(default=None, ge=0, le=30)
+    sampler: str | None = None
+    scheduler: str | None = None
+    seedMode: Literal["keep", "new", "fixed"] = "keep"
+    seed: int | None = Field(default=None, ge=0, le=2**63 - 1)
+    mode: Literal["latent", "pixel"] = "latent"
     batch: int | None = Field(default=None, gt=0)
 
 
@@ -983,7 +999,7 @@ def matrix_run(r: MatrixReq):
             raise HTTPException(400, "作品快照无法读取")
         if not isinstance(source, dict) or not all(source.get(key) for key in ("unet", "clip", "vae", "sampler", "scheduler")) or not isinstance(source.get("loras"), list):
             raise HTTPException(400, "作品没有完整的基础参数快照")
-        if source.get("initImage") or source.get("refine") or source.get("inpaint"):
+        if source.get("initImage") or source.get("refine") or source.get("inpaint") or source.get("hires"):
             raise HTTPException(400, "请选择由文生图生成的作品作为实验基础")
         base = {**core.DEFAULTS, **source, "outDir": base.get("outDir") or ""}
         for key in ("workflow", "loras", "frozen_at"):
@@ -3027,6 +3043,8 @@ def _refreeze_tasks(rows: list[dict]):
             raise HTTPException(409, f"任务 #{row['id']} 使用原作品快照，请从作品画廊重新创建精修任务")
         if isinstance(previous, dict) and previous.get("inpaint"):
             raise HTTPException(409, f"任务 #{row['id']} 是局部重绘任务，请从「图片重绘」重新创建")
+        if isinstance(previous, dict) and previous.get("hires"):
+            raise HTTPException(409, f"任务 #{row['id']} 是后置二采任务，请从「二采放大」重新创建")
         if isinstance(previous, dict) and previous.get("matrix"):
             eff.update(previous)
             eff.update(json.loads(row.get("overrides") or "{}"))
@@ -3846,6 +3864,117 @@ def inpaint_image(image_id: int, r: InpaintReq):
         SCH.broadcast({"type": "state"})
     return ok(tasks=created, existing=existing, batch=target_batch, seed=seed,
               box=meta["box"], sample=meta["sample"])
+
+
+@app.post("/api/images/{image_id}/hires")
+def hires_image(image_id: int, r: HiresReq):
+    """后置二采：以完成作品为起点放大重采样（独立任务，不重跑首采、不改提示词）。"""
+    im = DB.q("SELECT i.*, t.name FROM images i LEFT JOIN tasks t ON t.id=i.task_id WHERE i.id=?",
+              (image_id,), one=True)
+    if not im:
+        raise HTTPException(404, "作品不存在")
+    try:
+        snapshot = json.loads(im.get("snapshot") or "{}")
+    except ValueError:
+        snapshot = {}
+    source_wf = snapshot.get("workflow") if isinstance(snapshot, dict) else None
+    if (not isinstance(source_wf, dict) or not source_wf
+            or any(not snapshot.get(k) for k in ("unet", "clip", "vae"))):
+        raise HTTPException(422, "该作品缺少完整的生成快照，无法后置二采")
+    target_batch = int(r.batch or im.get("batch_id") or 0)
+    if not DB.q("SELECT 1 FROM batches WHERE id=? AND COALESCE(archived,0)=0", (target_batch,), one=True):
+        raise HTTPException(404, "目标批次不存在或已归档")
+    path = _safe(im["path"], roots=_allowed_file_roots())
+    with Image.open(path) as original:
+        width, height = original.size
+        extension = {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp"}.get(original.format)
+    if not extension or min(width, height) < 64 or max(width, height) > 4096:
+        raise HTTPException(422, "源图格式或尺寸超出后置二采范围")
+    if (im.get("w"), im.get("h")) != (width, height):
+        raise HTTPException(422, "源文件尺寸与作品记录不一致")
+    prompt_text = str(snapshot.get("finalPrompt") or snapshot.get("rawPrompt") or im.get("prompt") or "").strip()
+    if not prompt_text:
+        raise HTTPException(422, "源作品缺少提示词快照，无法二采")
+    try:
+        plan = hires_plan(width, height, r.scale, r.rounds, r.mode,
+                          int(snapshot.get("upPassMax") or 4096))
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    steps = int(r.steps if r.steps is not None else (snapshot.get("upSteps") or snapshot.get("steps") or 8))
+    steps = max(4, min(40, steps))
+    denoise = round(float(r.denoise), 3)
+    denoise2 = round(float(r.denoise2 if r.denoise2 is not None else max(0.2, denoise * 0.72)), 3)
+    cfg = r.cfg if r.cfg is not None else snapshot.get("upCfg", snapshot.get("cfg"))
+    cfg = float(cfg) if cfg is not None and cfg != "" else None
+    sampler = r.sampler or snapshot.get("upSampler") or snapshot.get("sampler")
+    scheduler = r.scheduler or snapshot.get("upScheduler") or snapshot.get("scheduler")
+    if r.seedMode == "fixed":
+        if r.seed is None:
+            raise HTTPException(422, "固定种子需要提供 seed")
+        seed = int(r.seed)
+    elif r.seedMode == "new" or type(snapshot.get("seed")) is not int:
+        seed = secrets.randbelow(2**31 - 1) + 1
+    else:
+        seed = int(snapshot["seed"])
+    neg_text = str(snapshot.get("negative") or snapshot.get("rawNegative") or im.get("neg") or "").strip()
+
+    digest = _review_digest(path)
+    comfy_input = os.path.realpath(os.path.join(core.COMFY_ROOT, "input"))
+    try:
+        folder = _review_dir(comfy_input, "studio_hires")
+        os.makedirs(folder, exist_ok=True)
+        src_stage = f"studio_hires/src_{digest[:16]}{extension}"
+        _review_copy(path, os.path.join(comfy_input, src_stage), digest)
+        graph = build_hires_workflow(
+            source_wf, src_stage, plan, seed, denoise, denoise2, steps, cfg,
+            f"studio/hires_{image_id}_{max(plan['outW'], plan['outH'])}",
+            sampler=sampler, scheduler=scheduler)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    except OSError as e:
+        raise HTTPException(500, f"准备二采输入失败：{e}")
+
+    rational = math.gcd(plan["outW"], plan["outH"]) or 1
+    ratio = snapshot.get("ratio") or f"{plan['outW'] // rational}:{plan['outH'] // rational}"
+    meta = {
+        "sourceImageId": im["id"], "sha256": digest, "fromW": width, "fromH": height,
+        "scale": plan["scale"], "rounds": plan["rounds"], "mode": plan["mode"],
+        "targets": plan["targets"], "w": plan["outW"], "h": plan["outH"],
+        "denoise": denoise, "denoise2": denoise2, "steps": steps, "cfg": cfg,
+        "sampler": sampler, "scheduler": scheduler, "seed": seed,
+    }
+    snap = dict(snapshot)
+    snap.update(seed=seed, bw=width, bh=height, fw=plan["outW"], fh=plan["outH"],
+                stage2w=plan["outW"], stage2h=plan["outH"], outW=plan["outW"], outH=plan["outH"],
+                ratio=ratio, workflow=graph, frozen_at=now(), derived_from_image=im["id"],
+                steps=steps, denoise=denoise, up=1, upMode="direct", upPasses=1, hires=meta)
+    cfg_hash = core.sha(json.dumps([im["id"], graph, digest], sort_keys=True))
+    name = f"后置二采 · 作品{im['id']} · ×{plan['scale']}"[:100]
+    source_info = {"origin": "hires", **meta}
+    created, existing = [], []
+    with DB.lock, DB.conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if not c.execute("SELECT 1 FROM batches WHERE id=? AND COALESCE(archived,0)=0", (target_batch,)).fetchone():
+            raise HTTPException(404, "目标批次不存在或已归档")
+        if not c.execute("SELECT 1 FROM images WHERE id=?", (image_id,)).fetchone():
+            raise HTTPException(404, "作品已删除")
+        found = c.execute("SELECT id FROM tasks WHERE batch_id=? AND cfg_hash=? AND status<>'cancelled' LIMIT 1",
+                          (target_batch, cfg_hash)).fetchone()
+        if found:
+            existing.append(found["id"])
+        else:
+            idx = c.execute("SELECT COALESCE(MAX(idx),-1)+1 FROM tasks WHERE batch_id=?",
+                            (target_batch,)).fetchone()[0]
+            created.append(c.execute(
+                "INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,seed,w,h,status,snapshot,cfg_hash,creation_source,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,'pending',?,?,?,?)",
+                (target_batch, idx, name, prompt_text, neg_text, ratio, seed, plan["outW"], plan["outH"],
+                 json.dumps(snap, ensure_ascii=False), cfg_hash,
+                 json.dumps(source_info, ensure_ascii=False), now())).lastrowid)
+    if created:
+        SCH.broadcast({"type": "state"})
+    return ok(tasks=created, existing=existing, batch=target_batch, seed=seed,
+              size=[plan["outW"], plan["outH"]], rounds=plan["rounds"], scale=plan["scale"])
 
 
 @app.post("/api/images/refine-favorites")

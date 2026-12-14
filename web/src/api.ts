@@ -265,6 +265,13 @@ export const api = {
       '/api/image/reuse', { id, scope, batch, parts }),
   summary: (batch: number) =>
     j<{ counts: Record<string, number>; total: number; issues: Task[] }>(`/api/stats/summary?batch=${batch}`),
+  hires: (imageId: number, payload: {
+    scale?: number; rounds?: number; denoise?: number; denoise2?: number | null
+    steps?: number | null; cfg?: number | null; sampler?: string | null; scheduler?: string | null
+    seedMode?: 'keep' | 'new' | 'fixed'; seed?: number | null
+    mode?: 'latent' | 'pixel'; batch?: number
+  }) => j<{ ok: boolean; tasks: number[]; existing: number[]; batch: number; seed: number
+           size: number[]; rounds: number; scale: number }>(`/api/images/${imageId}/hires`, payload),
   inpaint: (imageId: number, payload: {
     mask: string; prompt?: string; negative?: string | null; denoise?: number; steps?: number | null
     cfg?: number | null; seed?: number | null; feather?: number; mode?: 'auto' | 'full'; edge?: number; batch?: number

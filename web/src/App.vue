@@ -15,6 +15,7 @@ import QueueWorkspace from './workspaces/QueueWorkspace.vue'
 import SettingsPanel from './components/SettingsPanel.vue'
 import MatrixWorkspace from './workspaces/MatrixWorkspace.vue'
 import RepaintWorkspace from './workspaces/RepaintWorkspace.vue'
+import HiresWorkspace from './workspaces/HiresWorkspace.vue'
 import CommandPalette from './components/CommandPalette.vue'
 import Shortcuts from './components/Shortcuts.vue'
 import Seg from './components/Seg.vue'
@@ -150,6 +151,7 @@ function startDrag(e: PointerEvent) {
     </main>
     <Workbench v-else-if="S.ws === 'work'" />
     <Gallery v-else-if="S.ws === 'gallery'" />
+    <HiresWorkspace v-else-if="S.ws === 'hires'" />
     <RepaintWorkspace v-else-if="S.ws === 'repaint'" />
     <LibraryWorkspace v-else-if="S.ws === 'library'" />
     <ModelCenter v-else-if="S.ws === 'lora'" />
@@ -187,7 +189,7 @@ function startDrag(e: PointerEvent) {
   grid-template-columns:calc(var(--nav-w,152px) * var(--ui-scale)) minmax(0,1fr)
     calc(var(--right-w,360px) * var(--ui-scale));
   grid-template-rows:var(--top-h,46px) minmax(0,1fr) var(--status-h,34px)}
-.shell.lora,.shell.queue,.shell.matrix,.shell.gallery,.shell.library,.shell.repaint{grid-template-columns:calc(var(--nav-w,152px) * var(--ui-scale)) minmax(0,1fr)}
+.shell.lora,.shell.queue,.shell.matrix,.shell.gallery,.shell.library,.shell.repaint,.shell.hires{grid-template-columns:calc(var(--nav-w,152px) * var(--ui-scale)) minmax(0,1fr)}
 .shell.queue.task-inspector{grid-template-columns:calc(var(--nav-w,152px) * var(--ui-scale)) minmax(0,1fr)
     min(calc(360px * var(--ui-scale)),32vw)}
 .shell.zen{grid-template-columns:calc(var(--nav-w,152px) * var(--ui-scale)) minmax(0,1fr)}

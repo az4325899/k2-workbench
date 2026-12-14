@@ -3,8 +3,8 @@ import { api, ApiError, type Batch, type ImageRow, type ReviewArchive, type Revi
 import { expectPrompt } from './useProgress'
 
 const LAST_WS = localStorage.getItem('ks_lastWs')
-const WS_LIST = ['work', 'gallery', 'repaint', 'lora', 'library', 'matrix', 'queue']
-export type Ws = 'work' | 'gallery' | 'repaint' | 'lora' | 'library' | 'matrix' | 'queue'
+const WS_LIST = ['work', 'gallery', 'hires', 'repaint', 'lora', 'library', 'matrix', 'queue']
+export type Ws = 'work' | 'gallery' | 'hires' | 'repaint' | 'lora' | 'library' | 'matrix' | 'queue'
 export const S = reactive({
   ready: false,
   bootError: '',

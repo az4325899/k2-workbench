@@ -7,6 +7,7 @@ import { S, say } from '../stores/useApp'
 const items = [
   { k: 'work', n: 'edit', t: '创作工作台', short: '创作' },
   { k: 'gallery', n: 'image', t: '作品画廊', short: '画廊' },
+  { k: 'hires', n: 'expand', t: '二采放大', short: '二采' },
   { k: 'repaint', n: 'brush', t: '图片重绘', short: '重绘' },
   { k: 'queue', n: 'queue', t: '任务中心', short: '任务' },
   { k: 'matrix', n: 'matrix', t: '风格实验室', short: '矩阵' },
@@ -42,7 +43,7 @@ function drag(e: PointerEvent) {
   window.addEventListener('pointerup', up)
 }
 function go(k: string) {
-  if (['work', 'gallery', 'repaint', 'lora', 'library', 'matrix', 'queue'].includes(k)) S.ws = k as any
+  if (['work', 'gallery', 'hires', 'repaint', 'lora', 'library', 'matrix', 'queue'].includes(k)) S.ws = k as any
   else say('该工作区后续交付')
 }
 </script>
@@ -95,7 +96,7 @@ button.on{background:var(--bg-selected);color:var(--text-primary);box-shadow:ins
 .rail:not(.open) .items button{height:calc(56px * var(--ui-scale));flex-direction:column;justify-content:center;gap:5px;padding:0;flex-shrink:0}
 .rail:not(.open) .txt{font-size:var(--fs-hint)}
 .rail:not(.open) .tgl,.rail:not(.open) .bottom button{padding:0;justify-content:center}
-.items button:nth-child(5){margin-bottom:var(--sp3)}
+.items button:nth-child(4){margin-bottom:var(--sp3)}
 .items button.on{background:var(--bg-elevated);box-shadow:inset 2px 0 var(--text-secondary)}
 .help-mark{display:grid;place-items:center;width:17px;height:17px;border-radius:50%;border:1px solid currentColor;font-size:12px}
 .rail.open{overflow:visible}
