@@ -91,7 +91,7 @@ async function loadSources() {
   loading.value = true
   listError.value = ''
   try {
-    const res = await api.images(batch, { limit: 60 })
+    const res = await api.images(batch, { limit: 50 })
     if (batch !== sourceBatch.value) return
     rows.value = res.items
   } catch (e: any) {
@@ -124,6 +124,34 @@ function pickSource(row: ImageRow) {
   form.mode = 'auto'
   const ownBatch = row.batch_id && S.batches.some(b => b.id === row.batch_id && !b.archived)
   form.batch = ownBatch ? Number(row.batch_id) : (S.batch || row.batch_id || 0)
+}
+
+/** 从作品画廊右键「送去图片重绘」进入：载入该作品并直接选中。 */
+async function applyTarget() {
+  const target = S.repaintTarget
+  if (!target) return
+  S.repaintTarget = null
+  try {
+    const d = await api.imageDetail(target.id)
+    const img = d.image || {}
+    const row: ImageRow = {
+      id: target.id, task_id: img.task_id || 0, batch_id: img.batch_id || 0, name: d.task?.name || '',
+      path: img.path || '', thumb: img.thumb || '', w: img.w || 0, h: img.h || 0, seed: img.seed || 0,
+      loras: '', rating: img.rating || 0, fav: img.fav || 0, meta_ok: img.meta_ok || 0, created_at: img.created_at || 0,
+      prompt: d.prompts?.raw || d.prompts?.final || '', neg: d.prompts?.negative || '',
+      snapshot: JSON.stringify(d.params || {}),
+    }
+    const batchId = Number(row.batch_id || 0)
+    if (batchId && batchId !== sourceBatch.value && batchOptions.value.some(b => b.id === batchId)) {
+      sourceBatch.value = batchId
+      await loadSources()
+    }
+    if (!rows.value.some(r => r.id === row.id)) rows.value = [row, ...rows.value]
+    pickSource(row)
+    say(`已载入作品 #${row.id}，涂抹要重绘的区域`)
+  } catch (e: any) {
+    notice.value = { kind: 'err', text: `载入作品失败：${e?.message || '请重试'}` }
+  }
 }
 
 /* ---------------- 画布 ---------------- */
@@ -429,7 +457,8 @@ onMounted(() => {
   if (!batchOptions.value.some(b => b.id === sourceBatch.value) && batchOptions.value.length) {
     sourceBatch.value = batchOptions.value[0].id
   }
-  void loadSources()
+  if (S.repaintTarget) void applyTarget()
+  else void loadSources()
   window.addEventListener('keydown', onKey)
   nextTick(() => {
     measure()
@@ -453,6 +482,8 @@ watch(sourceBatch, (value, old) => {
   void loadSources()
 })
 
+watch(() => S.repaintTarget, target => { if (target) void applyTarget() })
+
 // 批次被上层切换时，源图批次默认跟随（仅当用户没手动选过或原本跟随）
 watch(() => S.batch, v => {
   if (!sourceBatch.value || sourceBatch.value === 0) sourceBatch.value = v
@@ -475,7 +506,7 @@ watch(() => S.batch, v => {
     <div class="rpbody">
       <!-- 源图 -->
       <aside class="sources" aria-label="选择源图">
-        <div class="sh"><b>作品</b><span class="mono dim">{{ rows.length }}</span></div>
+        <div class="sh"><b>作品</b><span class="mono dim" title="按最新生成排序，只列出最近 50 张">最近 {{ rows.length }} 张</span></div>
         <div v-if="listError" class="listmsg" role="alert">{{ listError }} <button class="ghost tiny" @click="loadSources">重试</button></div>
         <div v-else-if="loading && !rows.length" class="listmsg">读取中…</div>
         <div v-else-if="!rows.length" class="listmsg">当前批次还没有作品</div>
@@ -624,10 +655,10 @@ watch(() => S.batch, v => {
 .sh{display:flex;align-items:center;justify-content:space-between;padding:var(--sp2) var(--sp3);font-size:var(--fs-card);
   color:var(--text-secondary);border-bottom:1px solid var(--border-subtle);flex:none}
 .listmsg{padding:var(--sp4) var(--sp3);color:var(--text-secondary);font-size:var(--fs-card);display:flex;flex-wrap:wrap;gap:var(--sp2);align-items:center}
-.thumbs{flex:1;min-height:0;overflow:auto;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp2);
+.thumbs{flex:1;min-height:0;overflow:auto;display:grid;grid-template-columns:minmax(0,1fr);gap:var(--sp2);
   align-content:start;padding:var(--sp2)}
-.thumb{position:relative;display:block;padding:0;border:1px solid var(--border-subtle);background:var(--bg-app);border-radius:var(--r-sm);
-  overflow:hidden;aspect-ratio:1;cursor:pointer;min-width:0}
+.thumb{position:relative;display:block;width:100%;padding:0;border:1px solid var(--border-subtle);background:var(--bg-app);border-radius:var(--r-sm);
+  overflow:hidden;aspect-ratio:4/3;cursor:pointer;min-width:0}
 .thumb img{width:100%;height:100%;object-fit:cover;display:block}
 .thumb span{position:absolute;left:4px;bottom:4px;font-size:var(--fs-hint);padding:0 4px;border-radius:2px;background:#000000b0;color:#fff}
 .thumb:hover{border-color:var(--border-selected)}

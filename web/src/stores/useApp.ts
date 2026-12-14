@@ -51,6 +51,8 @@ export const S = reactive({
   galleryFocus: 0,
   galleryFocusViewer: false,
   matrixSource: null as { batch: number; imageId: number } | null,
+  // 从作品画廊右键「送去图片重绘」交给图片重绘工作区选中的作品
+  repaintTarget: null as { id: number } | null,
   viewScope: 'batch' as 'batch' | 'all' | 'fav',
   caps: { samplers: [] as string[], schedulers: [] as string[], samplers_advanced: [] as string[],
           schedulers_advanced: [] as string[], stale: true, fetched_at: 0 },

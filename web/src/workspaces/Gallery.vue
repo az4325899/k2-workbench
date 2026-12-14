@@ -668,7 +668,12 @@ function openCtx(im: ImageRow, e: MouseEvent) {
   focus.value = Math.max(0, rows.value.findIndex(x => x.id === im.id))
   S.detailId = im.id
   lastPick.value = im.id
-  ctx.value = { x: Math.min(e.clientX, window.innerWidth - 190), y: Math.min(e.clientY, window.innerHeight - 210), im }
+  ctx.value = { x: Math.min(e.clientX, window.innerWidth - 190), y: Math.min(e.clientY, window.innerHeight - 260), im }
+}
+function sendRepaint(im: ImageRow) {
+  ctx.value = null
+  S.repaintTarget = { id: im.id }
+  S.ws = 'repaint'
 }
 function copyTaskId(im: ImageRow) {
   navigator.clipboard.writeText(String(im.task_id)).then(() => say('已复制任务号 ' + im.task_id)).catch(() => {})
@@ -1119,6 +1124,7 @@ const ratioOpts = computed(() => {
       <button @click="copyTaskId(ctx.im)">复制任务号</button>
       <button @click="openFile(ctx.im)">打开文件位置</button>
       <button v-if="reviewFolder" @click="openFile(ctx.im, true)">打开原图位置</button>
+      <button @click="sendRepaint(ctx.im)">送去图片重绘</button>
       <button @click="chooseSample(ctx.im)">设为 LoRA 样图…</button>
       <button @click="clearSelection(); sel.add(ctx.im.id); reuseOpen = true; ctx = null">复用配置…</button>
       <button :disabled="!S.batch" @click="S.matrixSource = { batch: S.batch, imageId: ctx.im.id }; S.ws = 'matrix'; ctx = null">用作矩阵基础</button>
