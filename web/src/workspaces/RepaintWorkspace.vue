@@ -1,0 +1,685 @@
+<script setup lang="ts">
+// 图片重绘：在作品上涂抹遮罩，只重绘涂抹区域（局部裁剪 → 遮罩采样 → 回贴原图）
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import Icon from '../components/Icon.vue'
+import { api, type ImageRow } from '../api'
+import { S, say, openBatchTasks, refresh } from '../stores/useApp'
+
+const rows = ref<ImageRow[]>([])
+const loading = ref(false)
+const listError = ref('')
+const sourceBatch = ref(0)
+
+const source = ref<ImageRow | null>(null)
+const natW = ref(0)
+const natH = ref(0)
+const imgReady = ref(false)
+const imgFailed = ref(false)
+
+const stageEl = ref<HTMLElement>()
+const canvasEl = ref<HTMLCanvasElement>()
+const imgEl = ref<HTMLImageElement>()
+const vp = reactive({ w: 0, h: 0 })
+const zoom = ref(1)
+
+const tool = ref<'brush' | 'eraser'>('brush')
+const brushPx = ref(64)
+const coverage = ref(0)
+const ink = ref(false)
+const hover = ref<{ x: number; y: number } | null>(null)
+const drawing = ref(false)
+
+const busy = ref(false)
+const notice = ref<{ kind: 'ok' | 'err'; text: string; task?: number; batch?: number } | null>(null)
+const showAdv = ref(false)
+
+const form = reactive({
+  prompt: '',
+  negative: '',
+  denoise: 0.6,
+  steps: '' as string,
+  seedMode: 'random' as 'random' | 'fixed',
+  seed: '',
+  feather: 12,
+  mode: 'auto' as 'auto' | 'full',
+  edge: 1024,
+  batch: 0,
+})
+
+const dims = computed(() => {
+  const s = source.value
+  if (!s) return { w: 0, h: 0 }
+  return { w: natW.value || s.w || 0, h: natH.value || s.h || 0 }
+})
+const fit = computed(() => {
+  const { w, h } = dims.value
+  if (!w || !h || !vp.w || !vp.h) return 1
+  return Math.max(0.02, Math.min((vp.w - 28) / w, (vp.h - 28) / h, 2))
+})
+const zoomPct = computed(() => Math.round(zoom.value * 100))
+const boardStyle = computed(() => {
+  const { w, h } = dims.value
+  const s = fit.value * zoom.value
+  return { width: `${Math.max(1, Math.round(w * s))}px`, height: `${Math.max(1, Math.round(h * s))}px` }
+})
+const snap = computed<any>(() => {
+  try { return JSON.parse(source.value?.snapshot || '{}') || {} } catch { return {} }
+})
+const srcSteps = computed<number | null>(() => {
+  const v = Number(snap.value?.steps)
+  return Number.isFinite(v) && v > 0 ? v : null
+})
+const srcCfg = computed<string>(() => {
+  const v = snap.value?.cfg
+  return v === undefined || v === null || v === '' ? '—' : String(v)
+})
+const batchOptions = computed(() => S.batches.filter(b => !b.archived))
+const targetBatches = computed(() => S.batches.filter(b => !b.archived || b.id === form.batch))
+
+const cursorStyle = computed(() => {
+  if (!hover.value || !dims.value.w) return {}
+  const { w, h } = dims.value
+  const d = brushPx.value
+  return { left: `${(hover.value.x / w) * 100}%`, top: `${(hover.value.y / h) * 100}%`, width: `${(d / w) * 100}%`, height: `${(d / h) * 100}%` }
+})
+const coverageText = computed(() => (coverage.value > 0 && coverage.value < 0.1 ? '<0.1%' : `${coverage.value.toFixed(1)}%`))
+
+/* ---------------- 源图列表 ---------------- */
+async function loadSources() {
+  const batch = sourceBatch.value
+  if (!batch) { rows.value = []; return }
+  loading.value = true
+  listError.value = ''
+  try {
+    const res = await api.images(batch, { limit: 60 })
+    if (batch !== sourceBatch.value) return
+    rows.value = res.items
+  } catch (e: any) {
+    listError.value = e?.message || '读取作品失败'
+    rows.value = []
+  } finally {
+    if (batch === sourceBatch.value) loading.value = false
+  }
+}
+
+function thumbOf(id: number) { return `/api/thumb?id=${id}&w=240` }
+
+function pickSource(row: ImageRow) {
+  if (source.value?.id === row.id) return
+  source.value = row
+  natW.value = 0
+  natH.value = 0
+  imgReady.value = false
+  imgFailed.value = false
+  zoom.value = 1
+  notice.value = null
+  resetMask()
+  form.prompt = row.prompt || ''
+  form.negative = row.neg || ''
+  form.steps = ''
+  form.seedMode = 'random'
+  form.seed = ''
+  form.denoise = 0.6
+  form.feather = 12
+  form.mode = 'auto'
+  const ownBatch = row.batch_id && S.batches.some(b => b.id === row.batch_id && !b.archived)
+  form.batch = ownBatch ? Number(row.batch_id) : (S.batch || row.batch_id || 0)
+}
+
+/* ---------------- 画布 ---------------- */
+let ctx: CanvasRenderingContext2D | null = null
+const undoStack = ref<string[]>([])
+const redoStack = ref<string[]>([])
+let lastPoint: { x: number; y: number } | null = null
+let activePointer = -1
+
+function onImageLoad() {
+  const el = canvasEl.value
+  const img = imgEl.value
+  natW.value = img?.naturalWidth || source.value?.w || 0
+  natH.value = img?.naturalHeight || source.value?.h || 0
+  if (el) {
+    el.width = natW.value
+    el.height = natH.value
+    ctx = el.getContext('2d')
+    if (ctx) ctx.clearRect(0, 0, el.width, el.height)
+  }
+  imgReady.value = true
+  resetMask()
+}
+function onImageFail() { imgReady.value = false; imgFailed.value = true }
+
+function resetMask() {
+  undoStack.value = []
+  redoStack.value = []
+  lastPoint = null
+  drawing.value = false
+  ink.value = false
+  coverage.value = 0
+  hover.value = null
+  if (ctx && canvasEl.value) ctx.clearRect(0, 0, canvasEl.value.width, canvasEl.value.height)
+}
+
+function pushUndo() {
+  const cv = canvasEl.value
+  if (!cv) return
+  try {
+    undoStack.value.push(cv.toDataURL('image/png'))
+    if (undoStack.value.length > 14) undoStack.value.shift()
+    redoStack.value = []
+  } catch { /* 内存不足时放弃撤销，不影响绘制 */ }
+}
+
+function pointOf(e: PointerEvent) {
+  const cv = canvasEl.value!
+  const r = cv.getBoundingClientRect()
+  return { x: (e.clientX - r.left) / r.width * cv.width, y: (e.clientY - r.top) / r.height * cv.height }
+}
+
+function styleBrush(c: CanvasRenderingContext2D) {
+  c.lineCap = 'round'
+  c.lineJoin = 'round'
+  c.lineWidth = brushPx.value
+  if (tool.value === 'eraser') {
+    c.globalCompositeOperation = 'destination-out'
+    c.strokeStyle = '#000'
+    c.fillStyle = '#000'
+  } else {
+    c.globalCompositeOperation = 'source-over'
+    c.strokeStyle = 'rgba(255,72,92,0.62)'
+    c.fillStyle = 'rgba(255,72,92,0.62)'
+  }
+}
+
+function down(e: PointerEvent) {
+  if (!ctx || !imgReady.value || e.button !== 0) return
+  e.preventDefault()
+  canvasEl.value?.setPointerCapture(e.pointerId)
+  activePointer = e.pointerId
+  pushUndo()
+  drawing.value = true
+  lastPoint = pointOf(e)
+  hover.value = lastPoint
+  styleBrush(ctx)
+  ctx.beginPath()
+  ctx.arc(lastPoint.x, lastPoint.y, brushPx.value / 2, 0, Math.PI * 2)
+  ctx.fill()
+}
+
+function move(e: PointerEvent) {
+  if (!canvasEl.value || !imgReady.value) return
+  const p = pointOf(e)
+  hover.value = p
+  if (!drawing.value || !ctx || e.pointerId !== activePointer || !lastPoint) return
+  e.preventDefault()
+  styleBrush(ctx)
+  ctx.beginPath()
+  ctx.moveTo(lastPoint.x, lastPoint.y)
+  ctx.lineTo(p.x, p.y)
+  ctx.stroke()
+  lastPoint = p
+}
+
+function up(e: PointerEvent) {
+  if (e.pointerId !== activePointer) return
+  activePointer = -1
+  if (!drawing.value) return
+  drawing.value = false
+  lastPoint = null
+  recalcCoverage()
+}
+
+function leave() { if (!drawing.value) hover.value = null }
+
+function recalcCoverage() {
+  const cv = canvasEl.value
+  if (!cv) { coverage.value = 0; ink.value = false; return }
+  const c = cv.getContext('2d', { willReadFrequently: true })
+  if (!c) return
+  const data = c.getImageData(0, 0, cv.width, cv.height).data
+  const step = cv.width * cv.height > 2400000 ? 11 : 1
+  let hit = 0, total = 0
+  for (let p = 0; p < cv.width * cv.height; p += step) {
+    total += 1
+    if (data[p * 4 + 3] > 24) hit += 1
+  }
+  ink.value = hit > 0
+  coverage.value = total ? (hit * step) / (cv.width * cv.height) * 100 : 0
+}
+
+function restoreSnapshot(url: string) {
+  const cv = canvasEl.value
+  if (!cv || !ctx) return
+  const img = new Image()
+  img.onload = () => {
+    ctx!.globalCompositeOperation = 'source-over'
+    ctx!.clearRect(0, 0, cv.width, cv.height)
+    ctx!.drawImage(img, 0, 0)
+    recalcCoverage()
+  }
+  img.src = url
+}
+
+function doUndo() {
+  const cv = canvasEl.value
+  if (!cv || !undoStack.value.length) return
+  try { redoStack.value.push(cv.toDataURL('image/png')) } catch { /* ignore */ }
+  const prev = undoStack.value.pop()!
+  restoreSnapshot(prev)
+}
+function doRedo() {
+  const cv = canvasEl.value
+  if (!cv || !redoStack.value.length) return
+  try { undoStack.value.push(cv.toDataURL('image/png')) } catch { /* ignore */ }
+  const next = redoStack.value.pop()!
+  restoreSnapshot(next)
+}
+function clearMask() {
+  const cv = canvasEl.value
+  if (!cv || !ctx) return
+  if (ink.value) pushUndo()
+  ctx.globalCompositeOperation = 'source-over'
+  ctx.clearRect(0, 0, cv.width, cv.height)
+  ink.value = false
+  coverage.value = 0
+  redoStack.value = []
+}
+
+function exportMask(): string | null {
+  const cv = canvasEl.value
+  if (!cv) return null
+  const W = cv.width, H = cv.height
+  const c = cv.getContext('2d', { willReadFrequently: true })
+  if (!c) return null
+  const src = c.getImageData(0, 0, W, H).data
+  const out = document.createElement('canvas')
+  out.width = W
+  out.height = H
+  const octx = out.getContext('2d')!
+  const img = octx.createImageData(W, H)
+  const d = img.data
+  for (let i = 0, j = 0; i < src.length; i += 4, j += 4) {
+    const on = src[i + 3] > 24
+    d[j] = d[j + 1] = d[j + 2] = on ? 255 : 0
+    d[j + 3] = 255
+  }
+  octx.putImageData(img, 0, 0)
+  return out.toDataURL('image/png')
+}
+
+function setZoom(next: number) { zoom.value = Math.max(0.5, Math.min(4, next)) }
+
+/* ---------------- 提交 ---------------- */
+async function submit() {
+  if (!source.value || !imgReady.value || busy.value) return
+  if (!ink.value) { notice.value = { kind: 'err', text: '请先在图上涂抹要重绘的区域' }; return }
+  let steps: number | null = null
+  if (String(form.steps).trim() !== '') {
+    const v = Number(form.steps)
+    if (!Number.isInteger(v) || v < 1 || v > 80) { notice.value = { kind: 'err', text: '步数需为 1–80 的整数，留空沿用原图' }; return }
+    steps = v
+  }
+  let seed: number | null = null
+  if (form.seedMode === 'fixed') {
+    const v = Number(String(form.seed).trim())
+    if (String(form.seed).trim() === '' || !Number.isInteger(v) || v < 0) { notice.value = { kind: 'err', text: '固定种子需为非负整数' }; return }
+    seed = v
+  }
+  const mask = exportMask()
+  if (!mask) { notice.value = { kind: 'err', text: '遮罩导出失败' }; return }
+  busy.value = true
+  notice.value = null
+  try {
+    const r = await api.inpaint(source.value.id, {
+      mask,
+      prompt: form.prompt.trim(),
+      negative: form.negative,
+      denoise: Number(form.denoise),
+      steps,
+      seed,
+      feather: Number(form.feather),
+      mode: form.mode,
+      edge: Number(form.edge),
+      batch: Number(form.batch) || undefined,
+    })
+    const tid = r.tasks[0] || r.existing[0]
+    const existed = !r.tasks.length
+    let runMsg = ''
+    if (!existed) {
+      try {
+        const run = await api.run(r.batch, [tid], 'append')
+        if (!run.ok) runMsg = `（未能自动开始：${run.error || '队列未就绪'}）`
+      } catch (e: any) { runMsg = `（未能自动开始：${e?.message || '队列未就绪'}）` }
+    }
+    const text = existed ? `相同参数的任务 #${tid} 已存在，未重复创建` : `已加入队列并开始 · 任务 #${tid}${runMsg}`
+    notice.value = { kind: 'ok', text, task: tid, batch: r.batch }
+    say(existed ? `任务 #${tid} 已存在` : `局部重绘已提交 · 任务 #${tid}`)
+    if (!existed) clearMask()
+    void refresh().catch(() => {})
+  } catch (e: any) {
+    notice.value = { kind: 'err', text: e?.message || '提交失败' }
+  } finally {
+    busy.value = false
+  }
+}
+
+function gotoQueue() {
+  if (notice.value?.batch) openBatchTasks(notice.value.batch, 'all')
+  else S.ws = 'queue'
+}
+function gotoGallery() {
+  if (notice.value?.batch) S.galleryBatch = notice.value.batch
+  S.ws = 'gallery'
+}
+
+/* ---------------- 生命周期 ---------------- */
+let ro: ResizeObserver | undefined
+let persistTimer: number | undefined
+let restoring = true
+
+function measure() {
+  const el = stageEl.value
+  if (!el) return
+  vp.w = el.clientWidth
+  vp.h = el.clientHeight
+}
+
+function saveSettings() {
+  if (restoring) return
+  window.clearTimeout(persistTimer)
+  persistTimer = window.setTimeout(() => {
+    try {
+      localStorage.setItem('ks_repaint', JSON.stringify({
+        tool: tool.value, brush: brushPx.value, denoise: form.denoise, feather: form.feather,
+        edge: form.edge, mode: form.mode, sourceBatch: sourceBatch.value,
+      }))
+    } catch { /* ignore */ }
+  }, 300)
+}
+
+function onKey(e: KeyboardEvent) {
+  if (S.ws !== 'repaint' || e.defaultPrevented || e.isComposing) return
+  const t = e.target as HTMLElement | null
+  if (t && (['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName) || t.isContentEditable)) return
+  if (document.querySelector('dialog[open], .vw, .card-mask, .task-mask, .batch-mask')) return
+  const k = e.key.toLowerCase()
+  const meta = e.ctrlKey || e.metaKey
+  if (meta && k === 'z') { e.preventDefault(); if (e.shiftKey) doRedo(); else doUndo(); return }
+  if (meta && k === 'y') { e.preventDefault(); doRedo(); return }
+  if (meta || e.altKey) return
+  if (k === 'b') tool.value = 'brush'
+  else if (k === 'e') tool.value = 'eraser'
+  else if (e.key === '[') brushPx.value = Math.max(8, Math.round(brushPx.value / 1.25))
+  else if (e.key === ']') brushPx.value = Math.min(400, Math.round(brushPx.value * 1.25))
+}
+
+onMounted(() => {
+  try {
+    const saved = JSON.parse(localStorage.getItem('ks_repaint') || '{}') || {}
+    if (saved.tool === 'brush' || saved.tool === 'eraser') tool.value = saved.tool
+    if (Number.isFinite(saved.brush)) brushPx.value = Math.max(8, Math.min(400, Math.round(saved.brush)))
+    if (Number.isFinite(saved.denoise)) form.denoise = Math.max(0.2, Math.min(0.95, saved.denoise))
+    if (Number.isFinite(saved.feather)) form.feather = Math.max(0, Math.min(48, Math.round(saved.feather)))
+    if ([768, 1024, 1280, 1536].includes(saved.edge)) form.edge = saved.edge
+    if (saved.mode === 'auto' || saved.mode === 'full') form.mode = saved.mode
+    if (Number.isFinite(saved.sourceBatch)) sourceBatch.value = saved.sourceBatch
+  } catch { /* ignore */ }
+  restoring = false
+  if (!sourceBatch.value) sourceBatch.value = S.batch || batchOptions.value[0]?.id || 0
+  if (!batchOptions.value.some(b => b.id === sourceBatch.value) && batchOptions.value.length) {
+    sourceBatch.value = batchOptions.value[0].id
+  }
+  void loadSources()
+  window.addEventListener('keydown', onKey)
+  nextTick(() => {
+    measure()
+    if (stageEl.value && 'ResizeObserver' in window) {
+      ro = new ResizeObserver(() => measure())
+      ro.observe(stageEl.value)
+    }
+  })
+  watch(() => [tool.value, brushPx.value, form.denoise, form.feather, form.edge, form.mode, sourceBatch.value], saveSettings)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKey)
+  ro?.disconnect()
+  window.clearTimeout(persistTimer)
+})
+
+watch(sourceBatch, (value, old) => {
+  if (value === old) return
+  if (source.value && source.value.batch_id !== value) source.value = null
+  void loadSources()
+})
+
+// 批次被上层切换时，源图批次默认跟随（仅当用户没手动选过或原本跟随）
+watch(() => S.batch, v => {
+  if (!sourceBatch.value || sourceBatch.value === 0) sourceBatch.value = v
+})
+</script>
+
+<template>
+  <section class="rp">
+    <header class="rpbar">
+      <h1 class="ttl">图片重绘</h1>
+      <span class="hint">在作品上涂抹要替换的区域，只重绘涂抹处；未涂抹的像素保持原图。</span>
+      <div class="grow"></div>
+      <label class="mono dim">源图批次</label>
+      <select v-model.number="sourceBatch" class="batchsel" aria-label="源图批次">
+        <option v-for="b in batchOptions" :key="b.id" :value="b.id">{{ b.name }}</option>
+      </select>
+      <button class="ghost tiny" :disabled="loading || !sourceBatch" @click="loadSources">刷新</button>
+    </header>
+
+    <div class="rpbody">
+      <!-- 源图 -->
+      <aside class="sources" aria-label="选择源图">
+        <div class="sh"><b>作品</b><span class="mono dim">{{ rows.length }}</span></div>
+        <div v-if="listError" class="listmsg" role="alert">{{ listError }} <button class="ghost tiny" @click="loadSources">重试</button></div>
+        <div v-else-if="loading && !rows.length" class="listmsg">读取中…</div>
+        <div v-else-if="!rows.length" class="listmsg">当前批次还没有作品</div>
+        <div class="thumbs scroll">
+          <button v-for="im in rows" :key="im.id" class="thumb" :class="{ on: source?.id === im.id }" :title="`作品 #${im.id} · ${im.name || ''}`"
+                  :aria-label="`选择作品 ${im.id}`" :aria-pressed="source?.id === im.id" @click="pickSource(im)">
+            <img :src="thumbOf(im.id)" loading="lazy" alt="" />
+            <span class="mono">{{ im.id }}</span>
+          </button>
+        </div>
+      </aside>
+
+      <!-- 画布 -->
+      <main class="center">
+        <div class="tools" role="toolbar" aria-label="涂抹工具">
+          <button class="ghost tiny" :aria-pressed="tool === 'brush'" :class="{ on: tool === 'brush' }" title="画笔 (B)" @click="tool = 'brush'"><Icon n="edit" :s="14" />画笔</button>
+          <button class="ghost tiny" :aria-pressed="tool === 'eraser'" :class="{ on: tool === 'eraser' }" title="橡皮 (E)" @click="tool = 'eraser'">橡皮</button>
+          <label class="bs"><span class="dim">笔刷</span>
+            <input v-model.number="brushPx" type="range" min="8" max="300" step="2" aria-label="笔刷大小" />
+            <span class="mono num">{{ brushPx }}px</span>
+          </label>
+          <span class="sep"></span>
+          <button class="ghost tiny" :disabled="!undoStack.length" title="撤销 (Ctrl+Z)" @click="doUndo">撤销</button>
+          <button class="ghost tiny" :disabled="!redoStack.length" title="重做 (Ctrl+Shift+Z)" @click="doRedo">重做</button>
+          <button class="ghost tiny" :disabled="!ink" title="清空遮罩" @click="clearMask">清空</button>
+          <span class="sep"></span>
+          <button class="ghost tiny" title="缩小" @click="setZoom(zoom / 1.25)">−</button>
+          <button class="ghost tiny" title="适应窗口" @click="zoom = 1">{{ zoomPct }}%</button>
+          <button class="ghost tiny" title="放大" @click="setZoom(zoom * 1.25)">＋</button>
+          <div class="grow"></div>
+          <span class="mono dim" title="涂抹面积占整张图的比例">遮罩 {{ coverageText }}</span>
+        </div>
+
+        <div ref="stageEl" class="stage scroll" :class="{ panning: zoom > 1 }">
+          <div v-if="!source" class="empty">
+            <Icon n="edit" :s="28" />
+            <b>从左侧选一张作品开始重绘</b>
+            <span class="hint">步骤：选图 → 涂抹要替换的区域 → 修改提示词 → 开始重绘</span>
+          </div>
+          <div v-else class="board" :style="boardStyle" @pointerleave="leave">
+            <img ref="imgEl" class="src" :src="`/api/full?id=${source.id}`" alt="源图" draggable="false" @load="onImageLoad" @error="onImageFail" />
+            <canvas v-show="imgReady" ref="canvasEl" :class="tool" aria-label="涂抹遮罩画布"
+                    @pointerdown="down" @pointermove="move" @pointerup="up" @pointercancel="up" @pointerleave="leave" @contextmenu.prevent></canvas>
+            <div v-if="imgReady && hover" class="cursor" :style="cursorStyle"></div>
+            <div v-if="imgFailed" class="overlay">源图文件缺失或无法读取</div>
+            <div v-else-if="!imgReady" class="overlay">正在载入源图…</div>
+          </div>
+        </div>
+      </main>
+
+      <!-- 参数 -->
+      <aside class="params" aria-label="重绘参数">
+        <div class="pbody scroll">
+        <div v-if="source" class="srcinfo">
+          <b>作品 #{{ source.id }}</b>
+          <span class="mono">{{ dims.w }} × {{ dims.h }}</span>
+          <small class="hint">原图：步数 {{ srcSteps ?? '—' }} · CFG {{ srcCfg }}<template v-if="snap.sampler"> · {{ snap.sampler }} / {{ snap.scheduler }}</template></small>
+        </div>
+        <div v-else class="srcinfo empty-info">尚未选择源图</div>
+
+        <label class="field">涂抹区域要变成什么（提示词）
+          <textarea v-model="form.prompt" rows="5" placeholder="描述涂抹区域的目标内容，例如：a red knitted scarf with fringe" :disabled="!source"></textarea>
+          <small class="hint">已带入原图提示词；改成局部描述效果更准，留空则沿用原图提示词。保留原提示词里的 LoRA 触发词，风格更稳。</small>
+        </label>
+
+        <label class="field">重绘强度 <span class="mono val">{{ Number(form.denoise).toFixed(2) }}</span>
+          <input v-model.number="form.denoise" type="range" min="0.2" max="0.95" step="0.05" aria-label="重绘强度" />
+          <small class="hint">越大改动越多；局部换物建议 0.55–0.75，微调 0.35–0.5。</small>
+        </label>
+
+        <button class="advtoggle" :aria-expanded="showAdv" @click="showAdv = !showAdv">{{ showAdv ? '收起高级选项' : '高级选项（步数、种子、羽化、批次）' }}</button>
+
+        <template v-if="showAdv">
+          <div class="grid2">
+            <label class="field">步数
+              <input v-model="form.steps" type="number" min="1" max="80" step="1" :placeholder="srcSteps ? `沿用原图 ${srcSteps}` : '沿用原图'" />
+            </label>
+            <label class="field">采样长边
+              <select v-model.number="form.edge">
+                <option :value="768">768</option><option :value="1024">1024</option>
+                <option :value="1280">1280</option><option :value="1536">1536</option>
+              </select>
+            </label>
+          </div>
+          <div class="grid2">
+            <label class="field">裁剪模式
+              <select v-model="form.mode">
+                <option value="auto">自动局部（推荐）</option>
+                <option value="full">整张图参与</option>
+              </select>
+            </label>
+            <div class="field">种子
+              <div class="row">
+                <button class="ghost tiny" :class="{ on: form.seedMode === 'random' }" :aria-pressed="form.seedMode === 'random'" @click="form.seedMode = 'random'">随机</button>
+                <button class="ghost tiny" :class="{ on: form.seedMode === 'fixed' }" :aria-pressed="form.seedMode === 'fixed'" @click="form.seedMode = 'fixed'">固定</button>
+                <input v-model="form.seed" class="seedin" type="number" min="0" step="1" placeholder="种子" :disabled="form.seedMode !== 'fixed'" />
+              </div>
+            </div>
+          </div>
+          <label class="field">羽化 <span class="mono val">{{ form.feather }}px</span>
+            <input v-model.number="form.feather" type="range" min="0" max="48" step="2" aria-label="羽化像素" />
+            <small class="hint">只在涂抹区域内侧做渐变过渡，区域外仍是原图像素。</small>
+          </label>
+          <label class="field">反向提示词
+            <textarea v-model="form.negative" rows="2" placeholder="沿用原图反向提示词"></textarea>
+          </label>
+        </template>
+
+        <label class="field">目标批次（重绘结果存放处）
+          <select v-model.number="form.batch" :disabled="!source">
+            <option v-for="b in targetBatches" :key="b.id" :value="b.id">{{ b.name }}</option>
+          </select>
+        </label>
+        </div>
+
+        <div class="pfoot">
+          <div v-if="notice" class="notice" :class="notice.kind" role="status">
+            <span>{{ notice.text }}</span>
+            <div class="row">
+              <button v-if="notice.kind === 'ok'" class="ghost tiny" @click="gotoQueue">去任务中心</button>
+              <button v-if="notice.kind === 'ok'" class="ghost tiny" @click="gotoGallery">去作品画廊</button>
+            </div>
+          </div>
+          <button class="primary submit" :disabled="!source || !imgReady || busy || !ink" @click="submit">
+            {{ busy ? '提交中…' : ink ? '开始重绘' : '先在图上涂抹遮罩' }}
+          </button>
+          <p class="hint foot-hint">提交后自动开始该任务；结果为一张新作品，原图保留。每一步都可复现（快照含遮罩与参数）。</p>
+        </div>
+      </aside>
+    </div>
+  </section>
+</template>
+
+<style scoped>
+.rp{grid-column:2;grid-row:2;display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--bg-canvas);font-size:var(--fs-body)}
+.rpbar{display:flex;align-items:center;gap:var(--sp3);padding:var(--sp2) var(--sp3);background:var(--bg-surface);
+  border-bottom:1px solid var(--border-subtle);flex:none;min-width:0}
+.rpbar .ttl{margin:0;font-size:var(--fs-section);font-weight:600;color:var(--text-primary);white-space:nowrap}
+.rpbar .hint{font-size:var(--fs-card);color:var(--text-secondary);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rpbar .grow{flex:1}
+.batchsel{width:170px;flex:none}
+.rpbar button{flex:none;white-space:nowrap}
+.rpbody{flex:1;min-height:0;display:grid;grid-template-columns:clamp(150px,11vw,200px) minmax(0,1fr) clamp(286px,21vw,330px)}
+
+.sources{display:flex;flex-direction:column;min-height:0;min-width:0;background:var(--bg-surface);border-right:1px solid var(--border-subtle)}
+.sh{display:flex;align-items:center;justify-content:space-between;padding:var(--sp2) var(--sp3);font-size:var(--fs-card);
+  color:var(--text-secondary);border-bottom:1px solid var(--border-subtle);flex:none}
+.listmsg{padding:var(--sp4) var(--sp3);color:var(--text-secondary);font-size:var(--fs-card);display:flex;flex-wrap:wrap;gap:var(--sp2);align-items:center}
+.thumbs{flex:1;min-height:0;overflow:auto;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp2);
+  align-content:start;padding:var(--sp2)}
+.thumb{position:relative;display:block;padding:0;border:1px solid var(--border-subtle);background:var(--bg-app);border-radius:var(--r-sm);
+  overflow:hidden;aspect-ratio:1;cursor:pointer;min-width:0}
+.thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.thumb span{position:absolute;left:4px;bottom:4px;font-size:var(--fs-hint);padding:0 4px;border-radius:2px;background:#000000b0;color:#fff}
+.thumb:hover{border-color:var(--border-selected)}
+.thumb.on{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
+
+.center{display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--bg-canvas)}
+.tools{display:flex;align-items:center;gap:var(--sp1);flex-wrap:wrap;padding:var(--sp1) var(--sp3);flex:none;
+  background:var(--bg-surface);border-bottom:1px solid var(--border-subtle);font-size:var(--fs-card)}
+.tools button{white-space:nowrap}
+.tools .on{background:var(--bg-selected);color:var(--text-primary);border-color:var(--border-selected)}
+.tools .sep{width:1px;height:16px;background:var(--border-default);margin:0 var(--sp1)}
+.tools .grow{flex:1}
+.bs{display:flex;align-items:center;gap:6px;font-size:var(--fs-card);color:var(--text-secondary);white-space:nowrap}
+.bs input{width:110px}
+.tools .num{width:44px;text-align:right;color:var(--text-secondary)}
+.stage{position:relative;flex:1;min-height:0;overflow:auto;padding:14px;display:flex}
+.empty{display:flex;flex-direction:column;align-items:center;gap:var(--sp2);color:var(--text-group);text-align:center;padding:var(--sp6)}
+.empty b{color:var(--text-secondary);font-size:var(--fs-section);font-weight:600}
+.board{position:relative;flex:none;margin:auto;background:#000;box-shadow:0 0 0 1px var(--border-subtle);user-select:none;touch-action:none}
+.board img.src{display:block;width:100%;height:100%;-webkit-user-drag:none;pointer-events:none}
+.board canvas{position:absolute;inset:0;width:100%;height:100%;cursor:crosshair;touch-action:none}
+.board .cursor{position:absolute;border-radius:50%;border:1px solid #fff;box-shadow:0 0 0 1px #000a,inset 0 0 0 1px #0006;
+  transform:translate(-50%,-50%);pointer-events:none}
+.board .overlay{position:absolute;inset:0;display:grid;place-items:center;color:#e5e5e5;background:#000000a8;font-size:var(--fs-card)}
+
+.params{display:flex;flex-direction:column;min-height:0;overflow:hidden;
+  background:var(--bg-surface);border-left:1px solid var(--border-subtle);min-width:0}
+.pbody{flex:1;min-height:0;overflow:auto;padding:var(--sp3);display:flex;flex-direction:column;gap:var(--sp3)}
+.pfoot{flex:none;padding:var(--sp2) var(--sp3) var(--sp3);border-top:1px solid var(--border-subtle);background:var(--bg-surface);
+  display:flex;flex-direction:column;gap:var(--sp2)}
+.srcinfo{display:flex;flex-direction:column;gap:2px;padding:var(--sp2);background:var(--bg-elevated);border:1px solid var(--border-subtle);border-radius:var(--r-sm)}
+.srcinfo b{font-weight:600;color:var(--text-primary);font-size:var(--fs-card)}
+.srcinfo .mono{font-size:var(--fs-hint);color:var(--text-secondary)}
+.srcinfo .hint{font-size:var(--fs-hint);color:var(--text-group);overflow-wrap:anywhere}
+.srcinfo.empty-info{color:var(--text-group)}
+.field{display:flex;flex-direction:column;gap:4px;font-size:var(--fs-label);color:var(--text-secondary);min-width:0}
+.field textarea,.field input,.field select{width:100%;min-width:0}
+.field .hint{font-size:var(--fs-hint);color:var(--text-group);line-height:1.45}
+.field .val,.field .mono.val{color:var(--text-primary);font-size:var(--fs-hint);margin-left:6px}
+.advtoggle{align-self:flex-start;background:transparent;border:0;box-shadow:none;color:var(--text-secondary);
+  padding:0;height:auto;font-size:var(--fs-card);text-decoration:underline;text-underline-offset:2px}
+.advtoggle:hover{color:var(--text-primary);background:transparent}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:var(--sp2)}
+.row{display:flex;align-items:center;gap:var(--sp1);flex-wrap:wrap}
+.row .on{background:var(--bg-selected);color:var(--text-primary);border-color:var(--border-selected)}
+.seedin{width:96px;flex:1 1 72px;min-width:0}
+.notice{display:flex;flex-direction:column;gap:var(--sp1);padding:var(--sp2);border-radius:var(--r-sm);font-size:var(--fs-card);
+  border:1px solid var(--border-default);background:var(--bg-app);color:var(--text-secondary);overflow-wrap:anywhere}
+.notice.ok{border-left:2px solid var(--accent);color:var(--text-primary)}
+.notice.err{border-left:2px solid var(--danger);color:var(--danger)}
+.notice .row{flex-wrap:wrap}
+.submit{width:100%;height:calc(36px * var(--ui-scale));font-size:var(--fs-body);font-weight:600;flex:none}
+.foot-hint{font-size:var(--fs-hint);color:var(--text-group);line-height:1.5;margin:0}
+@media(max-height:700px){.rpbar .hint{display:none}}
+</style>

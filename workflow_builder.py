@@ -194,6 +194,148 @@ def build_refine_workflow(source: dict, image: str | None, seed: int, width: int
     return graph
 
 
+def inpaint_plan(bbox: tuple[int, int, int, int], width: int, height: int,
+                 mode: str = "auto", edge: int = 1024) -> dict:
+    """局部重绘的裁剪框与采样尺寸。bbox=(left, top, right, bottom)，像素坐标。
+
+    auto：外接框外扩 35%（至少 96px）并对齐 16，等比放大到长边 edge（最多 2 倍）；
+    full：整张图参与采样，长边缩到 edge 以内。
+    """
+    left, top, right, bottom = [int(v) for v in bbox]
+    left, top = max(0, left), max(0, top)
+    right, bottom = min(width, right), min(height, bottom)
+    if width < 64 or height < 64:
+        raise ValueError("源图尺寸过小，无法局部重绘")
+    if right <= left or bottom <= top:
+        raise ValueError("遮罩范围无效")
+    edge = max(512, min(2048, int(edge)))
+    if mode == "full":
+        x0, y0, cw, ch = 0, 0, width, height
+        scale = min(1.0, edge / max(cw, ch))
+    elif mode == "auto":
+        pad = max(96, round(max(right - left, bottom - top) * 0.35))
+        x0 = max(0, ((left - pad) // 16) * 16)
+        y0 = max(0, ((top - pad) // 16) * 16)
+        x1 = min(width, -(-(right + pad) // 16) * 16)
+        y1 = min(height, -(-(bottom + pad) // 16) * 16)
+        cw, ch = min(width - x0, max(64, x1 - x0)), min(height - y0, max(64, y1 - y0))
+        scale = min(edge / max(cw, ch), 2.0)
+    else:
+        raise ValueError("不支持的局部重绘模式")
+
+    def align(value: float) -> int:
+        return max(64, int(round(value / 8.0)) * 8)
+
+    sw, sh = align(cw * scale), align(ch * scale)
+    if max(sw, sh) > 4096:
+        raise ValueError("局部重绘采样尺寸超出上限")
+    return {"x": x0, "y": y0, "w": cw, "h": ch, "sw": sw, "sh": sh,
+            "mode": mode, "edge": edge, "scale": round(sw / cw, 5)}
+
+
+def _clip_link(source: dict, link, depth: int = 0):
+    """沿条件链向上找到 CLIPTextEncode 的 clip 输入，用于替换提示词文本。"""
+    if depth > 10 or not (isinstance(link, list) and len(link) == 2 and link[0] in source):
+        return None
+    node = source[link[0]]
+    if node.get("class_type") == "CLIPTextEncode":
+        clip = node.get("inputs", {}).get("clip")
+        if isinstance(clip, list) and len(clip) == 2:
+            return clip
+    for value in node.get("inputs", {}).values():
+        if isinstance(value, list) and len(value) == 2 and isinstance(value[0], str) and value[0] in source:
+            found = _clip_link(source, value, depth + 1)
+            if found:
+                return found
+    return None
+
+
+def build_inpaint_workflow(source: dict, image: str, mask: str, plan: dict,
+                           seed: int, steps: int, denoise: float,
+                           cfg: float | None, prefix: str,
+                           prompt_text: str | None = None, negative_text: str | None = None) -> dict:
+    """涂抹局部重绘：裁剪放大 → 遮罩约束采样 → 解码回缩 → 按遮罩回贴原图。
+
+    image / mask 为 ComfyUI input 下的相对路径；plan 来自 inpaint_plan()。
+    原图未涂抹区域由 ImageCompositeMasked 用原像素回贴，保证不经过 VAE 往返。
+    prompt_text / negative_text 为 None 时沿用原作品条件链；给了文本则用原 CLIP 输入新建文本编码。
+    """
+    sampler = next((node["inputs"] for node in source.values() if node.get("class_type") == "KSampler"), None)
+    decoder = next((node["inputs"] for node in source.values()
+                    if node.get("class_type") in ("VAEDecode", "VAEDecodeTiled")), None)
+    if not sampler or not decoder or not {"model", "positive", "negative"} <= sampler.keys() or "vae" not in decoder:
+        raise ValueError("原作品缺少可复用的采样或 VAE 节点")
+    graph = {}
+
+    def keep(value):
+        if not (isinstance(value, list) and len(value) == 2 and isinstance(value[0], str)
+                and isinstance(value[1], int) and value[0] in source):
+            return
+        node_id = value[0]
+        if node_id in graph:
+            return
+        node = source[node_id]
+        graph[node_id] = node
+        for item in node.get("inputs", {}).values():
+            keep(item)
+
+    vae = decoder["vae"]
+    for link in (sampler["model"], sampler["positive"], sampler["negative"], vae):
+        keep(link)
+    if any(not isinstance(link, list) or not link or link[0] not in graph
+           for link in (sampler["model"], sampler["positive"], sampler["negative"], vae)):
+        raise ValueError("原作品的模型或提示词条件链不完整")
+
+    def add(node, inputs):
+        key = str(len(graph) + 1000)
+        while key in graph:
+            key = str(int(key) + 1)
+        graph[key] = {"class_type": node, "inputs": inputs}
+        return [key, 0]
+
+    positive_link, negative_link = sampler["positive"], sampler["negative"]
+    if prompt_text is not None:
+        clip = _clip_link(source, sampler["positive"]) or _clip_link(source, sampler["negative"])
+        if not clip:
+            raise ValueError("原作品缺少 CLIP 文本编码节点，无法替换提示词")
+        positive_link = add("CLIPTextEncode", {"text": prompt_text, "clip": clip})
+    if negative_text is not None:
+        clip = _clip_link(source, sampler["negative"]) or _clip_link(source, sampler["positive"])
+        if not clip:
+            raise ValueError("原作品缺少 CLIP 文本编码节点，无法替换反向提示词")
+        negative_link = add("CLIPTextEncode", {"text": negative_text, "clip": clip})
+
+    x0, y0, cw, ch = int(plan["x"]), int(plan["y"]), int(plan["w"]), int(plan["h"])
+    sw, sh = int(plan["sw"]), int(plan["sh"])
+    if x0 % 8 or y0 % 8:
+        raise ValueError("局部裁剪原点未对齐到 8 像素")
+    if min(cw, ch, sw, sh) < 64 or max(sw, sh) > 4096:
+        raise ValueError("局部重绘尺寸超出范围")
+    scale = {"upscale_method": "bicubic", "crop": "disabled"}
+    tile = {"tile_size": 512, "overlap": 64, "temporal_size": 64, "temporal_overlap": 8}
+    original = add("LoadImage", {"image": image})
+    crop = add("ImageCrop", {"image": original, "width": cw, "height": ch, "x": x0, "y": y0})
+    pixels = crop if (sw, sh) == (cw, ch) else add("ImageScale", {**scale, "image": crop, "width": sw, "height": sh})
+    latent = add("VAEEncode", {"pixels": pixels, "vae": vae})
+    mask_raw = add("LoadImageMask", {"image": mask, "channel": "red"})
+    mask_image = add("MaskToImage", {"mask": mask_raw})
+    mask_crop = add("ImageCrop", {"image": mask_image, "width": cw, "height": ch, "x": x0, "y": y0})
+    mask_pixels = add("ImageToMask", {"image": mask_crop, "channel": "red"})
+    masked = add("SetLatentNoiseMask", {"samples": latent, "mask": mask_pixels})
+    sampler_in = {**sampler, "positive": positive_link, "negative": negative_link,
+                  "latent_image": masked, "seed": seed, "steps": steps, "denoise": denoise}
+    if cfg is not None:
+        sampler_in["cfg"] = cfg
+    ks = add("KSampler", sampler_in)
+    decoded = add("VAEDecodeTiled", {**tile, "samples": ks, "vae": vae})
+    if (sw, sh) != (cw, ch):
+        decoded = add("ImageScale", {**scale, "image": decoded, "width": cw, "height": ch})
+    merged = add("ImageCompositeMasked", {"destination": original, "source": decoded, "x": x0, "y": y0,
+                                          "resize_source": False, "mask": mask_pixels})
+    add("SaveImage", {"images": merged, "filename_prefix": prefix})
+    return graph
+
+
 MIN_UP_STEPS = 4        # 二阶段最少步数：1–3 步会把 LatentUpscale 的伪影固化（实测网格纹）
 
 def validate_upscale(s: dict) -> list[str]:

@@ -510,11 +510,12 @@ class Scheduler:
                     bad.append(f"lora:{l['name']}")
                 elif st["status"] == "unknown":
                     unknown.append("lora")
-            if snap0.get("refine") and (bad or unknown):
+            if (snap0.get("refine") or snap0.get("inpaint")) and (bad or unknown):
                 detail = "、".join(bad) if bad else "、".join(sorted(set(unknown))) + " 模型列表不可用"
                 limit = max(1, int(core.DB.get_settings().get("maxRetry", 2)))
+                label = "局部重绘" if snap0.get("inpaint") else "精修"
                 core.DB.x("UPDATE tasks SET status='failed', attempts=?, error=? WHERE id=?",
-                          (limit, f"精修未提交：{detail}", tid))
+                          (limit, f"{label}未提交：{detail}", tid))
                 self.broadcast({"type": "task", "id": tid, "status": "failed"})
                 return
             if bad:

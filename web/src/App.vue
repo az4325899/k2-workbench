@@ -14,6 +14,7 @@ import ModelCenter from './workspaces/ModelCenter.vue'
 import QueueWorkspace from './workspaces/QueueWorkspace.vue'
 import SettingsPanel from './components/SettingsPanel.vue'
 import MatrixWorkspace from './workspaces/MatrixWorkspace.vue'
+import RepaintWorkspace from './workspaces/RepaintWorkspace.vue'
 import CommandPalette from './components/CommandPalette.vue'
 import Shortcuts from './components/Shortcuts.vue'
 import Seg from './components/Seg.vue'
@@ -149,6 +150,7 @@ function startDrag(e: PointerEvent) {
     </main>
     <Workbench v-else-if="S.ws === 'work'" />
     <Gallery v-else-if="S.ws === 'gallery'" />
+    <RepaintWorkspace v-else-if="S.ws === 'repaint'" />
     <LibraryWorkspace v-else-if="S.ws === 'library'" />
     <ModelCenter v-else-if="S.ws === 'lora'" />
     <QueueWorkspace v-else-if="S.ws === 'queue'" />
@@ -185,7 +187,7 @@ function startDrag(e: PointerEvent) {
   grid-template-columns:calc(var(--nav-w,152px) * var(--ui-scale)) minmax(0,1fr)
     calc(var(--right-w,360px) * var(--ui-scale));
   grid-template-rows:var(--top-h,46px) minmax(0,1fr) var(--status-h,34px)}
-.shell.lora,.shell.queue,.shell.matrix,.shell.gallery,.shell.library{grid-template-columns:calc(var(--nav-w,152px) * var(--ui-scale)) minmax(0,1fr)}
+.shell.lora,.shell.queue,.shell.matrix,.shell.gallery,.shell.library,.shell.repaint{grid-template-columns:calc(var(--nav-w,152px) * var(--ui-scale)) minmax(0,1fr)}
 .shell.queue.task-inspector{grid-template-columns:calc(var(--nav-w,152px) * var(--ui-scale)) minmax(0,1fr)
     min(calc(360px * var(--ui-scale)),32vw)}
 .shell.zen{grid-template-columns:calc(var(--nav-w,152px) * var(--ui-scale)) minmax(0,1fr)}
@@ -200,6 +202,7 @@ function startDrag(e: PointerEvent) {
   box-shadow:0 16px 40px #000c;font-size:var(--fs-12);color:var(--text-primary);animation:tin .16s var(--ease)}
 @keyframes tin{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
 .shell.work .toast{right:calc(var(--right-w) * var(--ui-scale) + 14px);bottom:calc(var(--status-h) + 78px);max-width:min(430px,36vw)}
+.shell.repaint .toast{right:calc(clamp(286px,21vw,330px) + 14px);bottom:calc(var(--status-h,34px) + 14px);max-width:min(440px,38vw)}
 .shell .toast.with-import{top:8px;right:16px;bottom:auto}
 @media(max-height:760px){.shell.work .toast:not(.with-import){bottom:calc(var(--status-h) + 8px)}}
 .toast .tmsg{min-width:0;overflow-wrap:anywhere;max-height:6em;overflow:auto}

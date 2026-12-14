@@ -15,6 +15,7 @@ type Cmd = { id: string; t: string; hint?: string; run: () => any | Promise<any>
 const cmds = computed<Cmd[]>(() => [
   { id: 'ws-work', t: '创作工作台', run: () => (S.ws = 'work') },
   { id: 'ws-gallery', t: '作品画廊与批次管理', run: () => (S.ws = 'gallery') },
+  { id: 'ws-repaint', t: '图片重绘 · 涂抹局部重构', run: () => (S.ws = 'repaint') },
   { id: 'ws-lora', t: '模型资源中心 · LoRA', run: () => (S.ws = 'lora') },
   { id: 'ws-library', t: '标签与提示词库', run: () => (S.ws = 'library') },
   { id: 'ws-matrix', t: '风格实验室 · X/Y 矩阵', run: () => (S.ws = 'matrix') },

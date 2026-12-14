@@ -7,7 +7,10 @@ Krea Studio 2.1 — FastAPI 应用层。
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
+import io
+import secrets
 import math
 import shutil
 import json
@@ -28,14 +31,14 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from PIL import Image
+from PIL import Image, ImageChops, ImageFilter
 
 import core
 import meta_reader
-from workflow_builder import build_refine_workflow
+from workflow_builder import build_inpaint_workflow, build_refine_workflow, inpaint_plan
 from core import DB, SCH, notes, lora_lib, parse_prompts, now, jload, LORA_NOTES, SAMPLES
 
-APP_VERSION = "2.5.0"
+APP_VERSION = "2.6.0"
 app = FastAPI(title="Krea Studio", version=APP_VERSION)
 UPDATE_REPO = "az4325899/k2-workbench"
 # 标签库、作品列表等 JSON 体积变大后压缩返回，局域网/本机都能少传一半以上
@@ -123,6 +126,20 @@ class RefineFavoritesReq(BaseModel):
     denoise: float | None = Field(default=None, gt=0, le=1)
     # refine=以原图为起点放大重绘；regen=同一套参数在目标尺寸从零重绘
     mode: Literal["refine", "regen"] = "refine"
+
+
+class InpaintReq(BaseModel):
+    mask: str = Field(min_length=16)
+    prompt: str = ""
+    negative: str | None = None
+    denoise: float = Field(default=0.6, gt=0.05, le=1)
+    steps: int | None = Field(default=None, ge=1, le=80)
+    cfg: float | None = Field(default=None, ge=0, le=30)
+    seed: int | None = Field(default=None, ge=0, le=2**63 - 1)
+    feather: int = Field(default=12, ge=0, le=96)
+    mode: Literal["auto", "full"] = "auto"
+    edge: int = Field(default=1024, ge=512, le=2048)
+    batch: int | None = Field(default=None, gt=0)
 
 
 class ExportReq(BaseModel):
@@ -966,7 +983,7 @@ def matrix_run(r: MatrixReq):
             raise HTTPException(400, "作品快照无法读取")
         if not isinstance(source, dict) or not all(source.get(key) for key in ("unet", "clip", "vae", "sampler", "scheduler")) or not isinstance(source.get("loras"), list):
             raise HTTPException(400, "作品没有完整的基础参数快照")
-        if source.get("initImage") or source.get("refine"):
+        if source.get("initImage") or source.get("refine") or source.get("inpaint"):
             raise HTTPException(400, "请选择由文生图生成的作品作为实验基础")
         base = {**core.DEFAULTS, **source, "outDir": base.get("outDir") or ""}
         for key in ("workflow", "loras", "frozen_at"):
@@ -3008,6 +3025,8 @@ def _refreeze_tasks(rows: list[dict]):
             previous = {}
         if isinstance(previous, dict) and previous.get("refine"):
             raise HTTPException(409, f"任务 #{row['id']} 使用原作品快照，请从作品画廊重新创建精修任务")
+        if isinstance(previous, dict) and previous.get("inpaint"):
+            raise HTTPException(409, f"任务 #{row['id']} 是局部重绘任务，请从「图片重绘」重新创建")
         if isinstance(previous, dict) and previous.get("matrix"):
             eff.update(previous)
             eff.update(json.loads(row.get("overrides") or "{}"))
@@ -3644,6 +3663,189 @@ def _favorite_refine_plan(im: dict, edge: int, roots: list[str],
                     derived_from_image=im["id"], steps=steps, denoise=denoise,
                     up=1, upMode="direct", upPasses=1, refine=refine)
     return snapshot, cfg_hash, name, path, stage, digest
+
+
+INPAINT_DIR = os.path.join(core.DATA, "inpaint")
+
+
+def _inpaint_mask(raw: str, width: int, height: int):
+    """解码并校验前端提交的遮罩 PNG：尺寸与原图一致，返回二值图、外接框、面积占比。"""
+    text = (raw or "").strip()
+    if text.startswith("data:"):
+        if "," not in text:
+            raise HTTPException(422, "遮罩数据格式不正确")
+        text = text.split(",", 1)[1]
+    try:
+        data = base64.b64decode(text, validate=False)
+    except Exception:
+        raise HTTPException(422, "遮罩数据无法解码")
+    if not data or len(data) > 24 * 1024 * 1024:
+        raise HTTPException(422, "遮罩为空或过大")
+    try:
+        with Image.open(io.BytesIO(data)) as mask:
+            if mask.format != "PNG":
+                raise HTTPException(422, "遮罩必须是 PNG")
+            if mask.size != (width, height):
+                raise HTTPException(422, f"遮罩尺寸 {mask.size[0]}×{mask.size[1]} 与原图 {width}×{height} 不一致")
+            if "A" in mask.getbands():
+                alpha_band = mask.getchannel("A")
+                # 透明背景的手绘遮罩用 alpha；整幅不透明（alpha 全 255）时按灰度内容取
+                grey = alpha_band if alpha_band.getextrema()[0] < 128 else mask.convert("L")
+            else:
+                grey = mask.convert("L")
+            binary = grey.point(lambda v: 255 if v >= 128 else 0)
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(422, "遮罩图片无法读取")
+    box = binary.getbbox()
+    if not box:
+        raise HTTPException(422, "请先在图上涂抹要重绘的区域")
+    area = binary.histogram()[255] / float(width * height)
+    if area < 0.0002:
+        raise HTTPException(422, "涂抹区域太小，请把笔刷调大一些")
+    return binary, box, area
+
+
+def _inpaint_alpha(binary: Image.Image, feather: int) -> Image.Image:
+    """内羽化：区域内侧做渐变过渡，区域外严格为 0，保证未涂抹像素不被改动。"""
+    if feather <= 0:
+        return binary
+    blurred = binary.filter(ImageFilter.GaussianBlur(radius=feather / 2.0))
+    return ImageChops.multiply(binary, blurred)
+
+
+@app.post("/api/images/{image_id}/inpaint")
+def inpaint_image(image_id: int, r: InpaintReq):
+    """涂抹局部重绘：原图 + 遮罩 → 冻结工作流任务（局部裁剪重绘，未涂区域回贴原像素）。"""
+    im = DB.q("SELECT i.*, t.name FROM images i LEFT JOIN tasks t ON t.id=i.task_id WHERE i.id=?",
+              (image_id,), one=True)
+    if not im:
+        raise HTTPException(404, "作品不存在")
+    try:
+        snapshot = json.loads(im.get("snapshot") or "{}")
+    except ValueError:
+        snapshot = {}
+    source_wf = snapshot.get("workflow") if isinstance(snapshot, dict) else None
+    if (not isinstance(source_wf, dict) or not source_wf
+            or any(not snapshot.get(k) for k in ("unet", "clip", "vae"))):
+        raise HTTPException(422, "该作品缺少完整的生成快照，无法局部重绘")
+    target_batch = int(r.batch or im.get("batch_id") or 0)
+    if not DB.q("SELECT 1 FROM batches WHERE id=? AND COALESCE(archived,0)=0", (target_batch,), one=True):
+        raise HTTPException(404, "目标批次不存在或已归档")
+    path = _safe(im["path"], roots=_allowed_file_roots())
+    with Image.open(path) as original:
+        width, height = original.size
+        extension = {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp"}.get(original.format)
+    if not extension or min(width, height) < 64 or max(width, height) > 4096:
+        raise HTTPException(422, "源图格式或尺寸超出局部重绘范围")
+    if (im.get("w"), im.get("h")) != (width, height):
+        raise HTTPException(422, "源文件尺寸与作品记录不一致")
+    prompt_text = (r.prompt or "").strip() or str(
+        snapshot.get("rawPrompt") or snapshot.get("finalPrompt") or im.get("prompt") or "").strip()
+    if not prompt_text:
+        raise HTTPException(422, "缺少提示词")
+    if len(prompt_text) > 4000:
+        raise HTTPException(422, "提示词过长（最多 4000 字）")
+    if r.negative is not None:
+        neg_text = r.negative.strip()
+    else:
+        raw_neg = snapshot.get("rawNegative")
+        neg_text = str(raw_neg if raw_neg is not None else (snapshot.get("negative") or im.get("neg") or "")).strip()
+    steps = int(r.steps if r.steps is not None else (snapshot.get("steps") or DB.get_settings().get("steps") or 16))
+    steps = max(1, min(80, steps))
+    denoise = round(float(r.denoise), 3)
+    seed = int(r.seed) if r.seed is not None else secrets.randbelow(2**31 - 1) + 1
+
+    binary, bbox, area = _inpaint_mask(r.mask, width, height)
+    try:
+        plan = inpaint_plan(bbox, width, height, r.mode, r.edge)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    alpha = _inpaint_alpha(binary, int(r.feather))
+
+    buf = io.BytesIO()
+    alpha.save(buf, "PNG")
+    mask_bytes = buf.getvalue()
+    mask_digest = hashlib.sha256(mask_bytes).hexdigest()
+    mask_dir = os.path.join(INPAINT_DIR, str(image_id))
+    os.makedirs(mask_dir, exist_ok=True)
+    mask_path = os.path.join(mask_dir, f"{mask_digest[:16]}.png")
+    if not os.path.isfile(mask_path):
+        staged = os.path.join(mask_dir, f".mask-{mask_digest[:12]}.part")
+        with open(staged, "wb") as f:
+            f.write(mask_bytes)
+        os.replace(staged, mask_path)
+    try:
+        mask_rel = os.path.relpath(mask_path, core.DATA).replace("\\", "/")
+    except ValueError:                     # 测试或自定义目录在不同盘符时退回绝对路径
+        mask_rel = mask_path.replace("\\", "/")
+
+    digest = _review_digest(path)
+    comfy_input = os.path.realpath(os.path.join(core.COMFY_ROOT, "input"))
+    try:
+        folder = _review_dir(comfy_input, "studio_inpaint")
+        os.makedirs(folder, exist_ok=True)
+        src_stage = f"studio_inpaint/src_{digest[:16]}{extension}"
+        mask_stage = f"studio_inpaint/mask_{mask_digest[:16]}.png"
+        _review_copy(path, os.path.join(comfy_input, src_stage), digest)
+        _review_copy(mask_path, os.path.join(comfy_input, mask_stage), mask_digest)
+        original_prompt = str(snapshot.get("finalPrompt") or snapshot.get("rawPrompt") or "").strip()
+        original_negative = str(snapshot.get("negative") or snapshot.get("rawNegative") or "").strip()
+        graph = build_inpaint_workflow(
+            source_wf, src_stage, mask_stage, plan, seed, steps, denoise, r.cfg,
+            f"studio/inpaint_{image_id}_{max(plan['sw'], plan['sh'])}",
+            prompt_text=None if prompt_text == original_prompt else prompt_text,
+            negative_text=None if neg_text == original_negative else neg_text)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    except OSError as e:
+        raise HTTPException(500, f"准备重绘输入失败：{e}")
+
+    common = math.gcd(width, height)
+    ratio = snapshot.get("ratio") or f"{width // common}:{height // common}"
+    meta = {
+        "sourceImageId": im["id"], "sha256": digest, "sourceSteps": snapshot.get("steps"),
+        "steps": steps, "denoise": denoise, "cfg": r.cfg, "seed": seed,
+        "mode": plan["mode"], "edge": plan["edge"], "box": [plan["x"], plan["y"], plan["w"], plan["h"]],
+        "sample": [plan["sw"], plan["sh"]], "feather": int(r.feather),
+        "mask": mask_rel, "maskSha256": mask_digest, "area": round(area, 5),
+    }
+    snap = dict(snapshot)
+    snap.update(seed=seed, bw=width, bh=height, fw=width, fh=height, stage2w=width, stage2h=height,
+                outW=width, outH=height, ratio=ratio, workflow=graph, frozen_at=now(),
+                derived_from_image=im["id"], steps=steps, denoise=denoise, up=1, upMode="direct",
+                upPasses=1, inpaint=meta, rawPrompt=prompt_text, finalPrompt=prompt_text,
+                negative=neg_text, finalNegative=neg_text)
+    if r.cfg is not None:
+        snap["cfg"] = float(r.cfg)
+    cfg_hash = core.sha(json.dumps([im["id"], graph, mask_digest], sort_keys=True))
+    name = f"局部重绘 · 作品{im['id']} · {prompt_text}"[:100]
+    source_info = {"origin": "inpaint", **meta}
+    created, existing = [], []
+    with DB.lock, DB.conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if not c.execute("SELECT 1 FROM batches WHERE id=? AND COALESCE(archived,0)=0", (target_batch,)).fetchone():
+            raise HTTPException(404, "目标批次不存在或已归档")
+        if not c.execute("SELECT 1 FROM images WHERE id=?", (image_id,)).fetchone():
+            raise HTTPException(404, "作品已删除")
+        found = c.execute("SELECT id FROM tasks WHERE batch_id=? AND cfg_hash=? AND status<>'cancelled' LIMIT 1",
+                          (target_batch, cfg_hash)).fetchone()
+        if found:
+            existing.append(found["id"])
+        else:
+            idx = c.execute("SELECT COALESCE(MAX(idx),-1)+1 FROM tasks WHERE batch_id=?",
+                            (target_batch,)).fetchone()[0]
+            created.append(c.execute(
+                "INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,seed,w,h,status,snapshot,cfg_hash,creation_source,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,'pending',?,?,?,?)",
+                (target_batch, idx, name, prompt_text, neg_text, ratio, seed, width, height,
+                 json.dumps(snap, ensure_ascii=False), cfg_hash,
+                 json.dumps(source_info, ensure_ascii=False), now())).lastrowid)
+    if created:
+        SCH.broadcast({"type": "state"})
+    return ok(tasks=created, existing=existing, batch=target_batch, seed=seed,
+              box=meta["box"], sample=meta["sample"])
 
 
 @app.post("/api/images/refine-favorites")
