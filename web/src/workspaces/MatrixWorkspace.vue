@@ -1,11 +1,11 @@
 <script setup lang="ts">
-// X/Y 矩阵实验室：任意两轴变量对照出图（方案 Phase 3 §1）
+// 单变量与双轴实验共用预览、任务和结果网格。
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import Icon from '../components/Icon.vue'
 import { S, say, refresh, pullState } from '../stores/useApp'
 import { draftForBatch } from '../stores/useDraft'
 import Viewer from './Viewer.vue'
-import { api, type ImageRow, type Matrix, type MatrixInput, type MatrixPreview } from '../api'
+import { api, type ImageRow, type LoraPresetItem, type Matrix, type MatrixInput, type MatrixPreview } from '../api'
 
 type Axis = { key: string; values: string; lora: string }
 const AXES = [
@@ -15,13 +15,26 @@ const AXES = [
   { k: 'seed', t: 'Seed' },
   { k: 'ratio', t: '画幅比例' },
   { k: 'sampler', t: '采样器' },
-  { k: 'loraWeight', t: 'LoRA 权重' },
+  { k: 'loraWeight', t: 'LoRA 模型权重' },
 ]
 
 const axisX = ref<Axis>({ key: 'cfg', values: '1,2,3', lora: '' })
 const axisY = ref<Axis>({ key: 'loraWeight', values: '0.4,0.6,0.8', lora: '' })
 const promptId = ref<number | null>(null)
 const imageId = ref<number | undefined>()
+const single = ref(false)
+const source = ref<{ finalPrompt: string; seed: number; loras: LoraPresetItem[]; upMode: string; up: number;
+                     cfg: number; steps: number; sampler: string; ratio: string; upDen: number }>()
+const fromImage = computed(() => single.value && !!imageId.value)
+const sourceLoras = computed(() => source.value?.loras?.map(item => item.name) || [])
+const loraNames = computed(() => fromImage.value ? sourceLoras.value : [...new Set([...sourceLoras.value, ...S.lib])])
+const toggleAxis = { k: 'loraToggle', t: 'LoRA 开关' }
+const xOptions = computed(() => {
+  if (!fromImage.value) return AXES
+  const canUpscale = source.value?.upMode !== 'direct' && Number(source.value?.up) > 1
+  return [...AXES, toggleAxis].filter(a => (a.k !== 'upDen' || canUpscale)
+    && (!a.k.startsWith('lora') || sourceLoras.value.length))
+})
 const custom = ref('')
 const negative = ref('')
 const negDisabled = ref(false)
@@ -53,12 +66,21 @@ let stateRequest = 0
 let timer: number | undefined
 
 const xVals = computed(() => split(axisX.value.values))
-const yVals = computed(() => split(axisY.value.values))
+const yVals = computed(() => single.value ? ['固定'] : split(axisY.value.values))
 const count = computed(() => xVals.value.length * yVals.value.length)
 const draftAvailable = computed(() => !!draftForBatch(S.batch)?.prompt?.trim())
-const seedVaries = computed(() => axisX.value.key === 'seed' || axisY.value.key === 'seed')
-const axisTitle = (key: string) => AXES.find(axis => axis.k === key)?.t || key
-const variableKeys = computed(() => new Set([axisX.value.key, axisY.value.key]))
+const axisTitle = (key: string) => [...AXES, toggleAxis].find(axis => axis.k === key)?.t || key
+const variableKeys = computed(() => new Set([axisX.value.key, single.value ? 'fixed' : axisY.value.key]))
+const seedVaries = computed(() => variableKeys.value.has('seed'))
+const axesTitle = computed(() => single.value ? axisTitle(axisX.value.key) :
+  `${axisTitle(axisY.value.key)} ↓ / ${axisTitle(axisX.value.key)} →`)
+const negativeSummary = computed(() => {
+  if (!preview.value || preview.value.negativeDisabled) return '反向已禁用'
+  const b = preview.value.base
+  const stage = (cfg: number) => Number(cfg) > 1.01 ? '使用反向' : '不使用反向'
+  const main = variableKeys.value.has('cfg') ? 'CFG > 1.01 时使用反向' : stage(b.cfg)
+  return '主采' + main + (b.upMode !== 'direct' && b.up > 1 ? ' · 二采' + stage(b.upCfg) : '')
+})
 const fixedSummary = computed(() => {
   if (!preview.value) return []
   const { base, baseSize } = preview.value
@@ -71,9 +93,35 @@ const fixedSummary = computed(() => {
   ]
   return fields.filter(([key, , value]) => !variableKeys.value.has(key) && value != null)
 })
-watch([axisX, axisY, promptId, imageId, custom, negative, negDisabled, seedText], () => { preview.value = null }, { deep: true, flush: 'sync' })
+watch([single, axisX, axisY, promptId, imageId, custom, negative, negDisabled, seedText], () => { preview.value = null }, { deep: true, flush: 'sync' })
 
+function changeAxis(key: string, axis: 'x' | 'y' = 'x') {
+  const snap = source.value
+  const defaults: Record<string, (number | string | undefined)[]> = {
+    cfg: [snap?.cfg, 1, 1.5, 2], steps: [snap?.steps, 8, 12, 16], upDen: [snap?.upDen, 0.25, 0.4, 0.55],
+    seed: [snap?.seed, 42, 123], ratio: [snap?.ratio, '3:2', '4:3', '1:1'],
+    sampler: [snap?.sampler, ...(S.caps.samplers.length ? S.caps.samplers.slice(0, 3) : ['euler', 'er_sde'])],
+    loraWeight: [snap?.loras?.[0]?.weight, 0, 0.6, 1], loraToggle: ['开启', '关闭'],
+  }
+  const values = [...new Set((defaults[key] || []).filter(v => v != null))].join(',')
+  const target = axis === 'x' ? axisX : axisY
+  target.value = { key, values, lora: key.startsWith('lora') ? loraNames.value[0] || '' : '' }
+}
+function changeMode(value: boolean) {
+  single.value = value
+  if (!xOptions.value.some(a => a.k === axisX.value.key)) changeAxis('cfg')
+  if (fromImage.value && axisX.value.key === 'loraWeight' && !loraNames.value.includes(axisX.value.lora)) {
+    changeAxis('loraWeight')
+  }
+}
+function useBatch() {
+  imageId.value = undefined
+  source.value = undefined
+  changeMode(single.value)
+  loadError.value = ''
+}
 function usePreset() {
+  changeMode(false)
   axisX.value = { key: 'cfg', values: '1.5,1.6,1.7,1.8', lora: '' }
   axisY.value = { key: 'steps', values: '8,12,16', lora: '' }
 }
@@ -123,6 +171,8 @@ async function restore() {
   const incoming = S.matrixSource
   S.matrixSource = null
   imageId.value = incoming?.batch === batch ? incoming.imageId : undefined
+  source.value = undefined
+  single.value = !!imageId.value
   custom.value = ''
   negative.value = ''
   negDisabled.value = false
@@ -140,13 +190,23 @@ async function restore() {
   restoring.value = !!batch
   if (!batch) return
   try {
+    if (imageId.value) {
+      const detail = await api.imageSnapshot(imageId.value)
+      if (epoch !== version || S.batch !== batch || !imageId.value) return
+      source.value = JSON.parse(detail.snapshot)
+      changeAxis('cfg')
+      axisY.value = { key: 'steps', values: '8,12,16', lora: '' }
+      return
+    }
     const r = await api.matrixLatest(batch)
     if (epoch !== version || S.batch !== batch) return
     matrix.value = r.items
     if (!r.items) return
     const { axisX: x, axisY: y } = r.items
-    axisX.value = { key: x.key, values: x.values.join(','), lora: x.lora || '' }
-    axisY.value = { key: y.key, values: y.values.join(','), lora: y.lora || '' }
+    single.value = y.key === 'fixed'
+    // 最近一次实验仅恢复布局与结果，不把上次的作品当成当前输入。
+    if (x.key !== 'loraToggle') axisX.value = { key: x.key, values: x.values.join(','), lora: x.lora || '' }
+    if (!single.value) axisY.value = { key: y.key, values: y.values.join(','), lora: y.lora || '' }
     await loadState()
   } catch (e) {
     if (epoch === version) loadError.value = (e as Error).message
@@ -187,9 +247,10 @@ async function act(label: string, work: (epoch: number, batch: number) => Promis
 function input(batch: number): MatrixInput {
   if (!count.value || count.value > 64) throw new Error('矩阵需要 1–64 格')
   const x = { key: axisX.value.key, values: xVals.value, lora: axisX.value.lora }
-  const y = { key: axisY.value.key, values: yVals.value, lora: axisY.value.lora }
-  if ([x, y].some(axis => axis.key === 'loraWeight' && !axis.lora)) throw new Error('每个 LoRA 权重轴都需要选择 LoRA')
-  const seed = seedText.value.trim() ? Number(seedText.value) : undefined
+  const y = single.value ? { key: 'fixed', values: yVals.value, lora: '' }
+    : { key: axisY.value.key, values: yVals.value, lora: axisY.value.lora }
+  if ([x, y].some(axis => axis.key.startsWith('lora') && !axis.lora)) throw new Error('每个 LoRA 权重轴都需要选择 LoRA')
+  const seed = !fromImage.value && seedText.value.trim() ? Number(seedText.value) : undefined
   if (seed !== undefined && (!Number.isSafeInteger(seed) || seed < 0)) throw new Error('固定 Seed 必须为非负安全整数')
   const fromDraft = !imageId.value && promptId.value === null
   return { batch, promptId: imageId.value ? null : promptId.value, imageId: imageId.value, prompt: custom.value,
@@ -358,14 +419,17 @@ const statusText: Record<string, string> = {
 }
 function refreshMatrix() {
   if (matrix.value) void loadState()
-  else void restore()
+  else {
+    if (imageId.value) S.matrixSource = { batch: S.batch, imageId: imageId.value }
+    void restore()
+  }
 }
 </script>
 
 <template>
   <main class="mx">
     <div class="bar">
-      <b class="ttl">X / Y 矩阵实验室</b>
+      <b class="ttl">矩阵实验室</b>
       <span class="mono">{{ S.batches.find(b => b.id === S.batch)?.name || '—' }}</span>
       <div class="grow"></div>
       <label class="zoom">缩放
@@ -386,34 +450,43 @@ function refreshMatrix() {
 
     <div class="experiment">
     <div class="form scroll">
-      <div class="axis-label"><b>实验变量</b><span class="mono">{{ xVals.length }} × {{ yVals.length }}</span></div>
-      <div class="col">
-        <label class="lbl">X 轴变量</label>
-        <select v-model="axisX.key">
-          <option v-for="a in AXES" :key="a.k" :value="a.k">{{ a.t }}</option>
-        </select>
-        <input v-model="axisX.values" placeholder="取值，逗号分隔，如 1,2,3" />
-        <select v-if="axisX.key === 'loraWeight'" v-model="axisX.lora">
-          <option value="">选择 LoRA…</option>
-          <option v-for="n in S.lib" :key="n" :value="n">{{ S.notes[n]?.zh || n }}</option>
-        </select>
+      <div class="axis-label">
+        <div role="group" aria-label="实验方式">
+          <button class="ghost tiny" :aria-pressed="single" :disabled="restoring" @click="changeMode(true)">只改一项</button>
+          <button class="ghost tiny" :aria-pressed="!single" :disabled="restoring" @click="changeMode(false)">双轴矩阵</button>
+        </div>
+        <span class="mono">{{ count }} 格</span>
       </div>
-      <div class="col">
-        <label class="lbl">Y 轴变量</label>
-        <select v-model="axisY.key">
+      <div class="col" :class="{ 'single-axis': single }">
+        <label class="lbl" for="axis-x">{{ single ? '实验变量' : 'X 轴变量' }}</label>
+        <select id="axis-x" :value="axisX.key" @change="changeAxis(($event.target as HTMLSelectElement).value)">
+          <option v-for="a in xOptions" :key="a.k" :value="a.k">{{ a.t }}</option>
+        </select>
+        <input v-if="axisX.key !== 'loraToggle'" v-model="axisX.values" aria-label="实验取值" placeholder="取值，逗号分隔，如 1,2,3" />
+        <select v-if="axisX.key.startsWith('lora')" v-model="axisX.lora" aria-label="实验 LoRA">
+          <option value="">选择 LoRA…</option>
+          <option v-for="n in loraNames" :key="n" :value="n">{{ S.notes[n]?.zh || n }}</option>
+        </select>
+        <span v-if="axisX.key === 'loraToggle'" class="hint">关闭时同时移除模型和 CLIP 挂载，保留原图触发词。</span>
+        <span v-if="axisX.key === 'loraWeight'" class="hint">模型权重设为 0 时仍保留 CLIP 权重。</span>
+      </div>
+      <div v-if="!single" class="col">
+        <label class="lbl" for="axis-y">Y 轴变量</label>
+        <select id="axis-y" :value="axisY.key" @change="changeAxis(($event.target as HTMLSelectElement).value, 'y')">
           <option v-for="a in AXES" :key="a.k" :value="a.k">{{ a.t }}</option>
         </select>
         <input v-model="axisY.values" placeholder="取值，逗号分隔" />
         <select v-if="axisY.key === 'loraWeight'" v-model="axisY.lora">
           <option value="">选择 LoRA…</option>
-          <option v-for="n in S.lib" :key="n" :value="n">{{ S.notes[n]?.zh || n }}</option>
+          <option v-for="n in loraNames" :key="n" :value="n">{{ S.notes[n]?.zh || n }}</option>
         </select>
       </div>
       <div class="col wide">
         <label class="lbl" for="matrix-prompt-source">基础提示词与参数</label>
         <div v-if="imageId" class="base-actions">
           <span>作品 #{{ imageId }} · 冻结快照</span>
-          <button class="ghost tiny" @click="imageId = undefined">换用当前批次配置</button>
+          <span v-if="source && single" class="mono">原图 Seed {{ source.seed }}</span>
+          <button class="ghost tiny" :disabled="restoring" @click="useBatch">换用当前批次配置</button>
         </div>
         <template v-else>
           <select id="matrix-prompt-source" v-model.number="promptId">
@@ -425,11 +498,12 @@ function refreshMatrix() {
             <label v-if="promptId === null"><input v-model="negDisabled" type="checkbox" /> 禁用反向</label>
           </div>
         </template>
-        <textarea v-model="custom" rows="2" aria-label="实验正向提示词" placeholder="输入基础提示词"
+        <textarea v-if="imageId" :value="source?.finalPrompt" aria-label="原图最终提示词" readonly rows="2" />
+        <textarea v-else v-model="custom" rows="2" aria-label="实验正向提示词" placeholder="输入基础提示词"
                   :disabled="promptId !== null || !!imageId" />
         <textarea v-if="!imageId && promptId === null && !negDisabled" v-model="negative" rows="1"
                   aria-label="实验反向提示词" placeholder="反向提示词（留空继承）" />
-        <label v-if="!seedVaries" class="seed-field">固定 Seed
+        <label v-if="!seedVaries && !fromImage" class="seed-field">固定 Seed
           <input v-model="seedText" inputmode="numeric" placeholder="留空优先用来源 Seed" />
         </label>
       </div>
@@ -438,21 +512,21 @@ function refreshMatrix() {
     <div class="experiment-results" :class="{ 'only-preview': preview && !matrix }">
     <section v-if="preview" class="plan" aria-label="矩阵布局预览">
       <div class="base-actions">
-        <b>{{ preview.count }} 格 · X {{ axisTitle(axisX.key) }} / Y {{ axisTitle(axisY.key) }}</b>
+        <b>{{ preview.count }} 格 · {{ axesTitle }}</b>
         <span v-if="!seedVaries" class="mono">固定 Seed {{ preview.seed }}</span>
         <span v-else>采样 Seed 按实验轴变化，提示词展开使用同一个 Seed</span>
         <button class="ghost tiny" @click="preview = null">关闭预览</button>
       </div>
       <div class="base-actions">
         <span v-for="[key, label, value] in fixedSummary" :key="key">{{ label }} {{ value }}</span>
-        <span>{{ preview.negativeDisabled ? '反向已禁用' : '反向条件固定' }}</span>
+        <span>{{ negativeSummary }}</span>
         <span :title="preview.baseLoras.map(lora => `${lora.name} ${lora.weight} / CLIP ${lora.clipWeight}`).join('\n')">
-          基础 LoRA {{ preview.baseLoras.length }} 个{{ variableKeys.has('loraWeight') ? ' · 指定权重按轴变化' : ' · 固定' }}
+          基础 LoRA {{ preview.baseLoras.length }} 个{{ variableKeys.has('loraToggle') ? ' · 开关对照' : variableKeys.has('loraWeight') ? ' · 指定权重按轴变化' : ' · 固定' }}
         </span>
       </div>
       <div class="plan-scroll">
         <table class="plan-grid">
-          <thead><tr><th scope="col">Y / X</th><th v-for="(x, index) in xVals" :key="index" scope="col">{{ x }}</th></tr></thead>
+          <thead><tr><th scope="col">{{ single ? axisTitle(axisX.key) : 'Y / X' }}</th><th v-for="(x, index) in xVals" :key="index" scope="col">{{ x }}</th></tr></thead>
           <tbody>
             <tr v-for="(y, yi) in yVals" :key="yi">
               <th scope="row">{{ y }}</th>
@@ -482,7 +556,7 @@ function refreshMatrix() {
       <table v-else-if="matrix" class="mx-table">
         <thead>
           <tr>
-            <th class="corner">{{ matrix.axisY.key }} ↓ / {{ matrix.axisX.key }} →</th>
+            <th class="corner"><template v-if="matrix.axisY.key !== 'fixed'">{{ axisTitle(matrix.axisY.key) }} ↓ / </template>{{ axisTitle(matrix.axisX.key) }} →</th>
             <th v-for="(vx, xi) in matrix.axisX.values" :key="'x' + xi" class="axis mono">{{ vx }}</th>
           </tr>
         </thead>
@@ -512,14 +586,14 @@ function refreshMatrix() {
       <div v-else-if="!loadError && !preview" class="draft-grid">
         <b>实验布局 · {{ count }} 格</b>
         <span v-if="count > 64" role="alert">超过 64 格，请减少变量取值。</span>
-        <span v-else-if="!count">填写 X 轴和 Y 轴的取值。</span>
+        <span v-else-if="!count">请填写实验变量的取值。</span>
         <template v-else>
           <span>修改左侧取值可即时查看排列。预览可检查参数，创建后再开始生成。</span>
           <table aria-label="待创建实验布局">
-            <thead><tr><th>{{ axisTitle(axisY.key) }} ↓ / {{ axisTitle(axisX.key) }} →</th>
+            <thead><tr><th>{{ axesTitle }}</th>
               <th v-for="(x, i) in xVals" :key="i">{{ x }}</th></tr></thead>
             <tbody><tr v-for="(y, i) in yVals" :key="i"><th>{{ y }}</th>
-              <td v-for="(x, j) in xVals" :key="j" :title="`${axisTitle(axisX.key)} ${x} · ${axisTitle(axisY.key)} ${y}`">{{ i * xVals.length + j + 1 }}</td>
+              <td v-for="(x, j) in xVals" :key="j" :title="single ? `${axesTitle} ${x}` : `${axisTitle(axisX.key)} ${x} · ${axisTitle(axisY.key)} ${y}`">{{ i * xVals.length + j + 1 }}</td>
             </tr></tbody>
           </table>
         </template>
@@ -528,7 +602,7 @@ function refreshMatrix() {
 
     </div>
     </div>
-    <Viewer v-if="viewing >= 0 && viewingImages.length" :images="viewingImages" :start="viewing"
+    <Viewer v-if="viewing >= 0 && viewingImages.length" read-only :images="viewingImages" :start="viewing"
             @close="viewing = -1; viewingImages = []" />
   </main>
 </template>
@@ -580,7 +654,9 @@ function refreshMatrix() {
 .lb{position:absolute;left:5px;bottom:4px;font-size:var(--fs-hint);color:#fff;background:#000000a0;padding:0 4px;border-radius:2px}
 .experiment{display:grid;grid-template-columns:clamp(340px,25vw,440px) minmax(0,1fr);flex:1;min-height:0}
 .experiment .form{grid-template-columns:repeat(2,minmax(0,1fr));background:var(--bg-surface);border-right:1px solid var(--border-subtle);align-content:start;gap:var(--sp4) var(--sp2);min-width:0}
-.axis-label,.wide{grid-column:1/-1}
+.axis-label,.wide,.single-axis{grid-column:1/-1}
+.axis-label [aria-pressed=true]{background:var(--bg-selected);border-color:var(--border-selected);color:var(--text-primary)}
+.col .hint{font-size:var(--fs-hint);color:var(--text-secondary);line-height:1.5}
 .axis-label{display:flex;align-items:center;justify-content:space-between}
 .wide{grid-row:1;gap:var(--sp3);padding-bottom:var(--sp4);border-bottom:1px solid var(--border-subtle)}
 .wide textarea{resize:vertical;min-height:72px}

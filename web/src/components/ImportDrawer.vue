@@ -98,12 +98,16 @@ const equalGroups = computed(() => {
 const variantsPerPrompt = computed(() => Math.max(1, presetIds.value.length - (keepDup.value ? 0 : equalGroups.value.length)) * multi.value)
 type ImportPreview = {
   signature: string
+  previewSeed: number
+  previewHash: string
   prompts: number
   tasks: number
   duplicate: number
   segments: number
   mismatch: boolean
-  preview: { name: string; ratio: string; prompt: string }[]
+  preview: { name: string; ratio: string; seed: number; fw: number; fh: number; passes: number
+    loras: { name: string; weight: number; clipWeight: number }[]; negativeModes: string[]
+    finalPrompt: string; finalNegative: string; warnings: string[] }[]
   duplicates: { name: string; task: number; prompt: string }[]
 }
 const preview = ref<ImportPreview>()
@@ -129,6 +133,11 @@ const effectiveSteps = computed(() => {
   return Number.isFinite(n) && n > 0 ? n : '—'
 })
 const secondPass = ref<'inherit' | 'on' | 'off'>(saved.secondPass === true ? 'on' : saved.secondPass === false ? 'off' : 'inherit')
+const inheritDirect = computed(() => {
+  const eff = S.scopeData?.effective || S.settings || {}
+  return eff.upMode === 'direct' || Number(eff.up) <= 1
+})
+const direct = computed(() => secondPass.value === 'off' || (secondPass.value === 'inherit' && inheritDirect.value))
 /** 当前批次生效的二段步数：开启二段前先确认它够用，避免导完才在启动时失败 */
 const effectiveUpSteps = computed(() => {
   const eff = S.scopeData?.effective || S.settings || {}
@@ -136,7 +145,7 @@ const effectiveUpSteps = computed(() => {
   return Number.isFinite(n) ? n : 0
 })
 const secondWarn = computed(() =>
-  secondPass.value === 'on' && effectiveUpSteps.value > 0 && effectiveUpSteps.value < 4
+  !direct.value && effectiveUpSteps.value > 0 && effectiveUpSteps.value < 4
     ? `当前批次的二段步数只有 ${effectiveUpSteps.value}，开启二段会无法启动。请先在右侧「二段」调到 8，或改选「单次直出」。`
     : '')
 const nativeEdge = ref<number | ''>(typeof saved.nativeEdge === 'number' && Number.isInteger(saved.nativeEdge)
@@ -148,7 +157,7 @@ const outputEdge = ref<number | ''>(typeof savedOutputEdge === 'number'
   && [fastOutputEdge, standardOutputEdge, 2560, 3072, 3840].includes(savedOutputEdge) ? savedOutputEdge : '')
 const ratios = ['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '16:9', '9:16']
 const ratioMode = ref(saved.ratioMode && ['random', ...ratios].includes(saved.ratioMode) ? saved.ratioMode : 'source')
-const directPreset = computed(() => outputEdge.value !== '' && secondPass.value === 'off')
+const directPreset = computed(() => outputEdge.value !== '' && direct.value)
 const sizeError = computed(() => {
   const edge = nativeEdge.value
   if (edge === '' || directPreset.value) return ''
@@ -156,7 +165,7 @@ const sizeError = computed(() => {
   if (outputEdge.value !== '' && Math.round(edge / 8) * 8 >= outputEdge.value) return '原生长边须小于最终输出长边'
   return ''
 })
-const negAll = ref(storedText(saved.negAll, S.settings?.universalNeg || ''))
+const negAll = ref(storedText(saved.negAll))
 function quickDirect(edge: number) {
   secondPass.value = 'off'
   outputEdge.value = edge
@@ -203,7 +212,7 @@ function importBody(): ImportSettings & { batch: number; text: string } {
 const previewSignature = computed(() => JSON.stringify([importBody(), presetRevision.value]))
 const currentPreview = computed(() => preview.value?.signature === previewSignature.value ? preview.value : undefined)
 
-async function postImport(body: ReturnType<typeof importBody>, extra: Record<string, boolean> = {}) {
+async function postImport(body: ReturnType<typeof importBody>, extra: Record<string, boolean | string | number> = {}) {
   const r = await fetch('/api/import', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...body, ...extra }),
@@ -213,6 +222,7 @@ async function postImport(body: ReturnType<typeof importBody>, extra: Record<str
 
 function previewFrom(signature: string, r: any): ImportPreview {
   return {
+    previewSeed: r.previewSeed, previewHash: r.previewHash,
     signature, prompts: r.total || 0, tasks: r.wouldAdd || 0,
     duplicate: r.duplicate || 0, segments: r.segments || 0, mismatch: !!r.mismatch,
     preview: r.preview || [], duplicates: r.duplicates || [],
@@ -226,9 +236,11 @@ async function runPreview() {
   const signature = previewSignature.value
   previewing.value = true
   previewError.value = ''
+  preview.value = undefined
   try {
     const res = await postImport(body, { dryRun: true })
-    if (res.status === 200) preview.value = previewFrom(signature, res.body)
+    if (res.status === 200 && !res.body.previewHash) previewError.value = '请重启新版 Studio 后端以启用实际出图预览'
+    else if (res.status === 200) preview.value = previewFrom(signature, res.body)
     else previewError.value = res.body?.error || res.body?.detail || `HTTP ${res.status}`
   } catch (e: any) {
     previewError.value = e.message || '解析失败'
@@ -257,8 +269,9 @@ onUnmounted(() => {
   persistImport()
 })
 
-async function doImport(dryRun = false, start = false) {
-  if (busy.value || !readyToImport.value) return
+async function doImport(start: boolean) {
+  const plan = currentPreview.value
+  if (busy.value || !readyToImport.value || !plan || previewing.value) return
   const body = importBody()
   const signature = previewSignature.value
   if (!body.text.trim()) { say('先粘贴提示词'); return }
@@ -284,7 +297,8 @@ async function doImport(dryRun = false, start = false) {
         return
       }
     }
-    let res = await postImport(body, { dryRun, start: dryRun ? false : start })
+    const confirmed = { start, previewSeed: plan.previewSeed, previewHash: plan.previewHash }
+    let res = await postImport(body, confirmed)
     if (res.status === 409 && res.body?.needConfirm) {
       const b = res.body
       const preview = (b.preview || []).slice(0, 5).map((x: any) => '· ' + x.name).join(' , ')
@@ -292,17 +306,17 @@ async function doImport(dryRun = false, start = false) {
         + ` 预览：${preview}  —  仍然导入？`
       const okGo = confirm(msg)
       if (!okGo) { busy.value = false; return }
-      res = await postImport(body, { confirmMismatch: true, start })
+      res = await postImport(body, { ...confirmed, confirmMismatch: true })
     }
     if (res.status !== 200) {
+      if (res.status === 409) {
+        preview.value = undefined
+        previewError.value = res.body?.detail || '导入条件已变化，请重新解析'
+      }
       say('导入失败，' + (res.body?.error || res.body?.detail || res.status))
       return
     }
     const r = res.body
-    if (dryRun) {
-      preview.value = previewFrom(signature, r)
-      return
-    }
     if (r.added > 0) {
       const { batch: _batch, text: _text, ...settings } = body
       try { localStorage.setItem(importSettingsKey, JSON.stringify(settings)) }
@@ -374,13 +388,23 @@ async function pickFile(e: Event) {
           <span v-else class="dim">{{ text.trim() ? '修改后自动解析' : '输入或选择文件后自动解析' }}</span>
         </div>
         <div v-if="currentPreview" class="parse-list">
-          <div class="hint">解析预览 · 显示 {{ currentPreview.preview.length }} / {{ currentPreview.prompts }} 条</div>
-          <div v-for="(p, i) in currentPreview.preview" :key="i" class="parse-row" :title="`${p.name} · ${p.prompt}`">
-            <b class="mono">{{ String(i + 1).padStart(3, '0') }}</b>
-            <span class="pname">{{ p.name }}</span>
-            <span class="mono dim">{{ p.ratio }}</span>
-            <span class="ptext">{{ p.prompt }}</span>
-          </div>
+          <div v-if="currentPreview.tasks" class="hint">出图预览 · {{ currentPreview.preview.length }} / {{ currentPreview.tasks }} 张 · 展开查看实际提示词</div>
+          <details v-for="(p, i) in currentPreview.preview" :key="i" class="plan-row">
+            <summary :title="p.name">
+              <span class="pname">{{ p.name }}</span>
+              <span class="mono">{{ p.fw }}×{{ p.fh }} · {{ p.ratio }} {{ p.fw === p.fh ? '方' : p.fw > p.fh ? '横' : '竖' }} · {{ p.passes === 1 ? '直出' : p.passes + ' 次采样' }}</span>
+              <span class="ptext">{{ p.warnings.length ? '⚠ ' : '' }}{{ p.finalPrompt }}</span>
+            </summary>
+            <div class="plan-text">
+              <b>{{ p.name }} · Seed {{ p.seed }}</b>
+              <p>{{ p.finalPrompt }}</p>
+              <p>反向条件　{{ p.negativeModes.map((mode, j) => `${j + 1} 采${mode === 'text' ? '使用文本' : mode === 'zero' ? '置零' : '未知'}`).join(' · ') }}</p>
+              <p v-if="p.finalNegative">反向文本　{{ p.finalNegative }}</p>
+              <p v-if="!p.loras.length">无 LoRA</p>
+              <p v-for="(lora, index) in p.loras" :key="index">{{ index + 1 }}. {{ lora.name }} · 模型 {{ lora.weight }} · CLIP {{ lora.clipWeight }}</p>
+              <p v-for="warning in p.warnings" :key="warning" class="warn">{{ warning }}</p>
+            </div>
+          </details>
           <details v-if="currentPreview.duplicates.length" class="dupbox">
             <summary>重复项 {{ currentPreview.duplicate }} 条（{{ keepDup ? '保留' : '跳过' }}）</summary>
             <div v-for="(d, i) in currentPreview.duplicates.slice(0, 8)" :key="i" class="parse-row">
@@ -452,7 +476,7 @@ async function pickFile(e: Event) {
           <div>
             <label class="lbl" for="import-second">二次采样</label>
             <select id="import-second" v-model="secondPass">
-              <option value="inherit">沿用批次设置</option>
+              <option value="inherit">沿用批次设置 · {{ inheritDirect ? '直出' : '放大后重绘' }}</option>
               <option value="on">二次采样 · 放大后重绘（更慢）</option>
               <option value="off">单次直出 · 不放大、不重绘</option>
             </select>
@@ -468,7 +492,7 @@ async function pickFile(e: Event) {
           <div>
             <label class="lbl" for="import-ratio">画幅比例</label>
             <select id="import-ratio" v-model="ratioMode">
-              <option value="source">沿用导入条目比例</option>
+              <option value="source">沿用条目比例，未指定则沿用批次</option>
               <option value="random">每张独立随机</option>
               <option v-for="ratio in ratios" :key="ratio" :value="ratio">{{ ratio }}</option>
             </select>
@@ -502,8 +526,8 @@ async function pickFile(e: Event) {
               <template v-else>{{ stepsInvalid ? '请输入 1–80 的整数' : `主采样步数，当前批次为 ${effectiveSteps} 步，二段步数不变` }}</template>
             </small>
           </div>
-          <div style="grid-column:1/-1"><label class="lbl">通用反向提示词</label>
-            <textarea v-model="negAll" rows="2" placeholder="这批里没写反向的条目都用它（留空则用系统默认）"></textarea>
+          <div style="grid-column:1/-1"><label class="lbl">通用反向提示词（仅本次导入）</label>
+            <textarea v-model="negAll" rows="2" placeholder="应用到未写反向词的条目，留空沿用批次设置"></textarea>
           </div>
           <label class="keepdup"><input v-model="keepDup" type="checkbox" /> 保留重复条目及相同配置组</label>
         </div>
@@ -518,8 +542,8 @@ async function pickFile(e: Event) {
         <div class="grow"></div>
         <button class="ghost" :disabled="busy || presetSaving" @click="closeImport">{{ activePreset ? '退出编辑' : '关闭' }}</button>
         <button class="ghost" :disabled="busy || previewing || !readyToImport || !text.trim()" @click="runPreview">重新解析</button>
-        <button class="ghost" :disabled="busy || !readyToImport || !text.trim()" @click="doImport(false, false)">加入队列</button>
-        <button class="primary" :disabled="busy || !readyToImport || !text.trim()" @click="doImport(false, true)">{{ busy ? '处理中…' : '加入并开始' }}</button>
+        <button class="ghost" :disabled="busy || !readyToImport || !currentPreview?.tasks" @click="doImport(false)">加入队列</button>
+        <button class="primary" :disabled="busy || !readyToImport || !currentPreview?.tasks" @click="doImport(true)">{{ busy ? '处理中…' : '加入并开始' }}</button>
       </footer>
     </div>
   </div>
@@ -598,6 +622,14 @@ footer{display:flex;align-items:center;gap:10px;padding:10px 14px;border-top:1px
 .drawer .drawer-body>textarea{flex:1 0 152px;resize:none;font-size:var(--fs-13);line-height:1.65;padding:var(--sp3);margin:var(--sp3) var(--studio-gutter)}
 .drawer .parse-list{max-height:26vh;margin-top:var(--sp2);padding:var(--sp2);border:0;background:transparent}
 .parse-list .parse-row{grid-template-columns:40px minmax(70px,30%) 48px minmax(0,1fr);min-height:30px}
+.plan-row{font-size:var(--fs-11-5);border-bottom:1px solid var(--border-subtle)}
+.plan-row summary{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:3px 6px;align-items:center;cursor:pointer;padding:6px 0}
+.plan-row summary::before{content:"▸";color:var(--text-group)}
+.plan-row[open] summary::before{content:"▾"}
+.plan-row .ptext{grid-column:2/-1}
+.plan-row[open] .ptext{display:none}
+.plan-text{overflow-wrap:anywhere;line-height:1.5;padding:var(--sp2);background:var(--bg-input)}
+.plan-text p{margin:4px 0}.plan-text .warn{color:var(--warning)}
 .rewrite{padding:var(--sp2) var(--studio-gutter);color:var(--text-secondary);font-size:var(--fs-card)}
 .rewrite summary{cursor:pointer;padding-block:var(--sp1)}
 .rewrite-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp2)}

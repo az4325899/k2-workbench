@@ -77,6 +77,17 @@ const boardStyle = computed(() => {
 const snap = computed<any>(() => {
   try { return JSON.parse(source.value?.snapshot || '{}') || {} } catch { return {} }
 })
+// 两个入口都展示已经展开的实际文本。原始模板只供查看和复制，不送入局部编码节点。
+const resolvedPrompt = computed(() => String(snap.value.finalPrompt || source.value?.prompt || snap.value.rawPrompt || ''))
+const resolvedNegative = computed(() => String(snap.value.disableNeg ? '' :
+  (snap.value.finalNegative ?? snap.value.negative ?? source.value?.neg ?? '')))
+const originalTemplate = computed(() => String(snap.value.rawPrompt || ''))
+async function copyTemplate() {
+  try {
+    await navigator.clipboard.writeText(originalTemplate.value)
+    say('已复制原始模板')
+  } catch { say('请选中原始模板文本后复制') }
+}
 const srcSteps = computed<number | null>(() => {
   const v = Number(snap.value?.steps)
   return Number.isFinite(v) && v > 0 ? v : null
@@ -126,8 +137,8 @@ function pickSource(row: ImageRow) {
   resetView()
   notice.value = null
   resetMask()
-  form.prompt = row.prompt || ''
-  form.negative = row.neg || ''
+  form.prompt = resolvedPrompt.value
+  form.negative = resolvedNegative.value
   form.steps = ''
   form.seedMode = 'random'
   form.seed = ''
@@ -150,8 +161,8 @@ async function applyTarget() {
       id: target.id, task_id: img.task_id || 0, batch_id: img.batch_id || 0, name: d.task?.name || '',
       path: img.path || '', thumb: img.thumb || '', w: img.w || 0, h: img.h || 0, seed: img.seed || 0,
       loras: '', rating: img.rating || 0, fav: img.fav || 0, meta_ok: img.meta_ok || 0, created_at: img.created_at || 0,
-      prompt: d.prompts?.raw || d.prompts?.final || '', neg: d.prompts?.negative || '',
-      snapshot: JSON.stringify(d.params || {}),
+      prompt: d.prompts?.final || d.prompts?.raw || '', neg: d.prompts?.finalNegative ?? d.prompts?.negative ?? '',
+      snapshot: JSON.stringify({ ...d.params, rawPrompt: d.prompts?.raw, disableNeg: d.disableNeg }),
     }
     const batchId = Number(row.batch_id || 0)
     if (batchId && batchId !== sourceBatch.value && batchOptions.value.some(b => b.id === batchId)) {
@@ -671,8 +682,14 @@ watch(() => S.batch, v => {
 
         <label class="field">涂抹区域要变成什么（提示词）
           <textarea v-model="form.prompt" rows="5" placeholder="描述涂抹区域的目标内容，例如：a red knitted scarf with fringe" :disabled="!source"></textarea>
-          <small class="hint">已带入原图提示词；改成局部描述效果更准，留空则沿用原图提示词。保留原提示词里的 LoRA 触发词，风格更稳。</small>
+          <small class="hint">沿用原图实际提示词，含已抽到的词和 LoRA 触发词。改写后按当前文本重绘，留空沿用原图。</small>
         </label>
+        <button v-if="source && form.prompt !== resolvedPrompt" class="ghost tiny" @click="form.prompt = resolvedPrompt">恢复原图提示词</button>
+        <details v-if="originalTemplate && originalTemplate !== resolvedPrompt" class="template-source">
+          <summary>查看原始模板</summary>
+          <p>{{ originalTemplate }}</p>
+          <button class="ghost tiny" @click="copyTemplate">复制模板</button>
+        </details>
 
         <label class="field">重绘强度 <span class="mono val">{{ Number(form.denoise).toFixed(2) }}</span>
           <input v-model.number="form.denoise" type="range" min="0.2" max="0.95" step="0.05" aria-label="重绘强度" />
@@ -713,7 +730,9 @@ watch(() => S.batch, v => {
             <small class="hint">只在涂抹区域内侧做渐变过渡，区域外仍是原图像素。</small>
           </label>
           <label class="field">反向提示词
-            <textarea v-model="form.negative" rows="2" placeholder="沿用原图反向提示词"></textarea>
+            <textarea v-model="form.negative" rows="2" :disabled="!source || snap.disableNeg"
+                      :placeholder="snap.disableNeg ? '源图已禁用反向条件' : '留空不添加反向文本'"></textarea>
+            <small v-if="source && !snap.disableNeg && Number(snap.cfg) <= 1.01" class="hint">当前重绘 CFG 为 {{ srcCfg }}，反向提示词不参与本次采样。</small>
           </label>
         </template>
 
@@ -794,6 +813,9 @@ watch(() => S.batch, v => {
 .params{display:flex;flex-direction:column;min-height:0;overflow:hidden;
   background:var(--bg-surface);border-left:1px solid var(--border-subtle);min-width:0}
 .pbody{flex:1;min-height:0;overflow:auto;padding:var(--sp3);display:flex;flex-direction:column;gap:var(--sp3)}
+.template-source{font-size:var(--fs-xs,12px);overflow-wrap:anywhere}
+.template-source summary{cursor:pointer}
+.template-source p{white-space:pre-wrap;user-select:text}
 .pfoot{flex:none;padding:var(--sp2) var(--sp3) var(--sp3);border-top:1px solid var(--border-subtle);background:var(--bg-surface);
   display:flex;flex-direction:column;gap:var(--sp2)}
 .srcinfo{display:flex;flex-direction:column;gap:2px;padding:var(--sp2);background:var(--bg-elevated);border:1px solid var(--border-subtle);border-radius:var(--r-sm)}

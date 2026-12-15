@@ -6,7 +6,7 @@ import Icon from '../components/Icon.vue'
 import Composer from '../components/Composer.vue'
 import CanvasStage from '../components/CanvasStage.vue'
 import InspirationDrawer from '../components/InspirationDrawer.vue'
-import { S, say, refresh, loadScope, openBatchTasks, selectBatch } from '../stores/useApp'
+import { S, say, refresh, loadScope, openBatchTasks, openHires, selectBatch } from '../stores/useApp'
 import { D, applyFill, loadDraft, pendingCount, queueMode, requestFill, flushDraft, settleParams } from '../stores/useDraft'
 import { api, type ImageRow } from '../api'
 import { P } from '../stores/useProgress'
@@ -118,9 +118,8 @@ const reusableParams = [
   'loraExclude', 'loraDisabled', 'loraMode', 'loraFixed', 'universalNeg',
 ]
 async function snapshotOf(im: ImageRow) {
-  let raw = im.snapshot || S.tasks.find(task => task.id === im.task_id)?.snapshot
-  // compact 轮询不带快照；复用动作发生时再补这一张
-  if (!raw) raw = (await api.imageSnapshot(im.id)).snapshot
+  // 按作品读取已核对工作流的快照。旧二采记录的任务摘要可能仍是源图参数。
+  const { snapshot: raw } = await api.imageSnapshot(im.id)
   const snap = raw ? JSON.parse(raw) : null
   if (!snap?.unet || !snap.sampler || !snap.steps || !Array.isArray(snap.loras)) {
     throw new Error('这张作品没有完整的生成快照，无法按原参数出图')
@@ -168,6 +167,7 @@ async function onAction(key: string, id: number) {
   const im = S.images.find(x => x.id === id)
   if (!im) return
   if (reuseBusy.value || (key.startsWith('reuse') && (D.loadingFill || D.busy))) return
+  if (key === 'hires') return openHires([id])
   if (key === 'matrix') {
     S.matrixSource = { batch: S.batch, imageId: id }
     S.ws = 'matrix'

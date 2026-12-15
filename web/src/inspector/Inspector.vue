@@ -206,6 +206,8 @@ const RATIOS = [
   { v: '4:5', w: 1152, h: 1440 },
   { v: '2:3', w: 1280, h: 1920 },
   { v: '3:4', w: 1152, h: 1536 },
+  { v: '3:2', w: 1536, h: 1024 },
+  { v: '4:3', w: 1536, h: 1152 },
   { v: '16:9', w: 1920, h: 1080 },
   { v: '9:16', w: 1080, h: 1920 },
 ]
@@ -235,6 +237,15 @@ const upPassesNow = computed(() => Math.min(4, Math.max(2, Number(eff('upPasses'
 const passFactor = computed(() => Math.min(2, Math.max(1.05, Number(eff('upPassFactor') || 1.35))))
 /** 直出只有一次采样，轮次设置不参与；避免界面暗示会跑多轮 */
 const passExtra = computed(() => upModeNow.value === 'direct' ? 0 : upPassesNow.value - 2)
+const negativeStages = computed(() => {
+  if (D.negMode === 'off' || eff('disableNeg')) return '负面提示词已手动关闭，所有阶段均不使用。'
+  const cfg = Number(eff('cfg') ?? 1)
+  const stage = (name: string, value: number) => `${name} CFG ${value} · ${value > 1.01 ? '使用' : '不使用'}负面提示词`
+  const parts = [stage('主采', cfg)]
+  if (upModeNow.value !== 'direct' && upNum.value > 1) parts.push(stage('二采', Number(eff('upCfg') ?? cfg)))
+  if (passExtra.value) parts.push('追加采样跟随主采 CFG')
+  return parts.join('。') + '。'
+})
 /** 超上限时给出仍可行的每轮倍数（长边压到上限内） */
 const suggestFactor = computed(() => {
   const extra = passExtra.value
@@ -360,6 +371,50 @@ async function saveOutputSize(patch: OutputSizePatch) {
   }
 }
 
+// 只保存尺寸和出图方式。直出无需改写用户上一次的二采倍率和轮数。
+type SizePreset = OutputSizePatch & ({ upMode: 'direct' } |
+  { upMode: 'latent'; up: number; upPasses: number; upPassFactor?: number })
+const defaultLandscape: SizePreset = { outW: 1536, outH: 1024, upMode: 'direct' }
+const sizeKey = 'ks_outputFavorites'
+function validSize(p: SizePreset) {
+  return p && [p.outW, p.outH].every(n => Number.isInteger(n) && n >= 64 && n <= 4096)
+    && (p.upMode === 'direct' || (p.upMode === 'latent' && Number.isFinite(p.up) && p.up >= 1 && p.up <= 8
+      && [2, 3, 4].includes(p.upPasses) && (p.upPasses === 2 ||
+        (typeof p.upPassFactor === 'number' && p.upPassFactor >= 1.05 && p.upPassFactor <= 2))))
+}
+function readSizes(): SizePreset[] {
+  try { return JSON.parse(localStorage.getItem(sizeKey) || '[]').filter(validSize) }
+  catch { return [] }
+}
+const favoriteSizes = ref<SizePreset[]>(readSizes())
+const currentSize = computed<SizePreset>(() => {
+  const size = { outW: plan.value.stageW, outH: plan.value.stageH }
+  if (plan.value.direct) return { ...size, upMode: 'direct' }
+  return { ...size, upMode: 'latent', up: upNum.value, upPasses: upPassesNow.value,
+           upPassFactor: passExtra.value ? passFactor.value : undefined }
+})
+function sizeLabel(p: SizePreset) {
+  const mode = p.upMode === 'direct' ? '直出' :
+    `${p.upPasses} 次 ×${p.up}` + (p.upPassFactor ? ` · 追加 ×${p.upPassFactor}` : '')
+  return `${p.outW}×${p.outH} ${mode}`
+}
+const alreadySaved = computed(() => [defaultLandscape, ...favoriteSizes.value].some(
+  p => sizeLabel(p) === sizeLabel(currentSize.value)))
+function writeSizes(items: SizePreset[]) {
+  try {
+    localStorage.setItem(sizeKey, JSON.stringify(items))
+    favoriteSizes.value = items
+  } catch { say('无法保存尺寸，请检查浏览器存储权限和剩余空间') }
+}
+async function pickSize(p: SizePreset) {
+  if (paramWrite.saving) return
+  const context = sizeContext.value
+  const patch = { ...p, ratio: ratioLabel(p.outW, p.outH, ratioNow.value) }
+  if (await saveOutputSize(patch) && ratioLocked.value && context === sizeContext.value) {
+    lockedRatio.value = p.outW / p.outH
+  }
+}
+
 async function pickRatio(o: { v: string; w: number; h: number }) {
   const context = sizeContext.value
   // 已选分辨率档位时，切比例沿用该档位按新比例换算；否则保持原来的默认尺寸
@@ -379,6 +434,7 @@ async function pickTier(t: { label: string; edge: number }) {
 }
 const RATIO_PRESETS: [string, number][] = [
   ['1:1', 1], ['4:5', 0.8], ['2:3', 2 / 3], ['3:4', 0.75], ['16:9', 16 / 9], ['9:16', 9 / 16],
+  ['3:2', 3 / 2], ['4:3', 4 / 3],
 ]
 /** 按真实宽高给出比例名；与后端 core.ratio_label 同规则 */
 function ratioLabel(w: number, h: number, fallback: string) {
@@ -649,8 +705,8 @@ const passFlow = computed(() => {
                       @update:model-value="(v: number) => put('denoise', v)"
                       :overridden="isOverridden('denoise')" :layer="layerOf('denoise')" @unlock="restoreInherit('denoise')" />
         </div>
-        <div v-if="Number(eff('cfg') ?? 1) <= 1.01" class="hint cfg-off" role="status">
-          当前 CFG = {{ Number(eff('cfg') ?? 1) }}：负面提示词不参与采样，写多写少都不影响这张图。要让它生效，把 CFG 调到 1.05 以上。
+        <div class="hint cfg-off" role="status" title="各阶段仅在 CFG 大于 1.01 且未手动关闭时使用负面提示词">
+          {{ negativeStages }}
         </div>
         <div class="seedrow">
           <span class="parameter-label">Seed</span>
@@ -761,6 +817,20 @@ const passFlow = computed(() => {
         </output>
       </div>
       <div class="pad">
+        <div class="favorites" role="group" aria-label="尺寸与出图方式收藏">
+          <button class="ghost tiny" :disabled="sizeSaving || !S.scopeData || !!paramWrite.saving"
+                  @click="pickSize(defaultLandscape)">{{ sizeLabel(defaultLandscape) }}</button>
+          <button class="ghost tiny" :disabled="alreadySaved || sizeSaving || !S.scopeData || !!paramWrite.saving ||
+                  !!plan.serverError || plan.blocked || !validSize(currentSize)"
+                  :title="'收藏尺寸与出图方式 · ' + sizeLabel(currentSize)"
+                  @click="writeSizes([...favoriteSizes, currentSize])">{{ alreadySaved ? '★ 已收藏' : '☆ 收藏当前' }}</button>
+          <div v-for="(p, i) in favoriteSizes" :key="sizeLabel(p)" class="favorite">
+            <button class="ghost tiny" :disabled="sizeSaving || !S.scopeData || !!paramWrite.saving"
+                    :title="sizeLabel(p)" @click="pickSize(p)">{{ sizeLabel(p) }}</button>
+            <button class="ghost tiny" :aria-label="'移除收藏 ' + sizeLabel(p)"
+                    @click="writeSizes(favoriteSizes.filter((_, j) => i !== j))">×</button>
+          </div>
+        </div>
         <div class="ratios">
           <button v-for="o in RATIOS" :key="o.v" :aria-pressed="displayRatio === o.v"
                   :disabled="sizeSaving || !S.scopeData" @click="pickRatio(o)">{{ o.v }}</button>
@@ -971,7 +1041,12 @@ section .grp{padding:var(--sp3) var(--studio-gutter) var(--sp1);border-top:0;min
 .size-value{font-size:var(--fs-14);font-weight:600;color:var(--text-primary);white-space:nowrap}
 .size-value.blocked{color:var(--warning)}
 .size-meta,.resample-fields,.second-stage{margin-top:var(--sp2)}
-.ratios{display:grid;grid-template-columns:repeat(auto-fit,minmax(44px,1fr));gap:var(--sp1)}
+.favorites,.favorite{display:flex;align-items:center;gap:var(--sp1)}
+.favorites{flex-wrap:wrap;margin-bottom:var(--sp2);max-height:120px;overflow:auto}
+.favorite{max-width:100%;gap:0}
+.favorite button:first-child{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block}
+.favorites button{font-size:var(--fs-11);padding-inline:6px}
+.ratios{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--sp1)}
 .ratios button{height:calc(32px * var(--ui-scale));padding:0;font-size:var(--fs-card);background:var(--bg-input);
   color:var(--text-secondary)}
 .ratios button:hover{background:var(--bg-hover)}
@@ -1031,7 +1106,7 @@ section .grp{padding:var(--sp3) var(--studio-gutter) var(--sp1);border-top:0;min
 .legend{float:right;color:var(--text-group);font-size:var(--fs-10-5)}
 .est{display:flex;align-items:baseline;gap:5px;color:var(--text-group)}
 .est b{color:var(--text-primary);font-size:var(--fs-15);font-weight:600}
-.cfg-off{margin-top:6px;color:var(--warning);line-height:1.5}
+.cfg-off{margin-top:6px;line-height:1.5}
 .est .draftn{margin-left:6px;color:var(--warning);font-size:var(--fs-10-5)}
 .insp{overflow:hidden;scrollbar-gutter:auto;min-height:0}
 .insp .scopehint{font-family:var(--sans);line-height:1.45}

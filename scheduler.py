@@ -166,7 +166,9 @@ class Scheduler:
             scope_ids = [int(x) for x in task_ids] if task_ids else None
             if task_ids:
                 qs = ",".join("?" * len(task_ids))
-                core.DB.x(f"UPDATE tasks SET status='pending', error=NULL, save_error=NULL WHERE id IN ({qs}) "
+                core.DB.x("UPDATE tasks SET status='pending', error=NULL, save_error=NULL, "
+                     "attempts=CASE WHEN status='failed' THEN 0 ELSE attempts END, "
+                     f"recovery_reason=NULL WHERE id IN ({qs}) "
                      f"AND status IN ('draft','failed','interrupted','cancelled','save_failed')", tuple(task_ids))
             try:
                 frozen = core.freeze_batch(batch_id, task_ids)
@@ -510,18 +512,18 @@ class Scheduler:
                     bad.append(f"lora:{l['name']}")
                 elif st["status"] == "unknown":
                     unknown.append("lora")
-            if (snap0.get("refine") or snap0.get("inpaint") or snap0.get("hires")) and (bad or unknown):
+            derived = snap0.get("refine") or snap0.get("inpaint") or snap0.get("hires")
+            if bad or (derived and unknown):
+                # 明确缺失时无法靠自动重试恢复。沿用派生任务的终止策略，保留种子与
+                # 快照供补齐模型后手动重试。普通任务只拿不到列表时仍按未验证执行。
                 detail = "、".join(bad) if bad else "、".join(sorted(set(unknown))) + " 模型列表不可用"
                 limit = max(1, int(core.DB.get_settings().get("maxRetry", 2)))
-                label = "局部重绘" if snap0.get("inpaint") else "后置二采" if snap0.get("hires") else "精修"
-                core.DB.x("UPDATE tasks SET status='failed', attempts=?, error=? WHERE id=?",
-                          (limit, f"{label}未提交：{detail}", tid))
-                self.broadcast({"type": "task", "id": tid, "status": "failed"})
-                return
-            if bad:
-                core.DB.x("UPDATE tasks SET status='failed', error=? WHERE id=?",
-                     ("模型缺失，未提交：" + "、".join(bad)[:180], tid))
-                self.broadcast({"type": "task", "id": tid, "status": "failed"})
+                label = ("局部重绘" if snap0.get("inpaint") else "后置二采" if snap0.get("hires")
+                         else "精修" if snap0.get("refine") else "模型缺失，")
+                error = f"待修复 · {label}未提交：{detail}。请补齐模型或恢复连接后重试"
+                core.DB.x("UPDATE tasks SET status='failed', attempts=?, error=?, recovery_reason=NULL WHERE id=?",
+                          (limit, error, tid))
+                self.broadcast({"type": "task", "id": tid, "status": "failed", "error": error})
                 return
             if unknown:
                 core.DB.x("UPDATE tasks SET recovery_reason=? WHERE id=?",
@@ -850,6 +852,8 @@ class Scheduler:
             from PIL.PngImagePlugin import PngInfo
             info = PngInfo()
             size_mismatch = bool(fw and fh and (rw, rh) != (fw, fh))
+            from workflow_builder import effective_snapshot, sampling_stages
+            snap = effective_snapshot(snap)
             payload = {
                 "krea_studio": {
                     "version": 4,
@@ -872,6 +876,9 @@ class Scheduler:
                     "up": snap.get("up"), "up_steps": snap.get("upSteps"), "up_denoise": snap.get("upDen"),
                     "up_cfg": snap.get("upCfg"), "up_sampler": snap.get("upSampler"),
                     "up_scheduler": snap.get("upScheduler"),
+                    "sampling_stages": sampling_stages(snap.get("workflow")),
+                    "source_image_id": snap.get("derived_from_image"),
+                    **{kind: snap[kind] for kind in ("hires", "inpaint", "refine") if snap.get(kind)},
                     "ratio": snap.get("ratio"), "meta_version": 4,
                 }
             }

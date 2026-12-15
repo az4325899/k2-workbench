@@ -1,165 +1,303 @@
 <script setup lang="ts">
-// 沉浸式审图：中性灰底、可调亮度、缩放平移、A/B 分割对比、胶片条（方案 §1.5-3 / Phase 2）
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+// 审图与对比共用同一画布和缩放基准。评分、复用和回收始终作用于主图 A。
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import Icon from '../components/Icon.vue'
-import type { ImageRow } from '../api'
-import { api } from '../api'
+import { api, type ImageRow, type LoraPresetItem } from '../api'
 
 const props = defineProps<{
   images: ImageRow[]; start: number; total?: number; hasMore?: boolean
   loadingMore?: boolean; moreError?: string; loadNextPage?: () => Promise<void>
   initialCompare?: boolean; readOnly?: boolean
 }>()
-const emit = defineEmits<{ close: []; deleted: [id: number]; rate: [image: ImageRow, stars: number]; fav: [image: ImageRow] }>()
-
+const emit = defineEmits<{
+  close: []; deleted: [id: number, trashIds: number[]]
+  rate: [image: ImageRow, stars: number]; fav: [image: ImageRow]
+}>()
 const currentId = ref(props.images[props.start]?.id)
 const idx = computed(() => Math.max(0, props.images.findIndex(im => im.id === currentId.value)))
+const cur = computed(() => props.images[idx.value])
 const imageCount = computed(() => props.hasMore ? Math.max(props.images.length, props.total ?? 0) : props.images.length)
-const zoom = ref(1)
-const panX = ref(0)
-const panY = ref(0)
 const bg = ref<'black' | 'gray' | 'mid'>('black')
+const bgColor = computed(() => ({ black: '#0B0B0C', gray: '#17181B', mid: '#3A3C40' }[bg.value]))
 const compare = ref(!!props.initialCompare)
-const split = ref(50)          // A/B 分割位置 %
-const dragging = ref(false)
 const showDiff = ref(false)
+const split = ref(50)
+const targetB = ref(true)
+const choosingB = computed(() => compare.value && targetB.value)
+const pickedB = ref<number>()
+const dA = shallowRef<Detail>()
+const dB = shallowRef<Detail>()
+const sourceFailed = ref(false)
+const detailFailed = ref(false)
+const sourceId = computed(() => {
+  const id = Number(dA.value?.sourceImageId || dA.value?.created_from?.sourceImageId)
+  return id > 0 && id !== cur.value?.id ? id : undefined
+})
+// 即使源图不在当前筛选或已加载页里，也可用作品 ID 直接对比。
+const otherId = computed(() => {
+  if (!compare.value) return
+  if (pickedB.value && pickedB.value !== cur.value?.id) return pickedB.value
+  // 先确认来源，避免短暂显示并下载无关的邻图。
+  if (!dA.value && !detailFailed.value) return
+  if (sourceId.value && !sourceFailed.value) return sourceId.value
+  if (props.images.length > 1) return (props.images[idx.value + 1] || (props.hasMore ? undefined : props.images[0]))?.id
+})
+const otherIdx = computed(() => props.images.findIndex(im => im.id === otherId.value))
+const activeIdx = computed(() => choosingB.value && otherIdx.value >= 0 ? otherIdx.value : idx.value)
+const strip = ref<HTMLElement>()
+
+type Stage = {
+  seed?: number; steps?: number; cfg?: number; sampler?: string; scheduler?: string
+  denoise?: number; negativeMode?: 'text' | 'zero' | 'unknown'
+}
+type Detail = {
+  image: Pick<ImageRow, 'id' | 'w' | 'h' | 'seed'>
+  params?: Stage & { unet?: string; ratio?: string; upMode?: string; up?: number; upSteps?: number
+    upDen?: number; upCfg?: number; upSampler?: string; upScheduler?: string }
+  hires?: { scaleMode?: string }; inpaint?: unknown; refine?: unknown
+  prompts?: { final?: string; negative?: string; finalNegative?: string }
+  loras?: LoraPresetItem[]; sourceImageId?: number; created_from?: { sourceImageId?: number }
+  samplingStages?: Stage[]
+}
+
+watch([compare, () => cur.value?.id], async ([on, id], _, cleanup) => {
+  dA.value = undefined
+  sourceFailed.value = detailFailed.value = false
+  if (!on || !id) return
+  let stale = false
+  cleanup(() => { stale = true })
+  try {
+    const info = await api.imageDetail(id)
+    if (!stale) dA.value = info
+  } catch { if (!stale) detailFailed.value = true }
+}, { immediate: true })
+watch([otherId, sourceFailed, detailFailed, dA], () => {
+  if (compare.value && !otherId.value && (dA.value || detailFailed.value) &&
+      props.hasMore && !props.moreError && !props.loadingMore) void props.loadNextPage?.()
+})
+
+const otherFailed = ref(false)
+watch([otherId, showDiff], async ([id, open], _, cleanup) => {
+  dB.value = undefined
+  otherFailed.value = false
+  if (!id || !open) return
+  let stale = false
+  cleanup(() => { stale = true })
+  try {
+    const info = await api.imageDetail(id)
+    if (!stale) dB.value = info
+  } catch { if (!stale) otherFailed.value = true }
+})
+function toggleCompare() {
+  compare.value = !compare.value
+  if (!compare.value) showDiff.value = false
+  targetB.value = true
+}
+function toggleDiff() {
+  if (!compare.value) toggleCompare()
+  showDiff.value = !showDiff.value
+}
+function compareSource() {
+  pickedB.value = undefined
+  sourceFailed.value = false
+  targetB.value = true
+}
+const imageError = ref('')
+watch([otherId, () => cur.value?.id], () => { imageError.value = '' })
+function onImageError(id: number) {
+  if (id === sourceId.value && id === otherId.value && !pickedB.value) {
+    sourceFailed.value = true
+  } else if (id === otherId.value || id === cur.value?.id) {
+    imageError.value = `作品 #${id} 加载失败，请检查原图文件`
+  }
+}
+
+const stageFields = [
+  ['seed', 'Seed'], ['sampler', '采样器'], ['scheduler', '调度器'], ['steps', '步数'],
+  ['cfg', 'CFG'], ['denoise', 'Denoise'], ['negativeMode', '负面条件'],
+] as const
+function isTwoPass(d: Detail) {
+  return !d.hires && !d.inpaint && !d.refine && d.params?.upMode !== 'direct' && (d.params?.up ?? 0) > 1
+}
+function generation(d: Detail) {
+  if (d.hires) return d.hires.scaleMode === 'pixel' ? '后置二采 · 像素' : '后置二采 · 潜空间'
+  if (d.inpaint) return '局部重绘'
+  if (d.refine) return '精修'
+  if (isTwoPass(d)) return '放大 ×' + d.params?.up
+  if (d.params?.up || d.params?.upMode) return '直出'
+}
+function stages(d: Detail): Stage[] {
+  if (d.samplingStages?.length) return d.samplingStages
+  const params = d.params
+  const result: Stage[] = [{ ...params, seed: d.image.seed }]
+  if (params && isTwoPass(d)) {
+    result.push({ steps: params.upSteps, denoise: params.upDen, cfg: params.upCfg,
+      sampler: params.upSampler, scheduler: params.upScheduler })
+  }
+  return result
+}
+const diffRows = computed(() => {
+  const a = dA.value, b = dB.value
+  if (!a || !b) return []
+  const row = (label: string, left: unknown, right: unknown) =>
+    ({ label, a: String(left ?? '—'), b: String(right ?? '—'), same: left === right })
+  const result = [
+    row('模型', a.params?.unet, b.params?.unet),
+    row('比例', a.params?.ratio, b.params?.ratio),
+    row('生成方式', generation(a), generation(b)),
+    row('尺寸', `${a.image.w}×${a.image.h}`, `${b.image.w}×${b.image.h}`),
+  ]
+  const left = stages(a), right = stages(b)
+  const length = Math.max(left.length, right.length)
+  for (let i = 0; i < length; i++) {
+    for (const [key, label] of stageFields) {
+      const read = (stage?: Stage) => key === 'negativeMode' && stage?.negativeMode
+        ? ({ text: '文本', zero: '置零', unknown: '未知' })[stage.negativeMode] : stage?.[key]
+      result.push(row(length > 1 ? `${i + 1} · ${label}` : label, read(left[i]), read(right[i])))
+    }
+  }
+  result.push(row('负面词', a.prompts?.finalNegative ?? a.prompts?.negative,
+    b.prompts?.finalNegative ?? b.prompts?.negative))
+  return result.filter(r => r.a !== '—' || r.b !== '—')
+})
+const diffPrompts = computed(() => {
+  const a = (dA.value?.prompts?.final || '').split(/,\s*/).filter(Boolean)
+  const b = (dB.value?.prompts?.final || '').split(/,\s*/).filter(Boolean)
+  return { onlyA: a.filter(x => !b.includes(x)), onlyB: b.filter(x => !a.includes(x)),
+           common: a.filter(x => b.includes(x)) }
+})
+const diffLoras = computed(() => {
+  // 以挂载位置为准，保留重名 LoRA 和真实顺序。
+  const a = dA.value?.loras || [], b = dB.value?.loras || []
+  return Array.from({ length: Math.max(a.length, b.length) }, (_, i) => {
+    const left = a[i], right = b[i]
+    return { items: [left, right], same: left?.name === right?.name && left?.weight === right?.weight
+      && (left?.clipWeight ?? 0) === (right?.clipWeight ?? 0) }
+  })
+})
+
+function selectPrimary(index: number) {
+  const image = props.images[index]
+  if (!image || image.id === cur.value?.id) return
+  // 选中原 B 时交换两张，避免 A、B 重复。
+  if (compare.value) pickedB.value = image.id === otherId.value ? cur.value?.id : otherId.value
+  else pickedB.value = undefined
+  currentId.value = image.id
+  if (!compare.value) fit()
+}
+function selectImage(index: number) {
+  if (!choosingB.value) return selectPrimary(index)
+  const id = props.images[index]?.id
+  if (id && id !== cur.value?.id) pickedB.value = id
+}
+async function go(d: number) {
+  const from = cur.value?.id, wasB = choosingB.value, before = activeIdx.value
+  let next = before + d
+  if (wasB && next === idx.value) next += d
+  if (next >= props.images.length && props.hasMore) {
+    if (props.loadingMore) return
+    await props.loadNextPage?.()
+    await nextTick()
+    if (cur.value?.id !== from || choosingB.value !== wasB || activeIdx.value !== before) return
+    if (next >= props.images.length && props.hasMore) return
+  }
+  const n = props.images.length
+  if (n < 2 || (next < 0 && props.hasMore)) return
+  next = (next + n) % n
+  if (wasB && next === idx.value) next = (next + d + n) % n
+  selectImage(next)
+}
+watch([strip, activeIdx, compare], () => {
+  strip.value?.querySelector('[aria-current="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+}, { flush: 'post' })
+watch(() => props.start, selectPrimary)
+
 const deleting = ref(false)
 async function delCur() {
   const im = cur.value
   if (!im || props.readOnly || deleting.value) return
-  const next = props.images[idx.value + 1] ?? props.images[idx.value - 1]
   deleting.value = true
   try {
-    const result = await api.deleteImages([im.id], 'purge', im.batch_id)
-    if (result.purged !== 1 || result.failed.length) {
-      throw new Error(result.failed[0]?.error || '作品未删除，请刷新后重试')
+    if (idx.value === props.images.length - 1 && props.hasMore) await props.loadNextPage?.()
+    const result = await api.deleteImages([im.id], 'trash', im.batch_id)
+    if (result.trashed !== 1 || result.failed.length) {
+      throw new Error(result.failed[0]?.error || '作品未移入回收站，请刷新后重试')
     }
-    if (currentId.value === im.id && next) selectImage(props.images.indexOf(next))
-    emit('deleted', im.id)
+    if (pickedB.value === im.id) pickedB.value = undefined
+    const next = props.images[idx.value + 1] || props.images[idx.value - 1]
+    if (cur.value?.id === im.id && next) {
+      if (compare.value) toggleCompare()
+      selectPrimary(props.images.indexOf(next))
+    }
+    emit('deleted', im.id, result.trashIds || [])
     if (!next) emit('close')
   } catch (error) {
-    alert('删除失败：' + (error as Error).message)
+    alert('移入回收站失败：' + (error as Error).message)
   } finally { deleting.value = false }
 }
-const dA = ref<any>(null)
-const dB = ref<any>(null)
 
-/** A/B 参数差异：同项折叠、异项高亮 */
-async function loadDiff() {
-  const a = cur.value?.id, b = other.value?.id
-  dA.value = dB.value = null
-  if (!a || !b) return
-  try {
-    const [left, right] = await Promise.all([api.imageDetail(a), api.imageDetail(b)])
-    if (cur.value?.id === a && other.value?.id === b) {
-      dA.value = left
-      dB.value = right
-    }
-  } catch { /* 参数暂不可用时保留空状态 */ }
+// 100% 表示原图一个像素占一个 CSS 像素；适应模式随视口和差异栏尺寸改变。
+const viewport = ref<HTMLElement>()
+const width = ref(0), height = ref(0)
+const manual = ref<number>()
+const panX = ref(0), panY = ref(0)
+const natural = ref<{ id: number; w: number; h: number }>()
+const size = computed(() => natural.value?.id === cur.value?.id ? natural.value : cur.value)
+function measured(e: Event) {
+  const image = e.target as HTMLImageElement
+  natural.value = { id: Number(image.dataset.id), w: image.naturalWidth, h: image.naturalHeight }
 }
-function toggleDiff() { showDiff.value = !showDiff.value }
-
-const KEYF = [
-  ['seed', 'Seed'], ['unet', '模型'], ['sampler', '采样器'], ['scheduler', '调度器'],
-  ['steps', 'Steps'], ['cfg', 'CFG'], ['denoise', 'Denoise'],
-  ['up', '放大'], ['upSteps', '二段步数'], ['upDen', '二段 denoise'],
-  ['upCfg', '二段 CFG'], ['ratio', '比例'],
-]
-function val(d: any, k: string) {
-  if (!d) return '—'
-  if (k === 'seed') return d.image?.seed ?? '—'
-  if (k === 'ratio') return d.params?.ratio ?? '—'
-  return d.params?.[k] ?? '—'
-}
-const diffRows = computed(() => KEYF.map(([k, label]) => {
-  const a = val(dA.value, k), b = val(dB.value, k)
-  return { k, label, a, b, same: JSON.stringify(a) === JSON.stringify(b) }
+const zoom = computed(() => manual.value ?? Math.min(1,
+  (width.value || 1) / (size.value?.w || 1), (height.value || 1) / (size.value?.h || 1)))
+const imageStyle = computed(() => ({
+  width: (size.value?.w || 1) * zoom.value + 'px', height: (size.value?.h || 1) * zoom.value + 'px',
+  transform: `translate(-50%, -50%) translate(${panX.value}px, ${panY.value}px)`,
 }))
-const diffPrompts = computed(() => {
-  const a: string[] = (dA.value?.prompts?.final || '').split(/,\s*/).filter(Boolean)
-  const b: string[] = (dB.value?.prompts?.final || '').split(/,\s*/).filter(Boolean)
-  return {
-    onlyA: a.filter(x => !b.includes(x)),
-    onlyB: b.filter(x => !a.includes(x)),
-    common: a.filter(x => b.includes(x)),
-  }
-})
-const diffLoras = computed(() => {
-  const m = (d: any) => Object.fromEntries(((d?.loras || []) as any[]).map(l => [l.name, l.weight]))
-  const A = m(dA.value), B = m(dB.value)
-  const names = [...new Set([...Object.keys(A), ...Object.keys(B)])]
-  return names.map(n => ({ n, a: A[n], b: B[n], same: A[n] === B[n] }))
-})
-
-const cur = computed(() => props.images[idx.value])
-const other = computed(() => props.images[idx.value + 1] ?? (props.hasMore ? undefined : props.images[0]))
-watch([() => cur.value?.id, () => other.value?.id, showDiff], () => { if (showDiff.value) void loadDiff() })
-watch([compare, showDiff, () => other.value?.id], () => {
-  if ((compare.value || showDiff.value) && !other.value && props.hasMore && !props.moreError) {
-    void props.loadNextPage?.()
-  }
-})
-const bgColor = computed(() => ({ black: '#0B0B0C', gray: '#17181B', mid: '#3A3C40' }[bg.value]))
-
-function selectImage(index: number) {
-  const image = props.images[index]
-  if (!image) return
-  currentId.value = image.id
-  zoom.value = 1; panX.value = 0; panY.value = 0
+function fit() {
+  manual.value = undefined
+  panX.value = panY.value = 0
 }
-async function go(d: number) {
-  const from = cur.value?.id
-  let next = idx.value + d
-  if (d > 0 && next >= props.images.length && props.hasMore) {
-    if (props.loadingMore) return
-    await props.loadNextPage?.()
-    await nextTick()
-    if (cur.value?.id === from) selectImage(idx.value + d)
-    return
-  }
-  if (props.images.length < 2 || (next < 0 && props.hasMore)) return
-  next = (next + props.images.length) % props.images.length
-  selectImage(next)
+function zoomAt(next: number, e?: MouseEvent) {
+  const rect = viewport.value?.getBoundingClientRect()
+  if (!rect || !cur.value) return
+  const x = e ? e.clientX - rect.left - rect.width / 2 : 0
+  const y = e ? e.clientY - rect.top - rect.height / 2 : 0
+  const z = Math.abs(next - 1) < 0.005 ? 1 : Math.max(0.02, Math.min(8, next))
+  panX.value = x - (x - panX.value) * z / zoom.value
+  panY.value = y - (y - panY.value) * z / zoom.value
+  manual.value = z
 }
-
-const strip = ref<HTMLElement>()
-watch([strip, idx], () => {
-  strip.value?.querySelector('[aria-current="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-}, { flush: 'post' })
 function onWheel(e: WheelEvent) {
+  if (e.deltaY) zoomAt(zoom.value * (e.deltaY < 0 ? 1.1 : 1 / 1.1), e)
+}
+const dragging = ref<'pan' | 'split'>()
+let drag: { id: number; x: number; y: number } | undefined
+function startDrag(e: PointerEvent) {
+  const el = viewport.value
+  if (!el || drag || (e.button !== 0 && e.button !== 1)) return
   e.preventDefault()
-  zoom.value = Math.min(6, Math.max(0.4, zoom.value * (e.deltaY < 0 ? 1.1 : 0.9)))
+  const target = e.target as Element
+  target.setPointerCapture(e.pointerId)
+  dragging.value = target.closest('.divider') ? 'split' : 'pan'
+  drag = { id: e.pointerId, x: e.clientX - panX.value, y: e.clientY - panY.value }
 }
-function startPan(e: PointerEvent) {
-  // 放大或缩小后都能拖动；只有刚好回到初始 100% 时不进入拖动态
-  if (zoom.value === 1 || e.button !== 0) return
-  e.preventDefault()
-  dragging.value = true
-  const sx = e.clientX - panX.value, sy = e.clientY - panY.value
-  const move = (ev: PointerEvent) => { panX.value = ev.clientX - sx; panY.value = ev.clientY - sy }
-  const up = () => {
-    dragging.value = false
-    window.removeEventListener('pointermove', move)
-    window.removeEventListener('pointerup', up)
-    window.removeEventListener('pointercancel', up)
+function moveDrag(e: PointerEvent) {
+  if (!drag || drag.id !== e.pointerId || !viewport.value) return
+  if (dragging.value === 'split') {
+    const r = viewport.value.getBoundingClientRect()
+    setSplit((e.clientX - r.left) / r.width * 100)
+  } else {
+    manual.value = zoom.value
+    panX.value = e.clientX - drag.x
+    panY.value = e.clientY - drag.y
   }
-  window.addEventListener('pointermove', move)
-  window.addEventListener('pointerup', up)
-  window.addEventListener('pointercancel', up)
 }
-function startSplit(e: PointerEvent) {
-  const el = e.currentTarget as HTMLElement | null
-  if (!el) return
-  const r = el.getBoundingClientRect()          // 只在按下时取一次，避免 currentTarget 失效
-  const set = (cx: number) => {
-    split.value = Math.min(98, Math.max(2, ((cx - r.left) / (r.width || 1)) * 100))
-  }
-  set(e.clientX)
-  const move = (ev: PointerEvent) => set(ev.clientX)
-  const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up) }
-  window.addEventListener('pointermove', move)
-  window.addEventListener('pointerup', up)
+function stopDrag(e: PointerEvent) {
+  if (drag?.id !== e.pointerId) return
+  drag = dragging.value = undefined
 }
+function setSplit(percent: number) { split.value = Math.min(98, Math.max(2, percent)) }
+
 function key(e: KeyboardEvent) {
   if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey ||
       (e.target as HTMLElement)?.closest?.('input, textarea, select, [contenteditable=true]') ||
@@ -168,59 +306,83 @@ function key(e: KeyboardEvent) {
     if (/^[0-5]$/.test(e.key)) { e.preventDefault(); emit('rate', cur.value, Number(e.key)); return }
     if (e.key.toLowerCase() === 'f') { e.preventDefault(); emit('fav', cur.value); return }
   }
-  if (e.key === 'Escape') { compare.value ? (compare.value = false) : emit('close') }
+  if (e.key === 'Escape') { compare.value ? toggleCompare() : emit('close') }
   if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
     e.preventDefault()
-    go(e.key === 'ArrowLeft' ? -1 : 1)
+    void go(e.key === 'ArrowLeft' ? -1 : 1)
   }
-  if (e.key.toLowerCase() === 'c') compare.value = !compare.value
+  if (e.repeat) return
+  if (e.key.toLowerCase() === 'c') toggleCompare()
   if (e.key.toLowerCase() === 'd') toggleDiff()
   if (e.key.toLowerCase() === 'b') bg.value = bg.value === 'black' ? 'gray' : bg.value === 'gray' ? 'mid' : 'black'
 }
-onMounted(() => window.addEventListener('keydown', key))
-onUnmounted(() => window.removeEventListener('keydown', key))
-watch(() => props.start, selectImage)
+let resize: ResizeObserver
+onMounted(() => {
+  window.addEventListener('keydown', key)
+  resize = new ResizeObserver(([entry]) => {
+    if (entry) { width.value = entry.contentRect.width; height.value = entry.contentRect.height }
+  })
+  if (viewport.value) resize.observe(viewport.value)
+})
+onUnmounted(() => {
+  window.removeEventListener('keydown', key)
+  resize.disconnect()
+})
 </script>
 
 <template>
   <div class="vw review-surface" :class="{ 'with-diff': showDiff }" :style="{ background: bgColor }">
     <header>
       <span class="mono" aria-label="浏览进度">{{ idx + 1 }} / {{ imageCount }}</span>
-      <span class="mono" v-if="cur">{{ cur.w }}×{{ cur.h }} · S:{{ cur.seed }}</span>
+      <span v-if="cur" class="mono">{{ compare ? 'A · ' : '' }}#{{ cur.id }} · {{ size?.w }}×{{ size?.h }} <span class="seed">· S:{{ cur.seed }}</span></span>
       <div class="grow"></div>
       <slot v-if="cur" name="review" :image="cur" />
-      <button class="ghost" :class="{ on: compare }" title="A/B 对比 (C)" @click="compare = !compare">A/B</button>
-      <button class="ghost" :class="{ on: showDiff }" title="参数差异 (D)" @click="toggleDiff">差异</button>
-      <button v-if="!readOnly" class="ghost" :disabled="deleting" title="永久删除当前作品" @click="delCur">{{ deleting ? '删除中…' : '永久删除' }}</button>
+      <button v-if="!readOnly" class="ghost recycle" :disabled="deleting" :title="`移入回收站 · #${cur?.id}`"
+              @click="delCur">{{ deleting ? '移动中…' : compare ? '回收 A' : '移入回收站' }}</button>
+      <button class="ghost" :aria-pressed="compare" title="A/B 对比 (C)" @click="toggleCompare">A/B</button>
+      <button class="ghost" :aria-pressed="showDiff" title="参数差异 (D)" @click="toggleDiff">差异</button>
       <button class="ghost" title="背景亮度 (B)" @click="bg = bg === 'black' ? 'gray' : bg === 'gray' ? 'mid' : 'black'">亮度</button>
-      <span class="mono">{{ Math.round(zoom * 100) }}%</span>
-      <button class="ghost" @click="zoom = Math.max(0.4, zoom - 0.25)">−</button>
-      <button class="ghost" @click="zoom = Math.min(6, zoom + 0.25)">+</button>
+      <div class="zoom-tools" role="group" aria-label="画布缩放">
+        <button class="ghost" :aria-pressed="manual === undefined" @click="fit">适应</button>
+        <button class="ghost" :aria-pressed="manual === 1" :title="compare ? '按 A 的原始像素对齐两张图' : '查看原始像素'" @click="zoomAt(1)">100%</button>
+        <button class="ghost" aria-label="缩小" @click="zoomAt(zoom / 1.25)">−</button>
+        <span class="mono zoom-value" aria-label="当前缩放">{{ Math.round(zoom * 100) }}%</span>
+        <button class="ghost" aria-label="放大" @click="zoomAt(zoom * 1.25)">+</button>
+      </div>
       <button class="ghost" aria-label="关闭大图" @click="emit('close')"><Icon n="x" /></button>
     </header>
 
-    <div class="stage" @wheel="onWheel">
-      <div v-if="!compare" class="single" @pointerdown="startPan"
-           :style="{ transform: `translate(${panX}px,${panY}px) scale(${zoom})`, cursor: zoom === 1 ? 'default' : dragging ? 'grabbing' : 'grab' }">
-        <img v-if="cur" :src="`/api/full?id=${cur.id}`" alt="" draggable="false" />
+    <div class="stage" @wheel.prevent="onWheel">
+      <div ref="viewport" :class="[compare ? 'ab' : 'single', dragging]" @pointerdown="startDrag" @pointermove="moveDrag"
+           @pointerup="stopDrag" @pointercancel="stopDrag" @lostpointercapture="stopDrag"
+           @dblclick="manual === undefined ? zoomAt(1, $event) : fit()">
+        <div class="layer" :style="{ clipPath: otherId ? `inset(0 ${100 - split}% 0 0)` : undefined }">
+          <img v-if="cur" :key="cur.id" :data-id="cur.id" @load="measured" class="a" :style="imageStyle" :src="`/api/full?id=${cur.id}`"
+               draggable="false" alt="" @error="onImageError(cur.id)" />
+        </div>
+        <div v-if="otherId" class="layer" :style="{ clipPath: `inset(0 0 0 ${split}%)` }">
+          <img :key="otherId" class="b" :style="imageStyle" :src="`/api/full?id=${otherId}`"
+               draggable="false" alt="" @error="onImageError(otherId)" />
+        </div>
+        <div v-if="otherId" role="slider" tabindex="0" aria-label="A/B 分割线" aria-valuemin="2"
+             aria-valuemax="98" :aria-valuenow="Math.round(split)" class="divider" :style="{ left: split + '%' }"
+             @dblclick.stop="setSplit(50)" @keydown.left.stop.prevent="setSplit(split - 2)"
+             @keydown.right.stop.prevent="setSplit(split + 2)" @keydown.home.prevent="setSplit(2)" @keydown.end.prevent="setSplit(98)"></div>
+        <template v-if="compare">
+          <span class="tag a"><Icon v-if="targetB" n="lock" :s="12" />A · #{{ cur?.id }}</span>
+          <span v-if="otherId" class="tag b"><Icon v-if="!targetB" n="lock" :s="12" />B · {{ otherId === sourceId ? '源图 ' : '' }}#{{ otherId }}</span>
+        </template>
       </div>
-
-      <div v-else class="ab" @pointerdown="startSplit">
-        <img v-if="cur" class="a" :src="`/api/full?id=${cur.id}`" alt="" />
-        <img v-if="other" class="b" :src="`/api/full?id=${other.id}`" alt=""
-             :style="{ clipPath: `inset(0 0 0 ${split}%)` }" />
-        <div class="divider" :style="{ left: split + '%' }"></div>
-        <span class="tag a">A · #{{ cur?.id }}</span>
-        <span class="tag b">B · #{{ other?.id }}</span>
+      <div v-if="imageError || (compare && ((sourceFailed && !pickedB) || !otherId))" class="notice" role="status">
+        {{ imageError || (sourceFailed ? '源图不可用' : loadingMore || (!dA && !detailFailed) ? '正在加载…' : '暂无其他作品可对比') }}
       </div>
-
       <template v-if="imageCount > 1">
         <button class="nav nav-prev" type="button" aria-label="上一张" title="上一张（←）"
-                :disabled="hasMore && idx === 0" @click="go(-1)">
+                :disabled="hasMore && activeIdx === 0" @click="go(-1)">
           <Icon n="chevron-left" :s="22" />
         </button>
         <button class="nav nav-next" type="button" aria-label="下一张" title="下一张（→）"
-                :disabled="loadingMore && idx >= images.length - 1" @click="go(1)">
+                :disabled="loadingMore && activeIdx >= images.length - 1" @click="go(1)">
           <Icon n="chevron-right" :s="22" />
         </button>
       </template>
@@ -228,35 +390,57 @@ watch(() => props.start, selectImage)
 
     <aside v-if="showDiff" class="diff scroll">
       <h5>参数差异</h5>
-      <div v-for="r in diffRows" :key="r.k" class="drow" :class="{ diff: !r.same }">
-        <span class="k">{{ r.label }}</span>
-        <span class="a mono">{{ r.a }}</span>
-        <span class="b mono">{{ r.b }}</span>
-      </div>
-      <h5>提示词差异</h5>
-      <div class="pgroup">
-        <div class="pl">仅 A <span class="mono">{{ diffPrompts.onlyA.join(', ') || '—' }}</span></div>
-        <div class="pl">仅 B <span class="mono">{{ diffPrompts.onlyB.join(', ') || '—' }}</span></div>
-        <div class="pl dim">共有 {{ diffPrompts.common.length }} 段</div>
-      </div>
-      <h5>LoRA</h5>
-      <div v-for="l in diffLoras" :key="l.n" class="drow" :class="{ diff: !l.same }">
-        <span class="k">{{ l.n.replace('.safetensors', '') }}</span>
-        <span class="a mono">{{ l.a ?? '—' }}</span>
-        <span class="b mono">{{ l.b ?? '—' }}</span>
-      </div>
+      <p v-if="detailFailed || otherFailed" role="status">作品参数读取失败</p>
+      <p v-else-if="!dA || !dB">{{ otherId ? '读取参数中…' : '请选择另一张作品' }}</p>
+      <template v-else>
+        <div class="drow legend"><span>参数</span><b>A · #{{ dA.image.id }}</b><b>B · #{{ dB.image.id }}</b></div>
+        <div v-for="r in diffRows" :key="r.label" class="drow" :class="{ changed: !r.same }">
+          <span>{{ r.label }}</span>
+          <span class="mono" :title="r.a">{{ r.a }}</span>
+          <span class="mono" :title="r.b">{{ r.b }}</span>
+        </div>
+        <h5>LoRA · 挂载顺序</h5>
+        <div v-if="!diffLoras.length" class="dim">均未挂载</div>
+        <div v-for="(l, i) in diffLoras" :key="i" class="drow lora" :class="{ changed: !l.same }">
+          <span>{{ i + 1 }}</span>
+          <div v-for="(item, j) in l.items" :key="j">
+            <template v-if="item">
+              <span :title="item.name">{{ item.name?.replace(/\.safetensors$/i, '') || '未知 LoRA' }}</span>
+              <small class="mono">M {{ item.weight }} · CLIP {{ item.clipWeight ?? 0 }}</small>
+            </template>
+            <span v-else>—</span>
+          </div>
+        </div>
+        <h5>提示词差异</h5>
+        <div class="pgroup">
+          <div>仅 A <span class="mono">{{ diffPrompts.onlyA.join(', ') || '—' }}</span></div>
+          <div>仅 B <span class="mono">{{ diffPrompts.onlyB.join(', ') || '—' }}</span></div>
+          <div class="dim">共有 {{ diffPrompts.common.length }} 段</div>
+        </div>
+      </template>
     </aside>
 
-    <footer v-if="imageCount > 1" ref="strip" class="strip" aria-label="作品缩略图">
-      <button v-for="(im, i) in images" :key="im.id" type="button"
-              :aria-label="`第 ${i + 1} 张作品`" :aria-current="i === idx ? 'true' : undefined"
-              @click="selectImage(i)">
-        <img :src="`/api/thumb?id=${im.id}`" loading="lazy" decoding="async" alt="" />
-      </button>
-      <span v-if="moreError" class="strip-error" role="alert">{{ moreError }}</span>
-      <button v-if="hasMore" class="strip-more" type="button" :disabled="loadingMore" @click="loadNextPage?.()">
-        {{ loadingMore ? '正在加载…' : moreError ? '重试加载' : '加载更多' }}
-      </button>
+    <footer v-if="imageCount > 1">
+      <div v-if="compare" class="pick" role="group" aria-label="选择要切换的图片">
+        <button class="tiny" :aria-pressed="!targetB" @click="targetB = false">换 A</button>
+        <button class="tiny" :aria-pressed="targetB" title="锁定 A，点击缩略图或按方向键切换 B" @click="targetB = true">
+          换 B
+        </button>
+        <button v-if="sourceId" class="tiny" :aria-pressed="otherId === sourceId"
+                :title="`将源图 #${sourceId} 设为 B`" @click="compareSource">对比源图</button>
+      </div>
+      <div ref="strip" class="strip" aria-label="作品缩略图">
+        <button v-for="(im, i) in images" :key="im.id" type="button"
+                :aria-label="`第 ${i + 1} 张作品`" :aria-current="i === activeIdx ? 'true' : undefined"
+                :title="`#${im.id} · ${im.w}×${im.h}`" @click="selectImage(i)">
+          <img :src="`/api/thumb?id=${im.id}`" loading="lazy" decoding="async" alt="" />
+          <b v-if="compare && (i === idx || im.id === otherId)">{{ i === idx ? 'A' : 'B' }}</b>
+        </button>
+        <span v-if="moreError" class="strip-error" role="alert">{{ moreError }}</span>
+        <button v-if="hasMore" class="strip-more" type="button" :disabled="loadingMore" @click="loadNextPage?.()">
+          {{ loadingMore ? '正在加载…' : moreError ? '重试加载' : '加载更多' }}
+        </button>
+      </div>
     </footer>
   </div>
 </template>
@@ -264,49 +448,67 @@ watch(() => props.start, selectImage)
 <style scoped>
 .vw{position:fixed;inset:0;z-index:80;display:grid;grid-template-rows:auto minmax(0,1fr) auto;
   grid-template-columns:minmax(0,1fr);transition:background var(--dur) var(--ease)}
-.vw.with-diff{grid-template-columns:minmax(0,1fr) min(320px,36vw)}
-header{grid-column:1/-1;display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;min-height:40px;
-  padding:3px 12px;background:#121315;border-bottom:1px solid var(--border-subtle)}
+.vw.with-diff{grid-template-columns:minmax(0,1fr) min(350px,36vw)}
+.vw header,footer{grid-column:1/-1;display:flex;align-items:center;background:var(--bg-app);min-width:0}
+.vw header{flex-wrap:wrap;gap:var(--sp2);height:auto;min-height:40px;padding:var(--sp2) var(--studio-gutter);
+  border-bottom:1px solid var(--border-subtle)}
 header .mono{color:var(--text-mono)}
-header button.on{background:var(--bg-selected);color:var(--text-primary)}
-.stage{position:relative;display:flex;align-items:center;justify-content:center;overflow:hidden}
-.single{position:absolute;inset:6px 56px;display:flex;align-items:center;justify-content:center}
-.single img{max-width:100%;max-height:100%;display:block;user-select:none}
-.ab{position:relative;width:min(calc(100% - 112px),1500px);height:calc(100% - 12px);overflow:hidden;cursor:ew-resize}
-.ab img{position:absolute;inset:0;margin:auto;max-width:100%;max-height:100%;object-fit:contain}
-.ab .b{clip-path:inset(0 0 0 50%)}
-.divider{position:absolute;top:0;bottom:0;width:1px;background:var(--accent)}
-.tag{position:absolute;top:8px;font-size:var(--fs-10-5);color:#fff;background:#000000a8;padding:1px 6px;border-radius:3px}
+.grow{flex:1}
+.vw header button{font-size:var(--fs-card);height:var(--ctl-h-sm);white-space:nowrap}
+.vw header button.recycle{color:var(--danger)}
+.zoom-tools,.pick{display:flex;align-items:center;gap:2px}
+.zoom-tools{padding-left:6px;border-left:1px solid var(--border-default)}
+.zoom-value{min-width:42px;text-align:center}
+header button[aria-pressed=true],.pick button[aria-pressed=true]{background:var(--bg-selected);color:var(--text-primary)}
+.stage{position:relative;overflow:hidden;min-width:0;min-height:0}
+.single,.ab{position:absolute;inset:6px 56px;overflow:hidden;cursor:grab;touch-action:none;user-select:none}
+.pan{cursor:grabbing}
+.layer{position:absolute;inset:0;pointer-events:none}
+.layer img{display:block;position:absolute;top:50%;left:50%;max-width:none;max-height:none;object-fit:contain}
+.divider{position:absolute;top:0;bottom:0;width:28px;transform:translateX(-50%)}
+.divider,.split{cursor:ew-resize}
+.divider::before,.divider::after{position:absolute;content:'';left:50%;transform:translateX(-50%)}
+.divider::before{top:0;bottom:0;width:1px;background:#fff;box-shadow:0 0 3px #000}
+.divider::after{content:'↔';top:50%;margin-top:-15px;width:25px;height:30px;display:grid;place-items:center;
+  color:#fff;background:#18191c;border-radius:7px;border:1px solid #ffffff80}
+.divider:hover::after,.divider:focus-visible::after{border-color:#fff}
+.tag,.notice,.strip b{position:absolute;color:#fff;background:#000000b8;padding:2px 6px;border-radius:3px;pointer-events:none}
+.tag{top:8px;font-size:var(--fs-11);display:flex;align-items:center;gap:4px}
 .tag.a{left:8px}
 .tag.b{right:8px}
+.notice{bottom:12px;left:50%;transform:translateX(-50%);padding:5px 10px}
 .nav{position:absolute;top:50%;transform:translateY(-50%);display:grid;place-items:center;
   width:42px;height:64px;padding:0;border:1px solid rgba(255,255,255,.12);border-radius:6px;
   background:#18191C;color:#E4E5E7}
 .nav:hover,.nav:focus-visible{background:#303237;color:#FFF}
 .nav-prev{left:8px}
 .nav-next{right:8px}
-.diff{min-width:0;overflow:auto;background:#121315;border-left:1px solid var(--border-subtle);padding:10px 12px}
-.diff h5{margin:10px 0 6px;font-size:var(--fs-11);color:var(--text-group);letter-spacing:.06em;text-transform:uppercase}
-.drow{display:grid;grid-template-columns:88px 1fr 1fr;gap:6px;font-size:var(--fs-11);padding:3px 0;
-  border-bottom:1px solid rgba(255,255,255,.04);color:var(--text-group)}
-.drow.diff{background:var(--bg-selected);color:var(--text-primary)}
-.drow .a,.drow .b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.pgroup{display:flex;flex-direction:column;gap:4px;font-size:var(--fs-11)}
-.pl{color:var(--text-secondary)}
-.pl.dim{color:var(--text-group)}
-.strip{grid-column:1/-1;display:flex;gap:6px;align-items:center;padding:5px 12px;
-  overflow-x:auto;overflow-y:hidden;scrollbar-width:thin;scrollbar-color:#46484D #121315;
-  background:#121315;border-top:1px solid var(--border-subtle)}
-.strip button{flex:none;width:68px;height:46px;padding:2px;display:block;cursor:pointer;
+.diff{min-width:0;overflow:auto;background:#121315;border-left:1px solid var(--border-subtle);padding:0 12px 12px}
+.diff h5{margin:14px 0 6px;font-size:var(--fs-11);color:var(--text-group);letter-spacing:.06em}
+.drow{display:grid;grid-template-columns:76px repeat(2,minmax(0,1fr));gap:6px;font-size:var(--fs-11);padding:5px 3px;
+  overflow-wrap:anywhere;border-bottom:1px solid #ffffff0a;color:var(--text-secondary)}
+.drow.legend{position:sticky;top:0;background:#121315;color:var(--text-primary)}
+.drow.lora{grid-template-columns:20px repeat(2,minmax(0,1fr))}
+.lora small{display:block;margin-top:3px;font-size:var(--fs-hint)}
+.drow.changed{background:var(--bg-selected);color:var(--text-primary)}
+.pgroup{display:flex;flex-direction:column;gap:4px;font-size:var(--fs-11);overflow-wrap:anywhere}
+.dim{color:var(--text-group)}
+footer{border-top:1px solid var(--border-subtle)}
+.pick{flex:none;padding:6px 10px}
+.strip{display:flex;gap:6px;align-items:center;padding:5px 12px;
+  overflow-x:auto;overflow-y:hidden;scrollbar-width:thin;scrollbar-color:#46484D #121315}
+.strip button{position:relative;flex:none;width:68px;height:46px;padding:2px;display:block;cursor:pointer;
   border:1px solid transparent;border-radius:3px;background:#0B0B0C;opacity:.7}
 .strip button:hover,.strip button:focus-visible,.strip button[aria-current=true]{opacity:1}
 .strip button[aria-current=true]{border-color:#B9BBC0}
 .strip img{display:block;width:100%;height:100%;object-fit:contain}
 .strip button.strip-more{width:auto;padding-inline:10px;color:#E4E5E7;border-color:#46484D}
 .strip-error{flex:none;color:var(--text-secondary);font-size:var(--fs-12)}
-.vw header{min-width:0;flex-wrap:wrap;gap:var(--sp2);padding:var(--sp2) var(--studio-gutter);height:auto;flex:none;background:var(--bg-app)}
-.vw header button{font-size:var(--fs-card);height:var(--ctl-h-sm);white-space:nowrap}
-.vw header button[title="永久删除当前作品"]{color:var(--danger);border-left:1px solid var(--border-default);margin-left:var(--sp2)}
-.vw header button.on{background:var(--bg-selected);color:var(--text-primary)}
-@media(max-width:1450px){.vw header{gap:4px}.vw header button{padding-inline:6px}.vw header .mono{font-size:var(--fs-hint)}}
+.strip b{left:2px;top:2px;padding:0 3px;font-size:var(--fs-11)}
+@media(max-width:1450px){
+  .seed{display:none}
+  .vw header{gap:4px}
+  .vw header button{padding-inline:6px}
+  .vw header .mono{font-size:var(--fs-hint)}
+}
 </style>

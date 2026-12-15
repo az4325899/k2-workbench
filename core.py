@@ -17,6 +17,7 @@ import json
 import math
 import mimetypes
 import os
+import random
 import re
 import shlex
 import shutil
@@ -128,6 +129,18 @@ DEFAULTS = {
 }
 
 
+# 未单独设定的二采参数须跟随主采，不能把固定值或 None 填入 DEFAULTS。
+SETTING_KEYS = DEFAULTS.keys() | {"upCfg", "upSampler", "upScheduler"}
+
+
+def valid_stage_setting(key, value):
+    if key == "upCfg":
+        return type(value) in (int, float) and 0 <= value <= 100
+    if key in ("upSampler", "upScheduler"):
+        return isinstance(value, str) and bool(value.strip())
+    return True
+
+
 # ------------------------------------------------------------------ 工具
 def effective_settings(batch_id: int, task: dict | None = None) -> dict:
     """三层继承：全局设置 → 批次覆盖 → 单任务覆盖（锁定字段一定来自任务层）。"""
@@ -151,6 +164,17 @@ def effective_settings(batch_id: int, task: dict | None = None) -> dict:
 
 def now() -> int:
     return int(time.time())
+
+
+def random_seed(used: set[int] | None = None, *, rng: random.Random | None = None) -> int:
+    """每次提交共用一个去重集合。导入预览可传入可回放的随机流。"""
+    source = rng or random.SystemRandom()
+    seed = source.randrange(1, 2_000_000_000)
+    if used is not None:
+        while seed in used:
+            seed = source.randrange(1, 2_000_000_000)
+        used.add(seed)
+    return seed
 
 
 def jdump(path: str, obj) -> None:
@@ -367,7 +391,7 @@ class DBH:
 
     def set_settings(self, patch: dict):
         for k, v in (patch or {}).items():
-            if k not in DEFAULTS:
+            if k not in SETTING_KEYS or not valid_stage_setting(k, v):
                 continue
             self.x("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                    (k, json.dumps(v, ensure_ascii=False)))
@@ -382,9 +406,9 @@ RE_THEME = re.compile(r"^主题\s*[:：]")
 RE_POS = re.compile(r"^(?:正向提示词|正面提示词|正向|提示词|positive\s*prompt|prompt)\s*[:：]?\s*(.*)$", re.I)
 RE_NEG = re.compile(r"^(?:反向提示词|负面提示词|负向提示词|反向|负面|negative\s*prompt|negative)\s*[:：]?\s*(.*)$", re.I)
 RE_RATIO = re.compile(r"^(?:建议比例|推荐比例|比例|画幅|尺寸比|aspect\s*ratio|aspect|ratio|--ar)\s*[:：]?\s*(.*)$", re.I)
-RE_HEAD = re.compile(r"^(?:\((\d{1,5})\)|(\d{1,5})\s*[.)、:：\-–—·•|｜）】\]]|第\s*(\d{1,5})\s*[条项章节]?\s*[：:、.\-]?|([①-⑳]))\s*(.+)$")
+RE_HEAD = re.compile(r"^(?:\((\d{1,5})\)|(\d{1,5})\s*(?:\.(?!\d)|[)、:：\-–—·•|｜）】\]])|第\s*(\d{1,5})\s*[条项章节]?\s*[：:、.\-]?|([①-⑳]))\s*(.+)$")
 # Markdown 标题：`## 001｜标题` —— 编号是名字，不是提示词正文
-RE_MD_HEAD = re.compile(r"^#{1,6}\s*(?:(\d{1,5})\s*[｜|.、:：\-–—]\s*)?(\S.*)$")
+RE_MD_HEAD = re.compile(r"^#{1,6}\s*(?:(\d{1,5})\s*[｜|.、:：\-–—·•]\s*)?(\S.*)$")
 RE_PURE_RATIO = re.compile(r"^[\d\s:：x×]{3,14}$")
 RE_SERIES_HEAD = re.compile(r"^#{1,6}\s+([A-Z]+\d{1,5}\s*[｜|]\s*\S.*)$")
 
@@ -394,10 +418,13 @@ def clean_line(raw: str) -> str:
     t = re.sub(r"^\s*#{1,6}\s*", "", t)
     t = re.sub(r"^\s*>+\s*", "", t)
     t = re.sub(r"^\s*[-*+•·]\s+", "", t)
-    t = re.sub(r"\*\*|__|`", "", t)
-    t = re.sub(r"^[*_]+|[*_]+$", "", t)
-    t = re.sub(r"^[【\[［]\s*", "", t)
-    t = re.sub(r"\s*[】\]］]$", "", t)
+    # 双下划线属于通配符语法；正文中的方括号也要保留。
+    t = re.sub(r"\*\*|`", "", t)
+    t = re.sub(r"^\*+|\*+$", "", t)
+    t = re.sub(r"^[【［]\s*|\s*[】］]$", "", t)
+    bracket = re.match(r"^\[([^\]]+)\](.*)$", t)
+    if bracket and label_of(bracket[1]):
+        t = bracket[1] + bracket[2]
     return t.strip()
 
 
@@ -425,14 +452,19 @@ def norm_ratio(t: str) -> str:
         y = b
         while y:
             g, y = y, g % y
-        return f"{a//g}:{b//g}"
+        if g:
+            return f"{a//g}:{b//g}"
     return ""
 
 
 def parse_prompts(text: str) -> list[dict]:
     raw_lines = str(text or "").splitlines()
     lines = [clean_line(x) for x in raw_lines]
-    has_series = any(RE_SERIES_HEAD.match(raw.strip()) for raw in raw_lines)
+    # 用未清洗的行识别 Markdown 标题，避免把短正文接到标题后面。
+    headers = [RE_MD_HEAD.match(raw.strip()) for raw in raw_lines]
+    has_series = any(RE_SERIES_HEAD.match(raw.strip()) or (h and h[1])
+                     for raw, h in zip(raw_lines, headers))
+    has_numbers = any(RE_HEAD.match(t) and not RE_PURE_RATIO.match(t) for t in lines)
     rows, cur, mode, heads = [], None, "idle", 0
 
     def push():
@@ -449,19 +481,20 @@ def parse_prompts(text: str) -> list[dict]:
         cur = None
 
     for i, t in enumerate(lines):
-        if has_series:
-            heading = raw_lines[i].strip()
-            match = RE_SERIES_HEAD.match(heading)
-            if match:
+        heading = headers[i]
+        if heading and not label_of(t) and not RE_PURE_RATIO.match(t):
+            if heads:
                 push()
-                cur = {"name": clean_line(match[1]), "prompt": "", "neg": "", "ratio": ""}
+            cur = None
+            series = RE_SERIES_HEAD.match(raw_lines[i].strip())
+            if series or heading[1] or not (has_series or has_numbers):
+                heads += 1
+                title = clean_line(series[1] if series else heading[2])
+                cur = {"name": title, "prompt": "", "neg": "", "ratio": ""}
                 mode = "body"
-                continue
-            if RE_MD_HEAD.match(heading) and not label_of(t):
-                push()
-                continue
-            if cur is None:
-                continue
+            continue
+        if has_series and cur is None and not RE_HEAD.match(t):
+            continue
         if not t:
             continue
         if re.fullmatch(r"[=\-_*~—–·•\s]{3,}", t):
@@ -470,22 +503,12 @@ def parse_prompts(text: str) -> list[dict]:
             push()
             mode = "idle"
             continue
-        mh = RE_MD_HEAD.match(t)
-        if mh and not RE_PURE_RATIO.match(t):
-            if heads == 0:
-                cur = None
-            else:
-                push()
-            heads += 1
-            cur = {"name": (mh.group(2) or "").strip(" #*"), "prompt": "", "neg": "", "ratio": ""}
-            mode = "head"
-            continue
         if RE_PURE_RATIO.match(t):
             r = norm_ratio(t)
             if r:
                 cur = cur or {"name": "", "prompt": "", "neg": "", "ratio": ""}
                 cur["ratio"] = r
-                mode = "ratio"
+                mode = "body"
                 continue
         m = RE_HEAD.match(t)
         if m:
@@ -495,7 +518,7 @@ def parse_prompts(text: str) -> list[dict]:
                 push()
             heads += 1
             cur = {"name": (m.group(5) or "").strip(" 、.．:：-·•|｜"), "prompt": "", "neg": "", "ratio": ""}
-            mode = "head"
+            mode = "body"
             continue
         # 无编号小标题
         nxt = ""
@@ -507,7 +530,7 @@ def parse_prompts(text: str) -> list[dict]:
             push()
             heads += 1
             cur = {"name": t, "prompt": "", "neg": "", "ratio": ""}
-            mode = "head"
+            mode = "body"
             continue
         if RE_THEME.match(t):
             cur = cur or {"name": "", "prompt": "", "neg": "", "ratio": ""}
@@ -525,7 +548,7 @@ def parse_prompts(text: str) -> list[dict]:
                     cur["ratio"] = r
             elif val:
                 cur["prompt" if lab == "pos" else "neg"] += " " + val
-            mode = "body" if has_series and lab == "ratio" and cur["ratio"] else lab
+            mode = "body" if lab == "ratio" and cur["ratio"] else lab
             continue
         cur = cur or {"name": "", "prompt": "", "neg": "", "ratio": ""}
         if mode == "neg":
@@ -534,17 +557,8 @@ def parse_prompts(text: str) -> list[dict]:
             r = norm_ratio(t)
             if r:
                 cur["ratio"] = r
-        elif mode == "head":
-            if not cur["prompt"] and len(t) > 60:
-                cur["prompt"] = t
                 mode = "body"
-            else:
-                cur["name"] += " " + t
-        elif mode == "body":
-            cur["prompt"] += " " + t
-        elif mode == "theme":
-            pass
-        else:
+        elif mode != "theme":
             cur["prompt"] += " " + t
     push()
     if not rows and text.strip():
@@ -1298,7 +1312,7 @@ def freeze_plan(row: dict, eff: dict, lib: list, nt: dict) -> tuple[dict, str]:
     except (TypeError, ValueError):
         seed = None
     if seed is None:
-        seed = int(time.time() * 1000) % 2_000_000_000
+        seed = random_seed()
     loras = resolve_loras(eff, seed, int(row.get("idx") or 0), lib, nt)
     if eff.get("importLoraPresetId") and eff.get("loraMode") == "fixed":
         requested = [item for item in eff.get("loraFixed") or [] if item.get("on") is not False]
@@ -1392,10 +1406,13 @@ def freeze_batch(batch_id: int, task_ids=None, force: bool = False) -> dict:
 
     updates = []
     skipped = 0
+    reserved = {r["seed"] for r in rows if r.get("seed") is not None}
     for r in rows:
         if r.get("snapshot") and not force:
             skipped += 1
             continue
+        if r.get("seed") is None:
+            r["seed"] = random_seed(reserved)
         eff = effective_settings(r['batch_id'], r)
         snap, cfg_hash = freeze_plan(r, eff, lib, nt)
         updates.append((json.dumps(snap, ensure_ascii=False), cfg_hash, snap['seed'], snap['fw'], snap['fh'],

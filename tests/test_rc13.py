@@ -319,7 +319,7 @@ def test_fixed_import_size_reaches_frozen_workflow(env, edge, second_pass, ratio
     })
     assert response.status_code == 200, response.text
     assert response.json()["added"] == 1
-    assert core.freeze_batch(bid)["frozen"] == 1
+    assert core.freeze_batch(bid) == {"frozen": 0, "skipped": 1}
     snap = json.loads(db.q("SELECT snapshot FROM tasks WHERE batch_id=?", (bid,), one=True)["snapshot"])
     assert (snap["fw"], snap["fh"]) == expected
     graph = snap["workflow"]

@@ -1,8 +1,9 @@
 <script setup lang="ts">
 // 二采放大：对已完成作品做后置二采（放大后重新采样），不重跑首采、不改提示词
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import SearchSelect from '../components/SearchSelect.vue'
 import Icon from '../components/Icon.vue'
-import { api, type ImageRow } from '../api'
+import { api, ApiError, type ImageRow } from '../api'
 import { S, say, openBatchTasks, refresh } from '../stores/useApp'
 import { P } from '../stores/useProgress'
 
@@ -13,7 +14,7 @@ const sourceBatch = ref(0)
 const source = ref<ImageRow | null>(null)
 const busy = ref(false)
 const showAdv = ref(false)
-const notice = ref<{ kind: 'ok' | 'err'; text: string; task?: number; batch?: number; size?: number[] } | null>(null)
+const notice = ref<{ kind: 'ok' | 'err'; text: string; batch?: number } | null>(null)
 
 const form = reactive({
   scale: 1.35,
@@ -32,9 +33,7 @@ const form = reactive({
 
 const batchOptions = computed(() => S.batches.filter(b => !b.archived))
 const targetBatches = computed(() => S.batches.filter(b => !b.archived || b.id === form.batch))
-const snap = computed<any>(() => {
-  try { return JSON.parse(source.value?.snapshot || '{}') || {} } catch { return {} }
-})
+const snap = computed(() => readSnapshot(source.value))
 const srcSteps = computed(() => {
   const v = Number(snap.value?.upSteps ?? snap.value?.steps)
   return Number.isFinite(v) && v > 0 ? v : 0
@@ -46,66 +45,126 @@ const srcCfg = computed(() => {
 const srcSampler = computed(() => String(snap.value?.upSampler || snap.value?.sampler || ''))
 const srcScheduler = computed(() => String(snap.value?.upScheduler || snap.value?.scheduler || ''))
 const srcPrompt = computed(() => String(snap.value?.finalPrompt || snap.value?.rawPrompt || source.value?.prompt || ''))
-const secondDenoise = computed(() => Math.max(0.2, Math.round(Number(form.denoise) * 0.72 * 1000) / 1000))
+
+const galleryIds = [...new Set(S.hiresTarget?.ids || [])]
+S.hiresTarget = null
+const fromGallery = computed(() => !sourceBatch.value && !!galleryIds.length)
+const multi = computed(() => fromGallery.value && galleryIds.length > 1)
+const selected = ref(new Set<number>())
+const readCount = ref(0)
+let galleryLoaded = false
+const selection = computed(() => multi.value
+  ? rows.value.filter(row => selected.value.has(row.id))
+  : source.value ? [source.value] : [])
+const inheritStrength = ref(false)
+const more = ref(false)
+const submitProgress = ref('')
+const samplerOptions = computed(() => S.caps.samplers?.length ? S.caps.samplers : S.caps.samplers_advanced || [])
+const schedulerOptions = computed(() => S.caps.schedulers?.length ? S.caps.schedulers : S.caps.schedulers_advanced || [])
+const inheritLabel = (value: string) => multi.value ? '逐图沿用' : value ? `沿用 ${value}` : '沿用原图'
+let disposed = false
+let listRequest = 0
+
+// 大批量交接时限制并发，结果仍按画廊勾选顺序呈现。
+async function mapLimited<T, U>(items: T[], run: (item: T) => Promise<U>, stale: () => boolean) {
+  let next = 0
+  const values: U[] = []
+  async function worker() {
+    while (next < items.length && !stale()) {
+      const index = next++
+      values[index] = await run(items[index]!)
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(4, items.length) }, worker))
+  return values
+}
+
+function readSnapshot(row: ImageRow | null) {
+  try { return JSON.parse(row?.snapshot || '{}') || {} } catch { return {} }
+}
+function sourceDenoise(row: ImageRow) {
+  const den = Number(readSnapshot(row).upDen)
+  return den >= 0.2 && den <= 0.6 ? Math.round(den * 100) / 100 : 0.42
+}
+const currentStrength = computed(() => inheritStrength.value && source.value ? sourceDenoise(source.value) : Number(form.denoise))
+const secondDenoise = computed(() => Math.max(0.2, Math.round(currentStrength.value * 0.72 * 1000) / 1000))
 
 /* ---------------- 运行进度：当前任务、提交排队、逐 step 读数 ---------------- */
 type TrackTask = {
-  id: number; name?: string; status?: string; error?: string | null
-  batch_id?: number; snapshot?: string; creation_source?: string
+  id: number; name?: string; status?: string; error?: string | null; save_error?: string | null; recovery_reason?: string | null
+  batch_id?: number; snapshot?: string | null; creation_source?: string
 }
-const trackedId = ref<number | null>(null)
 const tracked = ref<TrackTask | null>(null)
 const currentTask = ref<TrackTask | null>(null)
+const trackedIds = ref(new Set<number>())
+const progress = ref('')
+const failures = ref<string[]>([])
 let trackTimer: number | undefined
-let trackWasActive = false
+let trackRequest = 0
 function terminalStatus(s: unknown) {
   return ['completed', 'failed', 'interrupted', 'cancelled', 'save_failed', 'recovery_required'].includes(String(s || ''))
 }
 function isHiresTask(t: TrackTask | null = null) {
   if (!t) return false
-  try { if (JSON.parse(t.creation_source || '{}')?.origin === 'hires') return true } catch { /* 不是 JSON 时回退名称 */ }
+  try { if (JSON.parse(t.creation_source || '{}')?.origin === 'hires') return true } catch { /* 旧数据按名称回退 */ }
   return String(t.name || '').startsWith('后置二采')
 }
 async function fetchTask(id: number): Promise<TrackTask | null> {
-  try { return (await api.taskDetail(id)).task as unknown as TrackTask } catch { return null }
+  try { return (await api.taskDetail(id)).task } catch { return null }
 }
-function stopTrackTimer() {
-  if (trackTimer) { clearInterval(trackTimer); trackTimer = undefined }
+function stopTracking() {
+  ++trackRequest
+  window.clearTimeout(trackTimer)
+  trackedIds.value.clear()
+  tracked.value = null
+  progress.value = ''
 }
-async function pollTracked() {
-  const id = trackedId.value
-  if (!id) { tracked.value = null; stopTrackTimer(); return }
-  const t = await fetchTask(id)
-  if (trackedId.value !== id) return
-  if (t) tracked.value = t
-  if (S.stat.current === id) {
-    trackWasActive = true
-    const cur = await fetchTask(id)
-    if (trackedId.value === id && cur && S.stat.current === id) tracked.value = cur
-  }
-  const st = String(tracked.value?.status || '')
-  if (terminalStatus(st)) {
-    stopTrackTimer()
-    if (trackWasActive) {
-      trackWasActive = false
+
+function track(ids: number[], batch: number, submissionErrors: string[]) {
+  const epoch = ++trackRequest
+  trackedIds.value = new Set(ids)
+  const stale = () => disposed || epoch !== trackRequest
+  async function poll() {
+    let tasks: TrackTask[]
+    try {
+      // 批量只取一份状态摘要，避免每两秒为每个任务下载完整工作流。
+      tasks = ids.length === 1
+        ? [(await api.taskDetail(ids[0]!)).task]
+        : (await api.tasks(batch, true, true)).items.filter(t => trackedIds.value.has(t.id))
+    } catch (err) {
+      if (stale()) return
+      if (err instanceof ApiError && err.status === 404) {
+        tracked.value = null
+        progress.value = '任务已不存在，停止跟踪'
+        return
+      }
+      progress.value = `进度读取失败，正在重试 · ${(err as Error).message}`
+      trackTimer = window.setTimeout(poll, 5000)
+      return
+    }
+    if (stale()) return
+    const pending = tasks.filter(t => !terminalStatus(t.status))
+    const completed = tasks.filter(t => t.status === 'completed').length
+    const errors = tasks.filter(t => terminalStatus(t.status) && t.status !== 'completed')
+      .map(t => `任务 #${t.id} · ${t.error || t.save_error || t.recovery_reason || t.status}`)
+    if (tasks.length < ids.length) errors.push(`有 ${ids.length - tasks.length} 个任务已移出当前批次`)
+    failures.value = [...submissionErrors, ...errors]
+    tracked.value = pending[0] || null
+    progress.value = `已完成 ${completed}/${ids.length}` + (errors.length ? ` · 异常 ${ids.length - pending.length - completed}` : '')
+    if (pending.length) {
+      trackTimer = window.setTimeout(poll, 2500)
+    } else {
       void refresh().catch(() => {})
-      if (st === 'completed') {
-        say(`二采完成 · 任务 #${id}`)
-        if (tracked.value?.batch_id === sourceBatch.value) void loadSources()
-      } else if (st === 'failed' || st === 'save_failed') {
-        say(`二采失败 · 任务 #${id}${tracked.value?.error ? '：' + tracked.value.error : ''}`)
+      if (!errors.length && !submissionErrors.length) say(`二采完成 · ${completed} 张`)
+      // 保留用户翻到 50 张以外的页面和正在查看的源图。
+      if (!fromGallery.value && rows.value.length <= 50 && sourceBatch.value === batch && !loading.value && !busy.value) {
+        void loadSources()
       }
     }
   }
+  void poll()
 }
-function track(id: number) {
-  trackedId.value = id
-  tracked.value = null
-  trackWasActive = false
-  stopTrackTimer()
-  void pollTracked()
-  trackTimer = window.setInterval(() => { void pollTracked() }, 2000)
-}
+
 watch(() => S.stat.current, async (id, _, onCleanup) => {
   let alive = true
   onCleanup(() => { alive = false })
@@ -119,21 +178,18 @@ const statLive = computed(() => ['running', 'paused', 'draining', 'stopping'].in
 const activeTask = computed<TrackTask | null>(() => {
   if (!statLive.value || !S.stat.current) return null
   const cur = currentTask.value && currentTask.value.id === S.stat.current ? currentTask.value : null
-  if (trackedId.value === S.stat.current) {
+  if (trackedIds.value.has(S.stat.current)) {
     if (cur) return cur
-    if (tracked.value?.id === trackedId.value) return tracked.value
-    return { id: trackedId.value, name: '后置二采' }
+    if (tracked.value?.id === S.stat.current) return tracked.value
+    return { id: S.stat.current, name: '后置二采' }
   }
   // 自己刚提交的任务还在排队时，先展示排队；否则展示其它正在跑的二采任务
-  if (trackedId.value && tracked.value && !terminalStatus(tracked.value.status)) return null
+  if (tracked.value) return null
   return cur && isHiresTask(cur) ? cur : null
 })
 const queuedTracked = computed(() => {
-  if (!trackedId.value) return null
-  if (statLive.value && S.stat.current === trackedId.value) return null
-  const t = tracked.value
-  if (!t || terminalStatus(t.status)) return null
-  return t
+  if (statLive.value && S.stat.current && trackedIds.value.has(S.stat.current)) return null
+  return tracked.value
 })
 const activeGraph = computed<Record<string, any>>(() => {
   try { return JSON.parse(activeTask.value?.snapshot || '{}').workflow || {} } catch { return {} }
@@ -155,65 +211,125 @@ const stageText = computed(() => {
   return step || '加载模型 / 准备中…'
 })
 
-function align8(v: number) { return Math.max(8, Math.round(v / 8) * 8) }
-const planned = computed(() => {
-  const s = source.value
-  if (!s?.w || !s?.h) return null
-  let w = Number(s.w), h = Number(s.h)
-  const targets: { w: number; h: number }[] = []
-  for (let i = 0; i < Number(form.rounds); i++) {
-    const nw = align8(w * Number(form.scale))
-    const nh = align8(nw * h / w)
-    targets.push({ w: nw, h: nh })
-    w = nw; h = nh
-  }
-  return { targets, out: targets[targets.length - 1] }
+/* ---------------- 统一由后端规划尺寸，避免两端 8 像素取整差异 ---------------- */
+type Plan = Awaited<ReturnType<typeof api.hiresPlan>>
+const plans = ref(new Map<number, Plan>())
+const planning = ref(false)
+const planErrors = ref(new Map<number, string>())
+const autoRound = ref(false)
+const planned = computed(() => source.value && plans.value.get(source.value.id))
+const blocked = computed(() => selection.value.filter(item => planErrors.value.has(item.id)))
+const canSubmit = computed(() => !loading.value && !planning.value && !busy.value
+  && batchOptions.value.some(batch => batch.id === form.batch)
+  && selection.value.length > 0 && selection.value.every(row => plans.value.has(row.id)))
+const effectiveSafe = computed(() => !!planned.value?.safe)
+const anySafe = computed(() => selection.value.some(row => plans.value.get(row.id)?.safe))
+const bigOutFull = computed(() => {
+  const size = planned.value?.size
+  return !!size && form.large === 'full' && (Math.max(...size) > 2880 || size[0] * size[1] > 4200000)
 })
-const tooLarge = computed(() => !!planned.value && Math.max(planned.value.out.w, planned.value.out.h) > 4096)
-const bigOut = computed(() => {
-  const o = planned.value?.out
-  return !!o && (Math.max(o.w, o.h) > 2880 || o.w * o.h > 4200000)
-})
-const safeSample = computed(() => {
-  const o = planned.value?.out
-  if (!o || !o.w || !o.h) return null
-  const scale = Math.min(1, 2880 / Math.max(o.w, o.h), Math.sqrt(3800000 / (o.w * o.h)))
-  if (scale >= 0.999) return null
-  const a8 = (v: number) => Math.max(64, Math.floor(v / 8) * 8)
-  return { w: a8(o.w * scale), h: a8(o.h * scale) }
-})
-const effectiveSafe = computed(() => bigOut.value && form.large === 'safe' && !!safeSample.value)
-const bigOutFull = computed(() => bigOut.value && form.large === 'full')
-watch(effectiveSafe, safe => { if (safe && form.rounds > 1) form.rounds = 1 })
+const replan = ref(0)
+const candidates = computed(() => multi.value ? rows.value : source.value ? [source.value] : [])
+watch([candidates, () => form.scale, () => form.rounds, () => form.mode, () => form.large, replan],
+  async (_, __, onCleanup) => {
+    const controller = new AbortController()
+    const { signal } = controller
+    onCleanup(() => controller.abort())
+    plans.value.clear()
+    planErrors.value.clear()
+    planning.value = !!candidates.value.length
+    if (!planning.value) return
+    const requests = new Map<string, Promise<Plan>>()
+    const { scale, rounds, mode, large } = form
+    const results = await mapLimited(candidates.value, async row => {
+      const input = { width: row.w, height: row.h, scale, rounds, mode, large, upMax: Number(readSnapshot(row).upPassMax) || 4096 }
+      const key = JSON.stringify(input)
+      if (!requests.has(key)) requests.set(key, api.hiresPlan(input, signal))
+      try {
+        const plan = await requests.get(key)!
+        return { id: row.id, plan }
+      } catch (e) {
+        return { id: row.id, error: (e as Error).message }
+      }
+    }, () => signal.aborted)
+    if (signal.aborted) return
+    for (const result of results) {
+      if (result.plan) plans.value.set(result.id, result.plan)
+      else planErrors.value.set(result.id, result.error || '尺寸规划失败')
+    }
+    planning.value = false
+  })
 
-async function loadSources() {
+// 只有勾选的作品要求安全放大时才回退，轮次变化由上方监听器统一重算一次。
+watch(blocked, items => {
+  if (form.large === 'safe' && form.rounds === 2 &&
+      items.some(row => planErrors.value.get(row.id)?.includes('安全分辨率'))) {
+    autoRound.value = true
+    form.rounds = 1
+  }
+})
+watch([() => form.scale, () => form.mode, () => form.large], () => { autoRound.value = false })
+
+/* ---------------- 来源：独立选择或画廊指定作品列表 ---------------- */
+async function loadGalleryRow(id: number): Promise<ImageRow> {
+  const [detail, snap] = await Promise.all([api.imageDetail(id), api.imageSnapshot(id)])
+  if (detail.image?.id !== id) throw new Error('作品编号不匹配')
+  return { ...detail.image, name: detail.task?.name || '', prompt: detail.prompts?.final || '',
+           snapshot: snap.snapshot, loras: JSON.stringify(detail.loras || []) }
+}
+
+async function loadSources(append = false) {
+  const epoch = ++listRequest
+  const stale = () => disposed || epoch !== listRequest
   const batch = sourceBatch.value
-  if (!batch) { rows.value = []; return }
   loading.value = true
   listError.value = ''
   try {
-    const res = await api.images(batch, { limit: 50 })
-    if (batch !== sourceBatch.value) return
-    rows.value = res.items
-  } catch (e: any) {
-    listError.value = e?.message || '读取作品失败'
-    rows.value = []
+    if (fromGallery.value) {
+      readCount.value = 0
+      const missing: string[] = []
+      const incoming = await mapLimited(galleryIds, async id => {
+        try { return await loadGalleryRow(id) }
+        catch (err) { missing.push(`#${id} · ${(err as Error).message}`); return null }
+        finally { if (!stale()) readCount.value++ }
+      }, stale)
+      if (stale()) return
+      rows.value = incoming.filter((item): item is ImageRow => !!item)
+      if (missing.length) listError.value = `${missing.length} 张无法载入 · ${missing[0]}`
+      const previous = source.value
+      const current = rows.value.find(row => row.id === previous?.id) || rows.value[0]
+      // 刷新或切回画廊时保留勾选状态，防止重新选中已跳过或已提交的作品。
+      selected.value = new Set(rows.value.filter(row => !galleryLoaded || selected.value.has(row.id)).map(row => row.id))
+      if (rows.value.length) galleryLoaded = true
+      if (current && !previous) pickSource(current, true)
+      else source.value = current || null
+      return
+    }
+    if (!batch) return
+    const res = await api.images(batch, { limit: 50, offset: append ? rows.value.length : 0 })
+    if (stale()) return
+    const old = new Set(rows.value.map(row => row.id))
+    rows.value = append ? [...rows.value, ...res.items.filter(row => !old.has(row.id))] : res.items
+    more.value = !!res.has_more
+    if (source.value) source.value = rows.value.find(row => row.id === source.value?.id) || null
+  } catch (e) {
+    if (!stale()) listError.value = (e as Error).message || '读取作品失败'
   } finally {
-    if (batch === sourceBatch.value) loading.value = false
+    if (!stale()) loading.value = false
   }
 }
 
 function thumbOf(id: number) { return `/api/thumb?id=${id}&w=240` }
 
-function pickSource(row: ImageRow) {
-  if (source.value?.id === row.id) return
+function pickSource(row: ImageRow, reset = false) {
+  if (busy.value || (!reset && (loading.value || source.value?.id === row.id))) return
   source.value = row
-  notice.value = null
-  const s = (() => { try { return JSON.parse(row.snapshot || '{}') } catch { return {} } })()
+  if (multi.value && !reset) return
   form.scale = 1.35
   form.rounds = 1
-  const den = Number(s?.upDen)
-  form.denoise = Number.isFinite(den) && den >= 0.2 && den <= 0.6 ? Math.round(den * 100) / 100 : 0.42
+  form.denoise = sourceDenoise(row)
+  inheritStrength.value = multi.value
+  autoRound.value = false
   form.steps = ''
   form.cfg = ''
   form.sampler = ''
@@ -222,16 +338,34 @@ function pickSource(row: ImageRow) {
   form.seed = ''
   form.mode = 'latent'
   form.large = 'safe'
-  const ownBatch = row.batch_id && S.batches.some(b => b.id === row.batch_id && !b.archived)
-  form.batch = ownBatch ? Number(row.batch_id) : (S.batch || row.batch_id || 0)
+  const valid = (id: number) => batchOptions.value.some(b => b.id === id)
+  const same = !multi.value || rows.value.every(item => item.batch_id === row.batch_id)
+  form.batch = same && row.batch_id && valid(row.batch_id)
+    ? row.batch_id
+    : valid(S.batch) ? S.batch : batchOptions.value[0]?.id || 0
+}
+function changeBatch() {
+  source.value = null
+  rows.value = []
+  more.value = false
+  void loadSources()
+}
+function dropInvalid() {
+  for (const row of blocked.value) selected.value.delete(row.id)
+  const next = selection.value[0]
+  if (next) pickSource(next)
+}
+
+function setStrength(event: Event) {
+  inheritStrength.value = false
+  form.denoise = Number((event.target as HTMLInputElement).value)
 }
 
 async function submit() {
-  if (!source.value || busy.value) return
-  if (tooLarge.value) { notice.value = { kind: 'err', text: '预计输出超过 4096px，请调小倍率或轮次' }; return }
-  const payload: any = {
-    scale: Number(form.scale), rounds: Number(form.rounds), denoise: Number(form.denoise),
-    mode: form.mode, large: form.large, seedMode: form.seedMode, batch: Number(form.batch) || undefined,
+  if (!canSubmit.value) return
+  const payload: Parameters<typeof api.hires>[1] = {
+    scale: form.scale, rounds: form.rounds,
+    mode: form.mode, large: form.large, seedMode: form.seedMode, batch: form.batch,
   }
   if (String(form.steps).trim() !== '') {
     const v = Number(form.steps)
@@ -247,36 +381,66 @@ async function submit() {
   if (form.scheduler.trim()) payload.scheduler = form.scheduler.trim()
   if (form.seedMode === 'fixed') {
     const v = Number(String(form.seed).trim())
-    if (String(form.seed).trim() === '' || !Number.isInteger(v) || v < 0) {
-      notice.value = { kind: 'err', text: '固定种子需为非负整数' }; return
+    if (String(form.seed).trim() === '' || !Number.isSafeInteger(v) || v < 0) {
+      notice.value = { kind: 'err', text: '固定种子应为 0 至 9007199254740991 的整数' }; return
     }
     payload.seed = v
   }
+  // 固定本次选择和参数。每张图只生成一次，只把真正新增的任务一次性加入队列。
+  const batch = form.batch
+  const jobs = selection.value.map(row => ({
+    id: row.id, payload: { ...payload, denoise: inheritStrength.value ? sourceDenoise(row) : Number(form.denoise) },
+  }))
   busy.value = true
+  stopTracking()
   notice.value = null
+  failures.value = []
+  const created = new Set<number>()
+  const existing = new Set<number>()
+  const errors: string[] = []
+  const failedIds = new Set<number>()
   try {
-    const r = await api.hires(source.value.id, payload)
-    const tid = r.tasks[0] || r.existing[0]
-    const existed = !r.tasks.length
-    let runMsg = ''
-    if (!existed) {
+    for (const [index, job] of jobs.entries()) {
+      submitProgress.value = `提交中 ${index + 1}/${jobs.length}`
       try {
-        const run = await api.run(r.batch, [tid], 'append')
-        if (!run.ok) runMsg = `（未能自动开始：${run.error || '队列未就绪'}）`
-      } catch (e: any) { runMsg = `（未能自动开始：${e?.message || '队列未就绪'}）` }
+        const result = await api.hires(job.id, job.payload)
+        if (!result.tasks.length && !result.existing.length) throw new Error('未返回任务编号')
+        for (const id of result.tasks) created.add(id)
+        for (const id of result.existing) existing.add(id)
+      } catch (err) {
+        failedIds.add(job.id)
+        errors.push(`作品 #${job.id} · ${(err as Error).message}`)
+      }
     }
-    if (tid) track(tid)
-    notice.value = {
-      kind: 'ok', task: tid, batch: r.batch, size: r.size,
-      text: `${existed ? `相同参数的任务 #${tid} 已存在` : `已提交 · 任务 #${tid}`}`
-        + ` · ${r.size[0]}×${r.size[1]}${runMsg}`,
+    if (created.size) {
+      submitProgress.value = '加入队列…'
+      try {
+        const run = await api.run(batch, [...created], 'append')
+        if (!run.ok) errors.push(`未能自动开始 · ${run.error || '队列未就绪'}`)
+      } catch (err) {
+        errors.push(`未能自动开始 · ${(err as Error).message}`)
+      }
     }
-    say(existed ? `任务 #${tid} 已存在` : `后置二采已提交 · ${r.size[0]}×${r.size[1]}`)
+    const ids = [...new Set([...created, ...existing])]
+    const summary = [
+      created.size ? (jobs.length === 1 ? `已提交 · 任务 #${ids[0]}` : `已提交 ${created.size} 张`) : '',
+      existing.size ? (jobs.length === 1 ? `相同参数的任务 #${ids[0]} 已存在` : `已存在 ${existing.size} 张`) : '',
+      failedIds.size ? `提交失败 ${failedIds.size} 张` : '',
+      errors.length > failedIds.size ? '未自动开始，请到任务中心检查' : '',
+    ].filter(Boolean)
+    if (multi.value && failedIds.size && ids.length) {
+      selected.value = failedIds
+      summary.push('仅勾选提交失败的作品')
+    }
+    const text = summary.join(' · ')
+    notice.value = { kind: errors.length ? 'err' : 'ok', batch: ids.length ? batch : undefined, text }
+    failures.value = errors
+    say(text)
+    if (!disposed && ids.length) track(ids, batch, errors)
     void refresh().catch(() => {})
-  } catch (e: any) {
-    notice.value = { kind: 'err', text: e?.message || '提交失败' }
   } finally {
     busy.value = false
+    submitProgress.value = ''
   }
 }
 
@@ -289,19 +453,11 @@ function gotoGallery() {
   S.ws = 'gallery'
 }
 
-onUnmounted(() => { stopTrackTimer() })
+onUnmounted(() => { disposed = true; stopTracking() })
 
 onMounted(() => {
-  if (!sourceBatch.value) sourceBatch.value = S.batch || batchOptions.value[0]?.id || 0
-  if (!batchOptions.value.some(b => b.id === sourceBatch.value) && batchOptions.value.length) {
-    sourceBatch.value = batchOptions.value[0].id
-  }
+  sourceBatch.value = galleryIds.length ? 0 : batchOptions.value.find(b => b.id === S.batch)?.id || batchOptions.value[0]?.id || 0
   void loadSources()
-  watch(sourceBatch, (value, old) => {
-    if (value === old) return
-    if (source.value && source.value.batch_id !== value) source.value = null
-    void loadSources()
-  })
 })
 </script>
 
@@ -309,28 +465,41 @@ onMounted(() => {
   <section class="hs">
     <header class="hsbar">
       <h1 class="ttl">二采放大</h1>
-      <span class="hint">对已完成作品做后置二采：放大后重新采样，不重跑首采、不改提示词。</span>
+      <span class="hint">对已完成作品做后置二采，放大后重新采样，保留首采结果和提示词。</span>
       <div class="grow"></div>
       <label class="mono dim">源图批次</label>
-      <select v-model.number="sourceBatch" class="batchsel" aria-label="源图批次">
+      <select v-model.number="sourceBatch" class="batchsel" aria-label="源图批次" :disabled="busy" @change="changeBatch">
+        <option v-if="galleryIds.length" :value="0">画廊选中 · {{ galleryIds.length }} 张</option>
         <option v-for="b in batchOptions" :key="b.id" :value="b.id">{{ b.name }}</option>
       </select>
-      <button class="ghost tiny" :disabled="loading || !sourceBatch" @click="loadSources">刷新</button>
+      <button class="ghost tiny" :disabled="loading || busy || (!sourceBatch && !fromGallery)" @click="loadSources()">刷新</button>
     </header>
 
     <div class="hsbody">
       <aside class="sources" aria-label="选择源图">
-        <div class="sh"><b>作品</b><span class="mono dim" title="按最新生成排序，只列出最近 50 张">最近 {{ rows.length }} 张</span></div>
-        <div v-if="listError" class="listmsg" role="alert">{{ listError }} <button class="ghost tiny" @click="loadSources">重试</button></div>
-        <div v-else-if="loading && !rows.length" class="listmsg">读取中…</div>
+        <div class="sh">
+          <b>作品</b>
+          <span class="mono dim">{{ multi ? `已选 ${selection.length}/${rows.length}` : `${rows.length} 张` }}</span>
+        </div>
+        <div v-if="multi" class="sh">
+          <button class="ghost tiny" :disabled="busy || loading" @click="selected = new Set(rows.map(row => row.id))">全选</button>
+          <button class="ghost tiny" :disabled="busy || loading" @click="selected.clear()">清空</button>
+        </div>
+        <div v-if="listError" class="listmsg" role="alert">{{ listError }} <button class="ghost tiny" :disabled="busy || loading" @click="loadSources()">重试</button></div>
+        <div v-else-if="loading && !rows.length" class="listmsg">读取中 <span v-if="fromGallery">{{ readCount }}/{{ galleryIds.length }}</span></div>
         <div v-else-if="!rows.length" class="listmsg">当前批次还没有作品</div>
         <div class="thumbs scroll">
-          <button v-for="im in rows" :key="im.id" class="thumb" :class="{ on: source?.id === im.id }" :title="`作品 #${im.id} · ${im.w}×${im.h}`"
-                  :style="{ aspectRatio: `${im.w || 16} / ${im.h || 9}` }"
-                  :aria-label="`选择作品 ${im.id}`" :aria-pressed="source?.id === im.id" @click="pickSource(im)">
-            <img :src="thumbOf(im.id)" loading="lazy" alt="" />
-            <span class="mono">{{ im.id }}</span>
-          </button>
+          <div v-for="im in rows" :key="im.id" class="source-item">
+            <button class="thumb" :class="{ on: source?.id === im.id }" :title="`作品 #${im.id} · ${im.w}×${im.h}`"
+                    :style="{ aspectRatio: `${im.w || 16} / ${im.h || 9}` }" :disabled="busy || loading"
+                    :aria-label="`选择作品 ${im.id}`" :aria-pressed="source?.id === im.id" @click="pickSource(im)">
+              <img :src="thumbOf(im.id)" loading="lazy" alt="" />
+              <span class="mono">{{ im.id }}</span>
+            </button>
+            <input v-if="multi" v-model="selected" :value="im.id" type="checkbox" :disabled="busy || loading"
+                   :aria-label="`加入二采 ${im.id}`" />
+          </div>
+          <button v-if="more" class="ghost tiny more" :disabled="loading || busy" @click="loadSources(true)">{{ loading ? '读取中…' : '加载更多' }}</button>
         </div>
       </aside>
 
@@ -340,7 +509,8 @@ onMounted(() => {
             <img :src="`/api/full?id=${source.id}`" alt="源图预览" draggable="false" />
             <div class="chips">
               <span class="chip mono">#{{ source.id }} · {{ source.w }}×{{ source.h }}</span>
-              <span v-if="planned" class="chip mono out">→ {{ planned.out.w }}×{{ planned.out.h }}</span>
+              <span v-if="multi && !selected.has(source.id)" class="chip">仅预览 · 未勾选</span>
+              <span v-if="planned" class="chip mono out">→ {{ planned.size[0] }}×{{ planned.size[1] }}</span>
               <span class="chip mono">×{{ form.scale }} · {{ form.rounds }} 轮</span>
               <span v-if="effectiveSafe" class="chip out">安全放大</span>
             </div>
@@ -348,7 +518,7 @@ onMounted(() => {
           <div v-else class="empty">
             <Icon n="expand" :s="30" />
             <b>从左侧选择一张成品开始二采</b>
-            <span class="hint">成品图 → 放大 → 重新采样；原图保留，结果是一张新作品。</span>
+            <span class="hint">放大成品图并重新采样，保留原图和新作品。</span>
           </div>
         </div>
         <div v-if="source" class="srcmeta">
@@ -360,11 +530,12 @@ onMounted(() => {
       </main>
 
       <aside class="params" aria-label="二采参数">
-        <div class="pbody scroll">
+        <div class="pbody scroll" :inert="busy">
           <div v-if="source" class="srcinfo">
-            <b>作品 #{{ source.id }}</b>
-            <span class="mono">{{ source.w }} × {{ source.h }}<template v-if="planned"> → {{ planned.out.w }} × {{ planned.out.h }}</template></span>
-            <small class="hint">后置二采会在成品图上重新编码一次，建议重绘强度 ≥ 0.3，避免细节被固化。</small>
+            <b>{{ multi ? `已勾选 ${selection.length} 张 · 预览` : '作品' }} #{{ source.id }}</b>
+            <span class="mono">{{ source.w }} × {{ source.h }}<template v-if="planned"> → {{ planned.size[0] }} × {{ planned.size[1] }}</template></span>
+            <small v-if="multi" class="hint">点缩略图预览，勾选后才提交。各图沿用自己的模型、LoRA 和提示词，修改的参数应用到所有勾选作品。</small>
+            <small v-else class="hint">后置二采会在成品图上重新编码一次，建议重绘强度 ≥ 0.3，避免细节被固化。</small>
           </div>
           <div v-else class="srcinfo empty-info">尚未选择源图</div>
 
@@ -379,27 +550,31 @@ onMounted(() => {
               </select>
             </label>
             <label class="field">轮次
-              <select v-model.number="form.rounds" :disabled="!source">
+              <select v-model.number="form.rounds" :disabled="!source" @change="autoRound = false">
                 <option :value="1">1 轮（推荐）</option>
-                <option :value="2" :disabled="effectiveSafe">2 轮（更慢）</option>
+                <option :value="2" :disabled="anySafe">2 轮（更慢）</option>
               </select>
             </label>
           </div>
 
-          <label class="field">首轮重绘强度 <span class="mono val">{{ Number(form.denoise).toFixed(2) }}</span>
-            <input v-model.number="form.denoise" type="range" min="0.2" max="0.6" step="0.01" aria-label="首轮重绘强度" :disabled="!source" />
-            <small class="hint">0.40–0.50 细节最稳；低于 0.30 容易发糊、起噪点。二轮自动用 {{ secondDenoise.toFixed(2) }}。</small>
+          <label v-if="multi" class="row hint">
+            <input v-model="inheritStrength" type="checkbox" /> 逐图沿用重绘强度，缺省用 0.42
+          </label>
+          <label class="field">首轮重绘强度 <span class="mono val">{{ currentStrength.toFixed(2) }}{{ inheritStrength ? '（预览图）' : '' }}</span>
+            <input :value="currentStrength" @input="setStrength" type="range" min="0.2" max="0.6" step="0.01" aria-label="首轮重绘强度" :disabled="!source" />
+            <small class="hint">{{ multi ? '拖动后统一设置。' : '建议 0.40–0.50。' }}<template v-if="form.rounds === 2">二轮自动用 {{ secondDenoise.toFixed(2) }}。</template></small>
           </label>
 
-          <div class="estimate" :class="{ warn: tooLarge }">
-            <span>预计输出</span>
-            <b class="mono">{{ planned ? `${planned.out.w} × ${planned.out.h}` : '—' }}</b>
-            <small v-if="tooLarge" class="hint">超过 4096px，请调小倍率或轮次</small>
-            <template v-else-if="planned">
-              <small class="hint">{{ planned.targets.map(t => `${t.w}×${t.h}`).join(' → ') }}</small>
-              <small v-if="bigOutFull" class="hint warnline">原尺寸重采样：8G 显存下整幅采样容易发糊、起噪点；建议用「安全分辨率放大」。</small>
-              <small v-else-if="effectiveSafe" class="hint warnline">输出偏大：先按安全分辨率 {{ safeSample?.w }}×{{ safeSample?.h }} 重采样，再 Lanczos 放大到目标；干净无噪点，细节略软（固定 1 轮）。</small>
+          <div class="estimate" :class="{ warn: blocked.length }">
+            <span>{{ multi ? '预览图输出' : '预计输出' }}</span>
+            <b class="mono">{{ planned ? `${planned.size[0]} × ${planned.size[1]}` : planning ? '计算中…' : '—' }}</b>
+            <small v-if="autoRound && form.rounds === 1" class="hint warnline">安全分辨率放大只支持 1 轮，已自动切回 1 轮。</small>
+            <template v-if="planned">
+              <small v-if="planned.targets.length > 1" class="hint">{{ planned.targets.map(t => `${t.w}×${t.h}`).join(' → ') }}</small>
+              <small v-if="bigOutFull" class="hint warnline">整幅重采样需要更多显存，建议使用安全分辨率放大。</small>
+              <small v-else-if="effectiveSafe" class="hint warnline">先按 {{ planned.sample[0] }}×{{ planned.sample[1] }} 重采样，再用 Lanczos 放大到目标尺寸（固定 1 轮）。</small>
             </template>
+            <small v-else-if="source && planErrors.has(source.id)" class="hint warnline">{{ planErrors.get(source.id) }}</small>
           </div>
 
           <button class="advtoggle" :aria-expanded="showAdv" @click="showAdv = !showAdv">{{ showAdv ? '收起高级选项' : '高级选项（步数、CFG、采样器、种子、模式）' }}</button>
@@ -408,25 +583,21 @@ onMounted(() => {
             <div class="grid2">
               <label class="field">步数
                 <input v-model="form.steps" type="number" min="4" max="40" step="1" :disabled="!source"
-                       :placeholder="srcSteps ? `沿用 ${srcSteps}` : '沿用原图'" />
+                       :placeholder="inheritLabel(String(srcSteps || ''))" />
               </label>
               <label class="field">CFG
                 <input v-model="form.cfg" type="number" min="0" max="30" step="0.1" :disabled="!source"
-                       :placeholder="srcCfg ? `沿用 ${srcCfg}` : '沿用原图'" />
+                       :placeholder="inheritLabel(srcCfg)" />
               </label>
             </div>
-            <div class="grid2">
-              <label class="field">采样器
-                <input v-model="form.sampler" type="text" :disabled="!source" :placeholder="srcSampler || '沿用原图'" />
-              </label>
-              <label class="field">调度器
-                <input v-model="form.scheduler" type="text" :disabled="!source" :placeholder="srcScheduler || '沿用原图'" />
-              </label>
-            </div>
+            <SearchSelect v-model="form.sampler" label="采样器" ckey="upSampler" :disabled="!source"
+                          :options="['', ...samplerOptions]" :stale="S.caps.stale" :labels="{ '': inheritLabel(srcSampler) }" />
+            <SearchSelect v-model="form.scheduler" label="调度器" ckey="upScheduler" :disabled="!source"
+                          :options="['', ...schedulerOptions]" :stale="S.caps.stale" :labels="{ '': inheritLabel(srcScheduler) }" />
             <label class="field">大图处理
               <select v-model="form.large" :disabled="!source">
                 <option value="safe">安全分辨率放大（推荐）</option>
-                <option value="full">原尺寸重采样（快，易糊）</option>
+                <option value="full">原尺寸重采样（显存占用较高）</option>
               </select>
             </label>
             <div class="grid2">
@@ -454,7 +625,14 @@ onMounted(() => {
           </label>
         </div>
 
-        <div class="pfoot">
+        <div class="pfoot scroll">
+          <div v-if="blocked.length && !planning" class="notice err" role="alert">
+            <span>{{ blocked.length }} 张无法提交 · #{{ blocked[0]?.id }} {{ planErrors.get(blocked[0]!.id) }}</span>
+            <div class="row">
+              <button class="ghost tiny" @click="replan++">重新计算</button>
+              <button v-if="multi" class="ghost tiny" @click="dropInvalid">取消勾选异常作品</button>
+            </div>
+          </div>
           <div v-if="activeTask || queuedTracked" class="liveprog" role="status" aria-live="polite">
             <div class="lp-head">
               <span class="lp-dot" aria-hidden="true"></span>
@@ -479,14 +657,20 @@ onMounted(() => {
           <div v-if="notice" class="notice" :class="notice.kind" role="status">
             <span>{{ notice.text }}</span>
             <div class="row">
-              <button v-if="notice.kind === 'ok'" class="ghost tiny" @click="gotoQueue">去任务中心</button>
-              <button v-if="notice.kind === 'ok'" class="ghost tiny" @click="gotoGallery">去作品画廊</button>
+              <button v-if="notice.batch" class="ghost tiny" @click="gotoQueue">去任务中心</button>
+              <button v-if="notice.batch" class="ghost tiny" @click="gotoGallery">去作品画廊</button>
             </div>
           </div>
-          <button class="primary submit" :disabled="!source || busy || tooLarge" @click="submit">
-            {{ busy ? '提交中…' : '开始二采' }}
+          <div v-if="progress" role="status" class="hint mono">{{ progress }}</div>
+          <details v-if="failures.length" class="failures">
+            <summary>查看异常详情（{{ failures.length }}）</summary>
+            <div v-for="(failure, index) in failures" :key="index">{{ failure }}</div>
+          </details>
+          <span v-if="source && !batchOptions.length" class="hint">请先创建可用的目标批次。</span>
+          <button class="primary submit" :disabled="!canSubmit" @click="$event.detail < 2 && submit()">
+            {{ busy ? submitProgress : multi ? `开始二采 · ${selection.length} 张` : '开始二采' }}
           </button>
-          <p class="hint foot-hint">后置二采：成品图再编码 → 放大 → 重采样；大尺寸先按安全分辨率出图，再 Lanczos 放大到目标，干净无噪点。模型、LoRA、提示词沿用原图。</p>
+          <p v-if="!notice" class="hint foot-hint">保留原图并生成新作品。模型、LoRA 和提示词沿用原图。</p>
         </div>
       </aside>
     </div>
@@ -512,7 +696,14 @@ onMounted(() => {
 .thumb{position:relative;display:block;flex:none;width:100%;height:auto;aspect-ratio:16/9;padding:0;border:1px solid var(--border-subtle);
   background:var(--bg-app);border-radius:var(--r-sm);overflow:hidden;cursor:pointer;min-width:0;line-height:0}
 .thumb img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block}
-.thumb span{position:absolute;left:4px;bottom:4px;font-size:var(--fs-hint);padding:0 4px;border-radius:2px;background:#000000b0;color:#fff}
+.thumb span{line-height:1.5;position:absolute;left:4px;bottom:4px;font-size:var(--fs-hint);padding:0 4px;border-radius:2px;background:#000000b0;color:#fff}
+.source-item{position:relative;flex:none}
+.source-item input{position:absolute;top:6px;left:6px;width:18px;height:18px;cursor:pointer;accent-color:var(--accent)}
+.more,.pbody>:deep(.ss),.submit{flex:none}
+.listmsg,.notice,.failures{overflow-wrap:anywhere}
+.listmsg{max-height:30%;overflow:auto}
+.failures{font-size:var(--fs-card);color:var(--danger)}
+.failures summary{cursor:pointer}
 .thumb:hover{border-color:var(--border-selected)}
 .thumb.on{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
 
@@ -532,7 +723,7 @@ onMounted(() => {
 .params{display:flex;flex-direction:column;min-height:0;overflow:hidden;
   background:var(--bg-surface);border-left:1px solid var(--border-subtle);min-width:0}
 .pbody{flex:1;min-height:0;overflow:auto;padding:var(--sp3);display:flex;flex-direction:column;gap:var(--sp3)}
-.pfoot{flex:none;padding:var(--sp2) var(--sp3) var(--sp3);border-top:1px solid var(--border-subtle);background:var(--bg-surface);
+.pfoot{flex:none;max-height:50%;overflow:auto;padding:var(--sp2) var(--sp3) var(--sp3);border-top:1px solid var(--border-subtle);background:var(--bg-surface);
   display:flex;flex-direction:column;gap:var(--sp2)}
 .srcinfo{display:flex;flex-direction:column;gap:2px;padding:var(--sp2);background:var(--bg-elevated);border:1px solid var(--border-subtle);border-radius:var(--r-sm)}
 .srcinfo b{font-weight:600;color:var(--text-primary);font-size:var(--fs-card)}

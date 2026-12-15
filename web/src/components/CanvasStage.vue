@@ -40,7 +40,16 @@ const showLive = computed(() => !!props.live && !props.selectedId)
 const index = computed(() => (cur.value ? props.images.findIndex(im => im.id === cur.value!.id) : -1))
 const zoomPct = computed(() => Math.round(zoom.value * 100))
 const compareId = ref(0)
-const moreActions = ref(false)
+const menu = ref<'reuse' | 'more' | null>(null)
+const actionBar = ref<HTMLElement>()
+function closeOutside(e: Event) {
+  if (menu.value && !actionBar.value?.contains(e.target as Node)) menu.value = null
+}
+function runAction(key: string) {
+  menu.value = null
+  if (cur.value) emit('action', key, cur.value.id)
+}
+watch([() => cur.value?.id, showLive], () => { menu.value = null })
 const compareIndex = computed(() => props.images.findIndex(image => image.id === compareId.value))
 watch(compareIndex, index => { if (index < 0) compareId.value = 0 })
 
@@ -52,6 +61,7 @@ const summary = computed(() => {
   try { snap = JSON.parse(im.snapshot || '{}') } catch { snap = {} }
   // compact 轮询只有 summary；完整快照只在复用动作时按单张取
   const s = im.summary || {}
+  const kind = s.operation ?? (snap.hires ? 'hires' : snap.inpaint ? 'inpaint' : snap.refine ? 'refine' : undefined)
   const base = (v: string) => String(v || '').split(/[\\/]/).pop()?.replace(/\.(safetensors|gguf|ckpt)$/i, '') || '—'
   const loras = Array.isArray(snap.loras) ? snap.loras.length : (s.loras ?? 0)
   return {
@@ -62,7 +72,8 @@ const summary = computed(() => {
     scheduler: snap.scheduler || s.scheduler || '—',
     seed: im.seed ?? '—',
     size: `${im.w} × ${im.h}`,
-    up: String(snap.upMode || s.upMode || 'latent') === 'direct' ? '单阶段直出' : `二阶段 ×${snap.up ?? s.up ?? 2}`,
+    up: kind ? { hires: '后置二采', inpaint: '局部重绘', refine: '精修' }[kind]
+      : String(snap.upMode || s.upMode || 'latent') === 'direct' ? '单阶段直出' : `二阶段 ×${snap.up ?? s.up ?? 2}`,
     loras,
   }
 })
@@ -125,6 +136,11 @@ function key(e: KeyboardEvent) {
   if (compareId.value || e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey ||
       (e.target as HTMLElement)?.closest?.('[role=slider], [contenteditable=true], .seg') ||
       document.querySelector('dialog[open], [role=dialog], .card-mask')) return
+  if (e.key === 'Escape' && menu.value) {
+    actionBar.value?.querySelector<HTMLButtonElement>('button[aria-expanded=true]')?.focus()
+    menu.value = null
+    return
+  }
   if (e.key === 'Escape' && props.maximized) { emit('toggle-max'); return }
   const tag = (e.target as HTMLElement)?.tagName
   if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) return
@@ -132,14 +148,21 @@ function key(e: KeyboardEvent) {
   if (e.key === 'ArrowRight') { e.preventDefault(); go(1) }
 }
 window.addEventListener('keydown', key)
-onUnmounted(() => window.removeEventListener('keydown', key))
+document.addEventListener('pointerdown', closeOutside, true)
+document.addEventListener('focusin', closeOutside)
+onUnmounted(() => {
+  window.removeEventListener('keydown', key)
+  document.removeEventListener('pointerdown', closeOutside, true)
+  document.removeEventListener('focusin', closeOutside)
+})
 
-const actions = [
+const reuseActions = [
   { k: 'reuse-prompt', t: '复用提示词' },
   { k: 'reuse-params', t: '复用参数' },
   { k: 'reuse-all', t: '复用提示词与参数' },
+] as const
+const moreActions = [
   { k: 'same-seed', t: '原 Seed 复现' },
-  { k: 'new-seed', t: '换 Seed 再生成' },
   { k: 'upscale3', t: '继续高清（3 次）' },
   { k: 'gallery', t: '在作品画廊查看' },
   { k: 'matrix', t: '用作矩阵基础' },
@@ -222,11 +245,26 @@ const actions = [
         <span class="chip">Seed {{ summary?.seed }}</span>
         <span v-if="summary?.loras" class="chip">LoRA {{ summary.loras }}</span>
       </div>
-      <div class="acts" role="group" aria-label="对选中作品的操作">
-        <button class="ghost tiny" :disabled="images.length < 2" @click="compareId = cur.id">A/B 对比</button>
-        <button v-for="a in actions" :key="a.k" class="ghost tiny" :class="{ extra: !a.k.startsWith('reuse') && !moreActions, reuse: a.k === 'reuse-all' }"
-                @click="emit('action', a.k, cur.id)">{{ a.t }}</button>
-        <button class="ghost tiny expand" :aria-expanded="moreActions" @click="moreActions = !moreActions">{{ moreActions ? '收起' : '更多操作' }}</button>
+      <div ref="actionBar" class="acts" role="group" aria-label="对选中作品的操作">
+        <div class="action-menu">
+          <button class="ghost tiny reuse" :aria-expanded="menu === 'reuse'" @click="menu = menu === 'reuse' ? null : 'reuse'">
+            复用 <span aria-hidden="true">▾</span>
+          </button>
+          <div v-if="menu === 'reuse'" class="options" role="group" aria-label="复用选项">
+            <button v-for="a in reuseActions" :key="a.k" class="ghost" @click="runAction(a.k)">{{ a.t }}</button>
+          </div>
+        </div>
+        <button class="ghost tiny" @click="runAction('new-seed')">换 Seed 再生成</button>
+        <button class="ghost tiny" title="优先对比源图，也可选择本批其他作品" @click="menu = null; compareId = cur.id">A/B 对比</button>
+        <button class="ghost tiny" @click="runAction('hires')">送去二采</button>
+        <div class="action-menu">
+          <button class="ghost tiny" :aria-expanded="menu === 'more'" @click="menu = menu === 'more' ? null : 'more'">
+            更多操作 <span aria-hidden="true">▾</span>
+          </button>
+          <div v-if="menu === 'more'" class="options" role="group" aria-label="更多作品操作">
+            <button v-for="a in moreActions" :key="a.k" class="ghost" @click="runAction(a.k)">{{ a.t }}</button>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -251,14 +289,20 @@ const actions = [
 .stage{display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--bg-canvas);container:canvas / inline-size}
 .live-return{position:sticky;left:0;flex:none;z-index:1;font-size:var(--fs-12);background:var(--bg-elevated)}
 .live-return[aria-pressed=true]{border-color:var(--border-selected)}
-.acts .expand{display:none}
+.action-menu{position:relative}
+.options{position:absolute;bottom:calc(100% + 4px);z-index:8;width:max-content;padding:4px;
+  display:grid;gap:2px;background:var(--bg-elevated);border:1px solid var(--border-subtle);
+  border-radius:6px;box-shadow:0 6px 20px #0005}
+.action-menu:last-child .options{right:0}
+.acts .options button{height:30px;justify-content:flex-start;font-size:var(--fs-12)}
 .acts .reuse{color:var(--text-primary);background:var(--bg-selected);border-color:var(--border-selected)}
 @container canvas (max-width:820px){
-  .acts .extra{display:none}
-  .acts .expand{display:inline-flex}
   .meta .metarow{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin}
   .metarow .chip:first-child{max-width:130px;overflow:hidden;text-overflow:ellipsis;flex:none}
   .bar .loaded,.bar .ttl{display:none}
+}
+@container canvas (max-width:405px){
+  .action-menu:last-child{margin-left:auto}
 }
 @container canvas (max-width:630px){
   .bar .bar-label,.bar .zoomg .mono{display:none}
