@@ -1,9 +1,10 @@
 <script setup lang="ts">
 // 二采放大：对已完成作品做后置二采（放大后重新采样），不重跑首采、不改提示词
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import Icon from '../components/Icon.vue'
 import { api, type ImageRow } from '../api'
 import { S, say, openBatchTasks, refresh } from '../stores/useApp'
+import { P } from '../stores/useProgress'
 
 const rows = ref<ImageRow[]>([])
 const loading = ref(false)
@@ -25,6 +26,7 @@ const form = reactive({
   seedMode: 'keep' as 'keep' | 'new' | 'fixed',
   seed: '',
   mode: 'latent' as 'latent' | 'pixel',
+  large: 'safe' as 'safe' | 'full',
   batch: 0,
 })
 
@@ -46,6 +48,113 @@ const srcScheduler = computed(() => String(snap.value?.upScheduler || snap.value
 const srcPrompt = computed(() => String(snap.value?.finalPrompt || snap.value?.rawPrompt || source.value?.prompt || ''))
 const secondDenoise = computed(() => Math.max(0.2, Math.round(Number(form.denoise) * 0.72 * 1000) / 1000))
 
+/* ---------------- 运行进度：当前任务、提交排队、逐 step 读数 ---------------- */
+type TrackTask = {
+  id: number; name?: string; status?: string; error?: string | null
+  batch_id?: number; snapshot?: string; creation_source?: string
+}
+const trackedId = ref<number | null>(null)
+const tracked = ref<TrackTask | null>(null)
+const currentTask = ref<TrackTask | null>(null)
+let trackTimer: number | undefined
+let trackWasActive = false
+function terminalStatus(s: unknown) {
+  return ['completed', 'failed', 'interrupted', 'cancelled', 'save_failed', 'recovery_required'].includes(String(s || ''))
+}
+function isHiresTask(t: TrackTask | null = null) {
+  if (!t) return false
+  try { if (JSON.parse(t.creation_source || '{}')?.origin === 'hires') return true } catch { /* 不是 JSON 时回退名称 */ }
+  return String(t.name || '').startsWith('后置二采')
+}
+async function fetchTask(id: number): Promise<TrackTask | null> {
+  try { return (await api.taskDetail(id)).task as unknown as TrackTask } catch { return null }
+}
+function stopTrackTimer() {
+  if (trackTimer) { clearInterval(trackTimer); trackTimer = undefined }
+}
+async function pollTracked() {
+  const id = trackedId.value
+  if (!id) { tracked.value = null; stopTrackTimer(); return }
+  const t = await fetchTask(id)
+  if (trackedId.value !== id) return
+  if (t) tracked.value = t
+  if (S.stat.current === id) {
+    trackWasActive = true
+    const cur = await fetchTask(id)
+    if (trackedId.value === id && cur && S.stat.current === id) tracked.value = cur
+  }
+  const st = String(tracked.value?.status || '')
+  if (terminalStatus(st)) {
+    stopTrackTimer()
+    if (trackWasActive) {
+      trackWasActive = false
+      void refresh().catch(() => {})
+      if (st === 'completed') {
+        say(`二采完成 · 任务 #${id}`)
+        if (tracked.value?.batch_id === sourceBatch.value) void loadSources()
+      } else if (st === 'failed' || st === 'save_failed') {
+        say(`二采失败 · 任务 #${id}${tracked.value?.error ? '：' + tracked.value.error : ''}`)
+      }
+    }
+  }
+}
+function track(id: number) {
+  trackedId.value = id
+  tracked.value = null
+  trackWasActive = false
+  stopTrackTimer()
+  void pollTracked()
+  trackTimer = window.setInterval(() => { void pollTracked() }, 2000)
+}
+watch(() => S.stat.current, async (id, _, onCleanup) => {
+  let alive = true
+  onCleanup(() => { alive = false })
+  currentTask.value = null
+  if (!id) return
+  const t = await fetchTask(id)
+  if (alive && S.stat.current === id) currentTask.value = t
+}, { immediate: true })
+
+const statLive = computed(() => ['running', 'paused', 'draining', 'stopping'].includes(String(S.stat.mode || '')))
+const activeTask = computed<TrackTask | null>(() => {
+  if (!statLive.value || !S.stat.current) return null
+  const cur = currentTask.value && currentTask.value.id === S.stat.current ? currentTask.value : null
+  if (trackedId.value === S.stat.current) {
+    if (cur) return cur
+    if (tracked.value?.id === trackedId.value) return tracked.value
+    return { id: trackedId.value, name: '后置二采' }
+  }
+  // 自己刚提交的任务还在排队时，先展示排队；否则展示其它正在跑的二采任务
+  if (trackedId.value && tracked.value && !terminalStatus(tracked.value.status)) return null
+  return cur && isHiresTask(cur) ? cur : null
+})
+const queuedTracked = computed(() => {
+  if (!trackedId.value) return null
+  if (statLive.value && S.stat.current === trackedId.value) return null
+  const t = tracked.value
+  if (!t || terminalStatus(t.status)) return null
+  return t
+})
+const activeGraph = computed<Record<string, any>>(() => {
+  try { return JSON.parse(activeTask.value?.snapshot || '{}').workflow || {} } catch { return {} }
+})
+const progressMatch = computed(() => !!(S.stat.prompt_id && P.pid === S.stat.prompt_id))
+const stepTotal = computed(() => progressMatch.value && P.total > 0 ? P.total : 0)
+const stepValue = computed(() => stepTotal.value ? Math.min(P.step, stepTotal.value) : 0)
+const stepPct = computed<number | null>(() => stepTotal.value ? Math.round(stepValue.value / stepTotal.value * 100) : null)
+const activeClass = computed(() => String(activeGraph.value[P.node]?.class_type || ''))
+const stageText = computed(() => {
+  const ct = activeClass.value
+  const step = stepTotal.value ? `采样 ${stepValue.value}/${stepTotal.value}` : ''
+  if (ct === 'KSampler' || ct.startsWith('KSampler')) return step ? `采样中 ${stepValue.value}/${stepTotal.value}` : '采样准备中'
+  if (ct.includes('Encode')) return step ? `潜空间编码（采样已 ${stepValue.value}/${stepTotal.value}）` : '潜空间编码'
+  if (ct.includes('Decode')) return 'VAE 解码'
+  if (ct.includes('Scale')) return '图像缩放 / 放大'
+  if (ct === 'SaveImage') return '保存文件'
+  if (ct) return `${ct}${step ? ' · ' + step : ''}`
+  return step || '加载模型 / 准备中…'
+})
+
 function align8(v: number) { return Math.max(8, Math.round(v / 8) * 8) }
 const planned = computed(() => {
   const s = source.value
@@ -61,6 +170,21 @@ const planned = computed(() => {
   return { targets, out: targets[targets.length - 1] }
 })
 const tooLarge = computed(() => !!planned.value && Math.max(planned.value.out.w, planned.value.out.h) > 4096)
+const bigOut = computed(() => {
+  const o = planned.value?.out
+  return !!o && (Math.max(o.w, o.h) > 2880 || o.w * o.h > 4200000)
+})
+const safeSample = computed(() => {
+  const o = planned.value?.out
+  if (!o || !o.w || !o.h) return null
+  const scale = Math.min(1, 2880 / Math.max(o.w, o.h), Math.sqrt(3800000 / (o.w * o.h)))
+  if (scale >= 0.999) return null
+  const a8 = (v: number) => Math.max(64, Math.floor(v / 8) * 8)
+  return { w: a8(o.w * scale), h: a8(o.h * scale) }
+})
+const effectiveSafe = computed(() => bigOut.value && form.large === 'safe' && !!safeSample.value)
+const bigOutFull = computed(() => bigOut.value && form.large === 'full')
+watch(effectiveSafe, safe => { if (safe && form.rounds > 1) form.rounds = 1 })
 
 async function loadSources() {
   const batch = sourceBatch.value
@@ -97,6 +221,7 @@ function pickSource(row: ImageRow) {
   form.seedMode = 'keep'
   form.seed = ''
   form.mode = 'latent'
+  form.large = 'safe'
   const ownBatch = row.batch_id && S.batches.some(b => b.id === row.batch_id && !b.archived)
   form.batch = ownBatch ? Number(row.batch_id) : (S.batch || row.batch_id || 0)
 }
@@ -106,7 +231,7 @@ async function submit() {
   if (tooLarge.value) { notice.value = { kind: 'err', text: '预计输出超过 4096px，请调小倍率或轮次' }; return }
   const payload: any = {
     scale: Number(form.scale), rounds: Number(form.rounds), denoise: Number(form.denoise),
-    mode: form.mode, seedMode: form.seedMode, batch: Number(form.batch) || undefined,
+    mode: form.mode, large: form.large, seedMode: form.seedMode, batch: Number(form.batch) || undefined,
   }
   if (String(form.steps).trim() !== '') {
     const v = Number(form.steps)
@@ -140,9 +265,10 @@ async function submit() {
         if (!run.ok) runMsg = `（未能自动开始：${run.error || '队列未就绪'}）`
       } catch (e: any) { runMsg = `（未能自动开始：${e?.message || '队列未就绪'}）` }
     }
+    if (tid) track(tid)
     notice.value = {
       kind: 'ok', task: tid, batch: r.batch, size: r.size,
-      text: `${existed ? `相同参数的任务 #${tid} 已存在` : `已加入队列并开始 · 任务 #${tid}`}`
+      text: `${existed ? `相同参数的任务 #${tid} 已存在` : `已提交 · 任务 #${tid}`}`
         + ` · ${r.size[0]}×${r.size[1]}${runMsg}`,
     }
     say(existed ? `任务 #${tid} 已存在` : `后置二采已提交 · ${r.size[0]}×${r.size[1]}`)
@@ -162,6 +288,8 @@ function gotoGallery() {
   if (notice.value?.batch) S.galleryBatch = notice.value.batch
   S.ws = 'gallery'
 }
+
+onUnmounted(() => { stopTrackTimer() })
 
 onMounted(() => {
   if (!sourceBatch.value) sourceBatch.value = S.batch || batchOptions.value[0]?.id || 0
@@ -214,6 +342,7 @@ onMounted(() => {
               <span class="chip mono">#{{ source.id }} · {{ source.w }}×{{ source.h }}</span>
               <span v-if="planned" class="chip mono out">→ {{ planned.out.w }}×{{ planned.out.h }}</span>
               <span class="chip mono">×{{ form.scale }} · {{ form.rounds }} 轮</span>
+              <span v-if="effectiveSafe" class="chip out">安全放大</span>
             </div>
           </template>
           <div v-else class="empty">
@@ -252,20 +381,25 @@ onMounted(() => {
             <label class="field">轮次
               <select v-model.number="form.rounds" :disabled="!source">
                 <option :value="1">1 轮（推荐）</option>
-                <option :value="2">2 轮（更慢）</option>
+                <option :value="2" :disabled="effectiveSafe">2 轮（更慢）</option>
               </select>
             </label>
           </div>
 
           <label class="field">首轮重绘强度 <span class="mono val">{{ Number(form.denoise).toFixed(2) }}</span>
             <input v-model.number="form.denoise" type="range" min="0.2" max="0.6" step="0.01" aria-label="首轮重绘强度" :disabled="!source" />
-            <small class="hint">0.4–0.5 细节最稳；低于 0.3 容易把一次 VAE 的软化放大固化。二轮自动用 {{ secondDenoise.toFixed(2) }}。</small>
+            <small class="hint">0.40–0.50 细节最稳；低于 0.30 容易发糊、起噪点。二轮自动用 {{ secondDenoise.toFixed(2) }}。</small>
           </label>
 
           <div class="estimate" :class="{ warn: tooLarge }">
             <span>预计输出</span>
             <b class="mono">{{ planned ? `${planned.out.w} × ${planned.out.h}` : '—' }}</b>
-            <small class="hint">{{ tooLarge ? '超过 4096px，请调小倍率或轮次' : planned ? planned.targets.map(t => `${t.w}×${t.h}`).join(' → ') : '' }}</small>
+            <small v-if="tooLarge" class="hint">超过 4096px，请调小倍率或轮次</small>
+            <template v-else-if="planned">
+              <small class="hint">{{ planned.targets.map(t => `${t.w}×${t.h}`).join(' → ') }}</small>
+              <small v-if="bigOutFull" class="hint warnline">原尺寸重采样：8G 显存下整幅采样容易发糊、起噪点；建议用「安全分辨率放大」。</small>
+              <small v-else-if="effectiveSafe" class="hint warnline">输出偏大：先按安全分辨率 {{ safeSample?.w }}×{{ safeSample?.h }} 重采样，再 Lanczos 放大到目标；干净无噪点，细节略软（固定 1 轮）。</small>
+            </template>
           </div>
 
           <button class="advtoggle" :aria-expanded="showAdv" @click="showAdv = !showAdv">{{ showAdv ? '收起高级选项' : '高级选项（步数、CFG、采样器、种子、模式）' }}</button>
@@ -289,6 +423,12 @@ onMounted(() => {
                 <input v-model="form.scheduler" type="text" :disabled="!source" :placeholder="srcScheduler || '沿用原图'" />
               </label>
             </div>
+            <label class="field">大图处理
+              <select v-model="form.large" :disabled="!source">
+                <option value="safe">安全分辨率放大（推荐）</option>
+                <option value="full">原尺寸重采样（快，易糊）</option>
+              </select>
+            </label>
             <div class="grid2">
               <label class="field">放大模式
                 <select v-model="form.mode" :disabled="!source">
@@ -315,6 +455,27 @@ onMounted(() => {
         </div>
 
         <div class="pfoot">
+          <div v-if="activeTask || queuedTracked" class="liveprog" role="status" aria-live="polite">
+            <div class="lp-head">
+              <span class="lp-dot" aria-hidden="true"></span>
+              <b>{{ queuedTracked ? '排队中' : '正在生成' }}</b>
+              <span class="mono lp-id">#{{ (activeTask || queuedTracked)?.id }}</span>
+              <span v-if="activeTask && !queuedTracked" class="lp-name">{{ activeTask.name }}</span>
+            </div>
+            <div class="lp-bar" :class="{ indet: !queuedTracked && stepPct === null }" role="progressbar"
+                 :aria-valuenow="stepPct ?? undefined" aria-valuemin="0" aria-valuemax="100">
+              <i v-if="queuedTracked || stepPct === null"></i><i v-else :style="{ width: stepPct + '%' }"></i>
+            </div>
+            <div class="lp-foot mono">
+              <template v-if="queuedTracked">
+                <span>{{ S.stat.current ? `前方 #${S.stat.current} 正在生成，轮到后自动开始` : '等待调度…' }}</span>
+              </template>
+              <template v-else>
+                <span>{{ stageText }}</span>
+                <span class="lp-num">{{ stepPct !== null ? stepPct + '% · ' : '' }}{{ S.stat.elapsed }}s</span>
+              </template>
+            </div>
+          </div>
           <div v-if="notice" class="notice" :class="notice.kind" role="status">
             <span>{{ notice.text }}</span>
             <div class="row">
@@ -325,7 +486,7 @@ onMounted(() => {
           <button class="primary submit" :disabled="!source || busy || tooLarge" @click="submit">
             {{ busy ? '提交中…' : '开始二采' }}
           </button>
-          <p class="hint foot-hint">后置二采：成品图再编码 → 放大（latent / 像素）→ 重采样；模型、LoRA、提示词沿用原图。</p>
+          <p class="hint foot-hint">后置二采：成品图再编码 → 放大 → 重采样；大尺寸先按安全分辨率出图，再 Lanczos 放大到目标，干净无噪点。模型、LoRA、提示词沿用原图。</p>
         </div>
       </aside>
     </div>
@@ -393,8 +554,24 @@ onMounted(() => {
   border:1px solid var(--border-subtle);border-radius:var(--r-sm);background:var(--bg-app);font-size:var(--fs-card);color:var(--text-secondary)}
 .estimate b{color:var(--text-primary);font-weight:600}
 .estimate .hint{grid-column:1/-1;font-size:var(--fs-hint);color:var(--text-group)}
+.estimate .hint.warnline{color:var(--warning)}
 .estimate.warn{border-color:var(--danger)}
 .estimate.warn b{color:var(--danger)}
+.liveprog{display:flex;flex-direction:column;gap:6px;padding:8px;border:1px solid var(--border-subtle);
+  border-radius:var(--r-sm);background:var(--bg-app);min-width:0}
+.lp-head{display:flex;align-items:center;gap:6px;min-width:0;font-size:var(--fs-card);color:var(--text-primary)}
+.lp-head b{font-weight:600;flex:none}
+.lp-dot{width:6px;height:6px;border-radius:50%;background:var(--accent);flex:none;animation:lpd 1.6s ease-in-out infinite}
+.lp-id{flex:none;font-size:var(--fs-hint);color:var(--text-secondary)}
+.lp-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-group);font-size:var(--fs-hint)}
+.lp-bar{position:relative;height:4px;border-radius:2px;background:var(--bg-input);overflow:hidden}
+.lp-bar i{display:block;height:100%;background:var(--accent);transition:width .25s var(--ease)}
+.lp-bar.indet i{position:absolute;top:0;left:0;width:35%;animation:lpindet 1.25s ease-in-out infinite}
+.lp-foot{display:flex;justify-content:space-between;gap:8px;min-width:0;font-size:var(--fs-hint);color:var(--text-secondary)}
+.lp-foot>span:first-child{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lp-num{flex:none;color:var(--text-primary)}
+@keyframes lpindet{0%{left:-35%}100%{left:100%}}
+@keyframes lpd{0%,100%{opacity:1}50%{opacity:.35}}
 .notice{display:flex;flex-direction:column;gap:var(--sp1);padding:var(--sp2);border-radius:var(--r-sm);font-size:var(--fs-card);
   border:1px solid var(--border-default);background:var(--bg-app);color:var(--text-secondary);overflow-wrap:anywhere}
 .notice.ok{border-left:2px solid var(--accent);color:var(--text-primary)}

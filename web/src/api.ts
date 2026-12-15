@@ -270,8 +270,10 @@ export const api = {
     steps?: number | null; cfg?: number | null; sampler?: string | null; scheduler?: string | null
     seedMode?: 'keep' | 'new' | 'fixed'; seed?: number | null
     mode?: 'latent' | 'pixel'; batch?: number
+    large?: 'safe' | 'full'
   }) => j<{ ok: boolean; tasks: number[]; existing: number[]; batch: number; seed: number
-           size: number[]; rounds: number; scale: number }>(`/api/images/${imageId}/hires`, payload),
+           size: number[]; rounds: number; scale: number; safe: boolean; sample: number[] }>(
+    `/api/images/${imageId}/hires`, payload),
   inpaint: (imageId: number, payload: {
     mask: string; prompt?: string; negative?: string | null; denoise?: number; steps?: number | null
     cfg?: number | null; seed?: number | null; feather?: number; mode?: 'auto' | 'full'; edge?: number; batch?: number

@@ -3,6 +3,7 @@
 
 纯函数：只依赖传入的快照与尺寸，不读写数据库，方便单测与复用。
 """
+import math
 
 
 def extreme_canvas(snap: dict, w: int, h: int, fw: int, fh: int) -> tuple[int, int] | None:
@@ -336,6 +337,20 @@ def build_inpaint_workflow(source: dict, image: str, mask: str, plan: dict,
     return graph
 
 
+def hires_safe_size(width: int, height: int, max_edge: int = 2880,
+                    max_area: int = 3_800_000) -> dict | None:
+    """超过安全分辨率时，先在该尺寸重采样，再用 Lanczos 放大到目标（干净但细节略软）。"""
+    width, height = int(width), int(height)
+    if width < 64 or height < 64:
+        raise ValueError("目标尺寸无效")
+    scale = min(1.0, max_edge / max(width, height), math.sqrt(max_area / (width * height)))
+    if scale >= 0.999:
+        return None
+    sw = max(64, int(width * scale) // 8 * 8)
+    sh = max(64, int(height * scale) // 8 * 8)
+    return {"w": sw, "h": sh, "scale": round(scale, 4)}
+
+
 def hires_plan(width: int, height: int, scale: float = 1.35, rounds: int = 1,
                mode: str = "latent", up_max: int = 4096) -> dict:
     """后置二采的逐轮尺寸规划（8 对齐，等比；超上限直接拒绝，不静默缩水）。"""
@@ -367,7 +382,8 @@ def hires_plan(width: int, height: int, scale: float = 1.35, rounds: int = 1,
 def build_hires_workflow(source: dict, image: str, plan: dict, seed: int,
                          denoise: float, denoise2: float, steps: int,
                          cfg: float | None, prefix: str,
-                         sampler: str | None = None, scheduler: str | None = None) -> dict:
+                         sampler: str | None = None, scheduler: str | None = None,
+                         final_w: int | None = None, final_h: int | None = None) -> dict:
     """后置二采：以成品图为起点逐轮放大重采样（latent 或像素放大），不改模型/LoRA/条件链。
 
     image 为 ComfyUI input 下的相对路径；plan 来自 hires_plan()。
@@ -418,7 +434,7 @@ def build_hires_workflow(source: dict, image: str, plan: dict, seed: int,
             latent = add("VAEEncodeTiled", {**tile, "pixels": scaled, "vae": vae})
         else:
             latent = add("VAEEncodeTiled", {**tile, "pixels": pixels, "vae": vae})
-            latent = add("LatentUpscale", {"samples": latent, "upscale_method": "nearest-exact",
+            latent = add("LatentUpscale", {"samples": latent, "upscale_method": "bislerp",
                                            "width": tw, "height": th, "crop": "disabled"})
         inputs = {**sampler_in, "latent_image": latent, "seed": seed + i * 17,
                   "steps": int(steps), "denoise": float(denoise if i == 0 else denoise2)}
@@ -430,6 +446,10 @@ def build_hires_workflow(source: dict, image: str, plan: dict, seed: int,
             inputs["scheduler"] = scheduler
         ks = add("KSampler", inputs)
         pixels = add("VAEDecodeTiled", {**tile, "samples": ks, "vae": vae})
+    if final_w and final_h and (int(final_w), int(final_h)) != (
+            int(plan["targets"][-1]["w"]), int(plan["targets"][-1]["h"])):
+        pixels = add("ImageScale", {"image": pixels, "upscale_method": "lanczos",
+                                    "width": int(final_w), "height": int(final_h), "crop": "disabled"})
     add("SaveImage", {"images": pixels, "filename_prefix": prefix})
     return graph
 

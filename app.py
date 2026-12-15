@@ -35,11 +35,12 @@ from PIL import Image, ImageChops, ImageFilter
 
 import core
 import meta_reader
-from workflow_builder import (build_hires_workflow, build_inpaint_workflow, build_refine_workflow,
-                              hires_plan, inpaint_plan)
+from workflow_builder import (build_hires_workflow, build_inpaint_workflow,
+                              build_refine_workflow, hires_plan, hires_safe_size,
+                              inpaint_plan)
 from core import DB, SCH, notes, lora_lib, parse_prompts, now, jload, LORA_NOTES, SAMPLES
 
-APP_VERSION = "2.8.1"
+APP_VERSION = "2.9.0"
 app = FastAPI(title="Krea Studio", version=APP_VERSION)
 UPDATE_REPO = "az4325899/k2-workbench"
 # 标签库、作品列表等 JSON 体积变大后压缩返回，局域网/本机都能少传一半以上
@@ -155,6 +156,7 @@ class HiresReq(BaseModel):
     seedMode: Literal["keep", "new", "fixed"] = "keep"
     seed: int | None = Field(default=None, ge=0, le=2**63 - 1)
     mode: Literal["latent", "pixel"] = "latent"
+    large: Literal["safe", "full"] = "safe"
     batch: int | None = Field(default=None, gt=0)
 
 
@@ -3900,6 +3902,11 @@ def hires_image(image_id: int, r: HiresReq):
                           int(snapshot.get("upPassMax") or 4096))
     except ValueError as e:
         raise HTTPException(422, str(e))
+    auto_big = (max(plan["outW"], plan["outH"]) > 2880
+                or plan["outW"] * plan["outH"] > 4_200_000)
+    safe = hires_safe_size(plan["outW"], plan["outH"]) if (r.large == "safe" and auto_big) else None
+    if safe and plan["rounds"] > 1:
+        raise HTTPException(422, "安全分辨率放大只支持 1 轮，请把「轮次」设为 1（先安全尺寸重采样，再放大到目标）")
     steps = int(r.steps if r.steps is not None else (snapshot.get("upSteps") or snapshot.get("steps") or 8))
     steps = max(4, min(40, steps))
     denoise = round(float(r.denoise), 3)
@@ -3925,10 +3932,14 @@ def hires_image(image_id: int, r: HiresReq):
         os.makedirs(folder, exist_ok=True)
         src_stage = f"studio_hires/src_{digest[:16]}{extension}"
         _review_copy(path, os.path.join(comfy_input, src_stage), digest)
+        prefix = f"studio/hires_{image_id}_{max(plan['outW'], plan['outH'])}"
+        sample_plan = dict(plan)
+        if safe:
+            sample_plan["targets"] = [{"w": int(safe["w"]), "h": int(safe["h"])}]
         graph = build_hires_workflow(
-            source_wf, src_stage, plan, seed, denoise, denoise2, steps, cfg,
-            f"studio/hires_{image_id}_{max(plan['outW'], plan['outH'])}",
-            sampler=sampler, scheduler=scheduler)
+            source_wf, src_stage, sample_plan, seed, denoise, denoise2, steps, cfg, prefix,
+            sampler=sampler, scheduler=scheduler,
+            final_w=plan["outW"] if safe else None, final_h=plan["outH"] if safe else None)
     except ValueError as e:
         raise HTTPException(422, str(e))
     except OSError as e:
@@ -3942,13 +3953,17 @@ def hires_image(image_id: int, r: HiresReq):
         "targets": plan["targets"], "w": plan["outW"], "h": plan["outH"],
         "denoise": denoise, "denoise2": denoise2, "steps": steps, "cfg": cfg,
         "sampler": sampler, "scheduler": scheduler, "seed": seed,
+        "mode": "safe" if safe else plan["mode"],
+        "safe": safe,
+        "sample": [int(safe["w"]), int(safe["h"])] if safe else [plan["outW"], plan["outH"]],
     }
     snap = dict(snapshot)
     snap.update(seed=seed, bw=width, bh=height, fw=plan["outW"], fh=plan["outH"],
                 stage2w=plan["outW"], stage2h=plan["outH"], outW=plan["outW"], outH=plan["outH"],
                 ratio=ratio, workflow=graph, frozen_at=now(), derived_from_image=im["id"],
                 steps=steps, denoise=denoise, up=1, upMode="direct", upPasses=1, hires=meta,
-                outDir=os.path.dirname(path))   # 与源图同目录，方便对照打开
+                outDir=os.path.dirname(path),   # 与源图同目录，方便对照打开
+                sharpen=0)                      # 二采不再额外做全局锐化变体（噪点会被放大）
     cfg_hash = core.sha(json.dumps([im["id"], graph, digest], sort_keys=True))
     name = f"后置二采 · 作品{im['id']} · ×{plan['scale']}"[:100]
     source_info = {"origin": "hires", **meta}
@@ -3975,7 +3990,8 @@ def hires_image(image_id: int, r: HiresReq):
     if created:
         SCH.broadcast({"type": "state"})
     return ok(tasks=created, existing=existing, batch=target_batch, seed=seed,
-              size=[plan["outW"], plan["outH"]], rounds=plan["rounds"], scale=plan["scale"])
+              size=[plan["outW"], plan["outH"]], rounds=plan["rounds"], scale=plan["scale"],
+              safe=bool(safe), sample=meta["sample"])
 
 
 @app.post("/api/images/refine-favorites")

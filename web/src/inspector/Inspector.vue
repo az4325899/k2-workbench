@@ -209,7 +209,23 @@ const RATIOS = [
   { v: '16:9', w: 1920, h: 1080 },
   { v: '9:16', w: 1080, h: 1920 },
 ]
+/** 分辨率档位按长边定义，与批量导入的 2K/3K/4K 口径一致（1K 1024 / 2K 2560 / 3K 3072 / 4K 3840） */
+const RES_TIERS = [
+  { label: '1K', edge: 1024 },
+  { label: '2K', edge: 2560 },
+  { label: '3K', edge: 3072 },
+  { label: '4K', edge: 3840 },
+] as const
 const r8 = (n: number) => Math.max(8, Math.round(n / 8) * 8)
+/** 按当前比例与长边档位计算默认宽高，8px 对齐并限制在 4096 内 */
+function sizeAtEdge(ratio: string, edge: number): { w: number; h: number } {
+  const parts = String(ratio || '2:3').replace('×', ':').replace('x', ':').replace('：', ':').split(':').map(Number)
+  const a = Number.isFinite(parts[0]) && parts[0] > 0 ? parts[0] : 2
+  const b = Number.isFinite(parts[1]) && parts[1] > 0 ? parts[1] : 3
+  const scale = edge / Math.max(a, b)
+  const clamp = (v: number) => Math.max(64, Math.min(4096, r8(v)))
+  return { w: clamp(a * scale), h: clamp(b * scale) }
+}
 const ratioNow = computed(() => String(eff('ratio') || '2:3'))
 const outW = computed(() => Number(eff('outW') || 0))
 const outH = computed(() => Number(eff('outH') || 0))
@@ -287,6 +303,18 @@ const plan = computed(() => {
 
 const sizeW = computed(() => outW.value >= 64 ? outW.value : plan.value.stageW)
 const sizeH = computed(() => outH.value >= 64 ? outH.value : plan.value.stageH)
+/** 界面按实际宽高识别比例，兼容手填与历史快照，不再只认默认档位的精确尺寸 */
+const displayRatio = computed(() => ratioLabel(sizeW.value, sizeH.value, ratioNow.value))
+const tierDims = (edge: number) => sizeAtEdge(displayRatio.value, edge)
+/** 当前宽高正好等于某档默认分辨率时高亮；手填其他尺寸则四档均不高亮 */
+const activeTier = computed(() => {
+  if (!(outW.value >= 64 && outH.value >= 64)) return null
+  const w = r8(outW.value), h = r8(outH.value)
+  return RES_TIERS.find(t => {
+    const d = sizeAtEdge(displayRatio.value, t.edge)
+    return d.w === w && d.h === h
+  }) || null
+})
 const sizeSaving = ref(false)
 function submitShortcut(e: KeyboardEvent) {
   if (S.ws !== 'work' || e.key !== 'Enter' || (!e.ctrlKey && !e.metaKey) || e.altKey || e.repeat || e.isComposing || e.defaultPrevented) return
@@ -334,8 +362,19 @@ async function saveOutputSize(patch: OutputSizePatch) {
 
 async function pickRatio(o: { v: string; w: number; h: number }) {
   const context = sizeContext.value
-  if (await saveOutputSize({ outW: o.w, outH: o.h, ratio: o.v }) && ratioLocked.value && context === sizeContext.value) {
-    lockedRatio.value = o.w / o.h
+  // 已选分辨率档位时，切比例沿用该档位按新比例换算；否则保持原来的默认尺寸
+  const d = activeTier.value ? sizeAtEdge(o.v, activeTier.value.edge) : { w: o.w, h: o.h }
+  if (await saveOutputSize({ outW: d.w, outH: d.h, ratio: o.v }) && ratioLocked.value && context === sizeContext.value) {
+    lockedRatio.value = d.w / d.h
+  }
+}
+async function pickTier(t: { label: string; edge: number }) {
+  if (sizeSaving.value || !S.scopeData) return
+  const context = sizeContext.value
+  const d = sizeAtEdge(displayRatio.value, t.edge)
+  if (await saveOutputSize({ outW: d.w, outH: d.h, ratio: ratioLabel(d.w, d.h, displayRatio.value) })
+      && ratioLocked.value && context === sizeContext.value) {
+    lockedRatio.value = d.w / d.h
   }
 }
 const RATIO_PRESETS: [string, number][] = [
@@ -723,8 +762,22 @@ const passFlow = computed(() => {
       </div>
       <div class="pad">
         <div class="ratios">
-          <button v-for="o in RATIOS" :key="o.v" :aria-pressed="outW === o.w && outH === o.h"
+          <button v-for="o in RATIOS" :key="o.v" :aria-pressed="displayRatio === o.v"
                   :disabled="sizeSaving || !S.scopeData" @click="pickRatio(o)">{{ o.v }}</button>
+        </div>
+        <div class="tiercap">
+          <span>分辨率档位</span>
+          <span class="mono">长边 1024 / 2560 / 3072 / 3840</span>
+        </div>
+        <div class="tiers" role="group" aria-label="分辨率档位">
+          <button v-for="t in RES_TIERS" :key="t.edge" type="button" class="tier"
+                  :aria-pressed="activeTier?.edge === t.edge"
+                  :disabled="sizeSaving || !S.scopeData"
+                  :title="`${t.label} · 长边 ${t.edge}px → ${tierDims(t.edge).w}×${tierDims(t.edge).h}（按 ${displayRatio} 比例）`"
+                  @click="pickTier(t)">
+            <b>{{ t.label }}</b>
+            <small class="mono">{{ tierDims(t.edge).w }}×{{ tierDims(t.edge).h }}</small>
+          </button>
         </div>
         <div class="whrow">
           <label>宽<input type="number" :value="sizeW" min="64" max="4096" step="8"
@@ -923,6 +976,19 @@ section .grp{padding:var(--sp3) var(--studio-gutter) var(--sp1);border-top:0;min
   color:var(--text-secondary)}
 .ratios button:hover{background:var(--bg-hover)}
 .ratios button[aria-pressed=true]{background:var(--bg-selected);color:var(--text-primary);border-color:var(--border-selected)}
+.tiercap{display:flex;align-items:baseline;justify-content:space-between;gap:var(--sp2);margin-top:var(--sp2);
+  font-size:var(--fs-hint);color:var(--text-group);line-height:1.3}
+.tiercap span:last-child{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tiers{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--sp1);margin-top:4px}
+.tiers .tier{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;min-width:0;
+  height:calc(44px * var(--ui-scale));padding:2px 3px;line-height:1.15;background:var(--bg-input);
+  color:var(--text-secondary);box-shadow:none}
+.tiers .tier b{font-size:var(--fs-card);font-weight:600;color:var(--text-primary);line-height:1.15}
+.tiers .tier small{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  font-size:var(--fs-10-5);font-weight:400;letter-spacing:-.02em;color:var(--text-secondary)}
+.tiers .tier:hover{background:var(--bg-hover)}
+.tiers .tier[aria-pressed=true]{background:var(--bg-selected);border-color:var(--border-selected)}
+.tiers .tier[aria-pressed=true] small{color:var(--text-secondary)}
 .whrow{display:flex;align-items:center;gap:var(--sp2);margin-top:var(--sp2)}
 .whrow label{flex:1;min-width:0;display:flex;align-items:center;gap:var(--sp1);font-size:var(--fs-12);white-space:nowrap}
 .whrow input{flex:1;min-width:0;height:var(--studio-control);font-size:var(--fs-value);text-align:right}

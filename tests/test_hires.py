@@ -93,6 +93,7 @@ def test_hires_workflow_latent_and_pixel():
     assert ks["positive"] == ["4", 0] and ks["negative"] == ["5", 0]
     up = next(n for n in graph.values() if n["class_type"] == "LatentUpscale")["inputs"]
     assert (up["width"], up["height"]) == (2592, 1456) and up["crop"] == "disabled"
+    assert up["upscale_method"] == "bislerp"
     # 原模型/LoRA/VAE 链保留，不重建提示词
     assert "1" in graph and "2" in graph and "3" in graph and graph["4"]["class_type"] == "CLIPTextEncode"
 

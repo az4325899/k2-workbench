@@ -1,6 +1,6 @@
 import { computed, reactive } from 'vue'
 import { api, ApiError, type Batch, type ImageRow, type ReviewArchive, type ReviewFolder, type ReviewMark, type ScopeView, type Settings, type Stat, type Task } from '../api'
-import { expectPrompt } from './useProgress'
+import { expectPrompt, P } from './useProgress'
 
 const LAST_WS = localStorage.getItem('ks_lastWs')
 const WS_LIST = ['work', 'gallery', 'hires', 'repaint', 'lora', 'library', 'matrix', 'queue']
@@ -74,7 +74,12 @@ export const queueSummary = computed(() => {
   const running = counts ? n('running') + n('submitted') + n('saving') + n('submitting') : stat.running || 0
   const issues = n('save_failed') + n('recovery_required') + n('draft')
   const total = done + fail + pending + running + issues
-  const percent = total ? Math.min(pending + running + issues ? 99 : 100, Math.round((done + fail) * 100 / total)) : 0
+  // 单个任务运行期间完成数一直是 0：把当前 ComfyUI 的采样 step 比例算进进度，避免 3 分钟卡在 0%
+  const liveStep = running && stat.prompt_id && P.pid === stat.prompt_id && P.total > 0
+    ? Math.min(1, Math.max(0, P.step / P.total)) : 0
+  const percent = total
+    ? Math.min(pending + running + issues ? 99 : 100, Math.round((done + fail + liveStep) * 100 / total))
+    : 0
   return { id, done, fail, pending, running, issues, total, percent }
 })
 
