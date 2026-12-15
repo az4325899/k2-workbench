@@ -107,7 +107,7 @@ def test_import_expands_each_prompt_per_lora_preset(env, monkeypatch):
     assert not db.q("SELECT id FROM tasks WHERE batch_id=?", (bid,))
     assert client.post("/api/import", json=body).json()["added"] == 60
     db.set_settings({"loraPresets": []})
-    assert core.freeze_batch(bid)["frozen"] == 60
+    assert core.freeze_batch(bid) == {"frozen": 0, "skipped": 60}
     tasks = db.q("SELECT * FROM tasks WHERE batch_id=? ORDER BY idx", (bid,))
     for i in range(0, 60, 3):
         trio = tasks[i:i + 3]
@@ -150,10 +150,11 @@ def test_import_returns_ids_and_can_start(env, monkeypatch):
     assert len(db.q("SELECT id FROM tasks WHERE batch_id=?", (bid,))) == 2
 
 
-def test_import_compares_weighted_members_not_names(env):
+def test_import_compares_weighted_members_not_names(env, monkeypatch):
     client, db, bid = env
     a = {"name": "a.safetensors", "weight": .5, "clipWeight": 0}
     b = {"name": "b.safetensors", "weight": .7, "clipWeight": -.2}
+    monkeypatch.setattr(core, "lora_lib", lambda: [a["name"], b["name"]])
     groups = [{"id": i, "name": str(i), "items": items} for i, items in enumerate(
         ([a, b], [a, b], [b, a], [a, {**b, 'clipWeight': 0}]), 1)]
     db.set_settings({"loraPresets": groups})

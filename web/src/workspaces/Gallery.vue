@@ -7,7 +7,7 @@ import Seg from '../components/Seg.vue'
 import Viewer from './Viewer.vue'
 import InspectorDetail from '../inspector/InspectorDetail.vue'
 import ProjectPanel from './ProjectPanel.vue'
-import { S, say, sayAction, sayReview, revealWork, openBatchTasks, boot } from '../stores/useApp'
+import { S, say, sayAction, sayReview, revealWork, openBatchTasks, boot, openHires } from '../stores/useApp'
 import { api, ApiError, type ImageRow, type ReviewFolder, type ReviewMark } from '../api'
 import { useDialogFocus } from '../stores/useDialog'
 
@@ -18,19 +18,20 @@ const LS = (k: string) => 'ks_g_' + k
 const saved = (() => { try { return JSON.parse(localStorage.getItem(LS('filters')) || '{}') } catch { return {} } })()
 const requestedBatch = S.galleryBatch
 S.galleryBatch = null
-const emptyFilters = { q: '', unet: '', rating: 0, fav: false, ratio: '', days: 0 }
-const reviewFilters = [{ v: 'all', t: 'All' },
+const emptyFilters = { q: '', unet: '', rating: 0, minRating: 0, fav: false, ratio: '', days: 0 }
+const reviewFilters = [{ v: 'all', t: '全部' }, { v: '4+', t: '4星及以上' },
   ...Array.from({ length: 5 }, (_, i) => ({ v: String(i + 1), t: `${i + 1}星` })), { v: 'fav', t: '喜欢' }]
 // 常规入口恢复画廊的筛选。从工作台进入时先显示目标批次的全部作品。
 const savedBatch = saved.picked === true && saved.batch != null ? Number(saved.batch) : 0
 const f = reactive(requestedBatch === null ? {
   q: saved.q || '', unet: saved.unet || '', batch: savedBatch,
   rating: !saved.fav && [1, 2, 3, 4, 5].includes(Number(saved.rating)) ? Number(saved.rating) : 0,
+  minRating: !saved.fav && !saved.rating && saved.minRating === 4 ? 4 : 0,
   fav: !!saved.fav, ratio: saved.ratio || '', days: Number(saved.days || 0),
 } : { ...emptyFilters, batch: requestedBatch })
 const reviewFilter = computed({
-  get: () => f.fav ? 'fav' : f.rating ? String(f.rating) : 'all',
-  set: value => { f.fav = value === 'fav'; f.rating = Number(value) || 0 },
+  get: () => f.fav ? 'fav' : f.minRating ? '4+' : f.rating ? String(f.rating) : 'all',
+  set: value => { f.fav = value === 'fav'; f.rating = Number(value) || 0; f.minRating = value === '4+' ? 4 : 0 },
 })
 const layout = ref<Layout>((localStorage.getItem(LS('layout')) as Layout) || 'auto')
 const cardW = ref(Math.min(460, Math.max(140, Number(localStorage.getItem(LS('cardW')) || 220))))
@@ -48,7 +49,7 @@ const detailW = ref(savedDetailW ? Math.min(560, Math.max(280, savedDetailW)) : 
 
 watch(f, () => {
   localStorage.setItem(LS('filters'), JSON.stringify({ ...f, picked: true }))
-})
+}, { immediate: requestedBatch !== null })
 watch([layout, cardW, gap, crop, sort, colsFixed], () => {
   localStorage.setItem(LS('layout'), layout.value)
   localStorage.setItem(LS('cardW'), String(cardW.value))
@@ -165,7 +166,7 @@ function query(offset: number) {
   const d = f.days ? Math.max(0, Math.floor(Date.now() / 1000) - f.days * 86400) : 0
   return {
     ...(f.q ? { q: f.q } : {}), ...(f.unet ? { unet: f.unet } : {}),
-    ...(f.rating ? { exact_rating: f.rating } : {}), ...(f.fav ? { fav: 1 } : {}),
+    ...(f.rating ? { exact_rating: f.rating } : f.minRating ? { rating: f.minRating } : {}), ...(f.fav ? { fav: 1 } : {}),
     ...(f.ratio ? { ratio: f.ratio } : {}), ...(d ? { date_from: d } : {}),
     ...(sort.value ? { sort: sort.value } : {}),
     scope: f.batch ? 'batch' : 'all', compact: 2, limit: PAGE, offset,
@@ -239,6 +240,8 @@ async function refreshLoaded() {
       fresh.push(...next.items)
     } while (result.has_more && result.items.length && fresh.length < wanted)
     const currentId = rows.value[focus.value]?.id ?? locateId.value
+    const visible = new Set(fresh.map(row => row.id))
+    for (const id of sel) if (!visible.has(id) && id !== located.value?.id) sel.delete(id)
     pageRows.value = fresh
     total.value = result.total
     offset = fresh.length
@@ -367,6 +370,7 @@ function applyReview(image: ReviewMark) {
   const current = pageRows.value.find(x => x.id === image.id)
   if (current) Object.assign(current, image)
   if (located.value?.id === image.id) Object.assign(located.value, image)
+  if (reviewFolder.value) void pollTotal()
 }
 async function updateRating(im: ImageRow, patch: { rating?: number; fav?: boolean }, success: string, error: string) {
   if (updating.has(im.id)) return
@@ -409,6 +413,7 @@ async function bulkReview(patch: { rating?: number; fav?: boolean }, message: (c
       if (patch.fav !== undefined) image.fav = Number(patch.fav)
     }
     if (ids.has(S.detailId) && detailVisible.value) detailVersion.value++
+    if (reviewFolder.value) void pollTotal()
     sayReview(message(count), archive)
   } catch (e: any) { say('更新作品标记失败：' + e.message) }
   finally { ids.forEach(id => updating.delete(id)) }
@@ -485,30 +490,41 @@ const refineError = ref('')
 const refineBatches = computed(() => S.batches.filter(batch => !batch.archived))
 const selectedFavorites = computed(() => rows.value.filter(im => im.fav && sel.has(im.id)).map(im => im.id))
 
-async function askRefine(allFavorites = false) {
+// 按当前筛选和排序跨页读取。列表变化时避免拿不完整的集合提交。
+async function filteredIds() {
   if (selectingFavorites.value) return
-  let ids = selectedFavorites.value
-  if (allFavorites) {
-    selectingFavorites.value = true
-    const request = revision
-    const batch = f.batch
-    const filters = { ...query(0), fav: 1, limit: 200 }
-    const favorites = new Set<number>()
-    try {
-      let offset = 0
-      while (request === revision) {
-        const page = await api.images(batch, { ...filters, offset })
-        if (request !== revision) return
-        for (const item of page.items) favorites.add(item.id)
-        if (!page.items.length || !page.has_more) break
-        offset += page.items.length
-      }
+  selectingFavorites.value = true
+  const request = revision
+  const batch = f.batch
+  const filters = { ...query(0), limit: 200 }
+  const ids = new Set<number>()
+  try {
+    const count = total.value
+    let offset = 0
+    while (request === revision) {
+      const page = await api.images(batch, { ...filters, offset }, pageRequest.signal)
       if (request !== revision) return
-      ids = [...favorites]
-    } catch (error) {
-      return say('读取收藏失败：' + (error as Error).message)
-    } finally { selectingFavorites.value = false }
-  }
+      if (page.total !== count) { void pollTotal(); break }
+      for (const item of page.items) ids.add(item.id)
+      if (!page.items.length || !page.has_more) break
+      offset += page.items.length
+    }
+    if (ids.size !== count) { say('筛选结果已变化，请刷新后重试'); return }
+    return [...ids]
+  } catch (error) {
+    if (request === revision) say('读取筛选结果失败：' + (error as Error).message)
+  } finally { selectingFavorites.value = false }
+}
+async function sendFiltered() {
+  const ids = await filteredIds()
+  if (ids) openHires(ids)
+}
+function sendSelected() {
+  openHires(rows.value.filter(row => sel.has(row.id)).map(row => row.id))
+}
+async function askRefine(allFavorites = false) {
+  const ids = allFavorites ? await filteredIds() : selectedFavorites.value
+  if (!ids) return
   if (!ids.length) return say('没有选中的收藏作品')
   const batch = [f.batch, S.batch].find(id => refineBatches.value.some(b => b.id === id)) || refineBatches.value[0]?.id || 0
   if (!batch) return say('请先创建一个可用的目标批次')
@@ -565,7 +581,7 @@ async function doRegenBatch() {
     const r = await api.regenBatch(ids, targetBatch.value, n, bx.seedMode, bx.jitter)
     regenBox.value = null
     const sk = r.skipped || []
-    const tail = sk.length ? `；${sk.length} 张无参数快照已跳过（${sk.slice(0, 2).map(x => '#' + x.id).join('、')}${sk.length > 2 ? ' 等' : ''}）` : ''
+    const tail = sk.length ? `，已跳过 ${sk.length} 张 · #${sk[0]?.id} ${sk[0]?.reason || '无法重放'}` : ''
     sayAction(`已为 ${ids.length - sk.length} 张新建 ${r.count} 个待生成任务（未开始）${tail}`, '去任务中心', () => { S.ws = 'queue' })
   } catch (e: any) {
     say('批量再生成失败：' + e.message)
@@ -596,9 +612,11 @@ function askDelete(ids: number[]) {
   if (!ids.length) return say('先选择作品')
   delBox.value = { ids: [...ids], batch: f.batch, mode: 'trash' }
 }
+const deleting = ref(false)
 async function doDelete() {
   const d = delBox.value
-  if (!d) return
+  if (!d || deleting.value) return
+  deleting.value = true
   try {
     const r = await api.deleteImages(d.ids, d.mode, d.batch)
     delBox.value = null
@@ -607,16 +625,38 @@ async function doDelete() {
     if (S.detailId && d.ids.includes(S.detailId)) S.detailId = 0
     const label = d.mode === 'trash' ? `已移入回收站 ${r.trashed} 张`
       : d.mode === 'record' ? `已删除记录 ${r.deleted} 张（文件保留）` : `已永久删除 ${r.purged} 张`
-    say(r.failed.length ? `${label}，${r.failed.length} 个失败` : label)
+    const note = r.failed.length ? `${label}，${r.failed.length} 个失败 · ${r.failed[0]?.error}` : label
+    notifyDeleted(note, r.trashIds)
     await load(true)
   } catch (e: any) { say('删除失败：' + e.message) }
+  finally { deleting.value = false }
 }
-async function restoreLast() {
-  const t = await api.trashList()
-  if (!t.items.length) return say('回收站为空')
-  const r = await api.restoreImages([t.items[0].id])
-  say(`已恢复 ${r.restored} 张`)
-  await load(true)
+const restoring = ref(false)
+function notifyDeleted(note: string, ids?: number[]) {
+  if (ids?.length) sayAction(note, '撤销', () => void restoreLast(ids))
+  else say(note)
+}
+async function restoreLast(ids?: number[]) {
+  if (restoring.value) return
+  restoring.value = true
+  try {
+    if (!ids) {
+      const latest = (await api.trashList()).items[0]
+      if (!latest) return say('回收站为空')
+      ids = latest.group_ids?.length ? latest.group_ids : [latest.id]
+      const when = new Date(latest.deleted_at * 1000).toLocaleString('zh-CN')
+      if (!window.confirm(`恢复全部批次中最近一次移入回收站的 ${ids.length} 张作品？\n${when} · 包含作品 #${latest.image_id}`)) return
+    }
+    const r = await api.restoreImages(ids)
+    let msg = `已恢复 ${r.restored} 张`
+    if (r.renamed) msg += ` · ${r.renamed} 张因重名另存`
+    if (r.failed.length) {
+      const failed = r.failed.map(x => x.trash)
+      sayAction(`${msg} · ${failed.length} 张失败，${r.failed[0]?.error}`, '重试', () => void restoreLast(failed))
+    } else say(msg)
+    if (r.restored && !pageRequest.signal.aborted) await load(true)
+  } catch (e: any) { say('恢复失败：' + e.message) }
+  finally { restoring.value = false }
 }
 
 /* ---------------- 详情 / 看图 ---------------- */
@@ -628,7 +668,8 @@ function onCardDoubleClick(im: ImageRow, e: MouseEvent) {
   if (!e.shiftKey && !e.ctrlKey && !e.metaKey) openViewer(im)
 }
 function closeViewer() { viewerIdx.value = -1 }
-function onViewerDeleted(id: number) {
+function onViewerDeleted(id: number, trashIds: number[] = []) {
+  if (trashIds.length) notifyDeleted(`作品 #${id} 已移入回收站`, trashIds)
   if (pageRows.value.some(image => image.id === id)) {
     pageRows.value = pageRows.value.filter(image => image.id !== id)
     offset = Math.max(0, offset - 1)
@@ -663,12 +704,18 @@ function addDetailWidth(e: PointerEvent) {
 /* ---------------- 右键菜单 ---------------- */
 const ctx = ref<{ x: number; y: number; im: ImageRow } | null>(null)
 const sample = ref<{ id: number; assets: any[]; ids: number[]; cover: boolean } | null>(null)
-function openCtx(im: ImageRow, e: MouseEvent) {
+const menuEl = ref<HTMLElement>()
+async function openCtx(im: ImageRow, e: MouseEvent) {
   e.preventDefault()
   focus.value = Math.max(0, rows.value.findIndex(x => x.id === im.id))
   S.detailId = im.id
   lastPick.value = im.id
-  ctx.value = { x: Math.min(e.clientX, window.innerWidth - 190), y: Math.min(e.clientY, window.innerHeight - 260), im }
+  ctx.value = { x: e.clientX, y: e.clientY, im }
+  await nextTick()
+  if (!ctx.value || !menuEl.value) return
+  const rect = menuEl.value.getBoundingClientRect()
+  ctx.value.x = Math.max(6, Math.min(e.clientX, window.innerWidth - rect.width - 6))
+  ctx.value.y = Math.max(6, Math.min(e.clientY, window.innerHeight - rect.height - 6))
 }
 function sendRepaint(im: ImageRow) {
   ctx.value = null
@@ -692,7 +739,7 @@ function copyTaskId(im: ImageRow) {
   navigator.clipboard.writeText(String(im.task_id)).then(() => say('已复制任务号 ' + im.task_id)).catch(() => {})
   ctx.value = null
 }
-const reviewFolder = computed<ReviewFolder | undefined>(() => f.rating ? 'rating' : f.fav ? 'fav' : undefined)
+const reviewFolder = computed<ReviewFolder | undefined>(() => f.rating || f.minRating ? 'rating' : f.fav ? 'fav' : undefined)
 async function openFile(im: ImageRow, original = false) {
   ctx.value = null
   try { await revealWork(im, original ? undefined : reviewFolder.value) }
@@ -927,12 +974,12 @@ onUnmounted(() => {
 function clearFilters() {
   Object.assign(f, emptyFilters)
 }
-const activeFilters = computed(() => [f.q, f.unet, f.rating, f.fav, f.ratio, f.days].filter(Boolean).length)
+const activeFilters = computed(() => [f.q, f.unet, f.rating, f.minRating, f.fav, f.ratio, f.days].filter(Boolean).length)
 const shortName = (v: string) => (v || '').replace(/\.(safetensors|gguf|ckpt)$/i, '')
 /** 卡片角标：让精修/重绘出来的作品在网格里能一眼分辨 */
-const ORIGIN_LBL: Record<string, string> = { refine: '精修', regen: '重绘' }
+const ORIGIN_LBL: Record<string, string> = { refine: '精修', regen: '重绘', hires: '二采', inpaint: '局部重绘' }
 const ratioOpts = computed(() => {
-  const order = ['2:3', '3:4', '4:5', '1:1', '16:9', '9:16']
+  const order = ['3:2', '4:3', '2:3', '3:4', '4:5', '1:1', '16:9', '9:16']
   const list = facets.value.ratios.length
     ? facets.value.ratios.map(r => ({ v: r.v, n: r.n }))
     : order.map(v => ({ v, n: 0 }))
@@ -961,6 +1008,8 @@ const ratioOpts = computed(() => {
       </label>
       <button class="ghost" :aria-expanded="layoutOpen" @click="layoutOpen = !layoutOpen"><Icon n="grid" :s="14"/>布局设置</button>
       <div class="grow"></div>
+      <button v-if="reviewFolder" :disabled="loading || selectingFavorites || !total"
+              title="包括尚未滚动加载的筛选结果，先预览再提交" @click="sendFiltered">筛选结果送去二采 ({{ total }})</button>
       <span class="mono dim">已加载 {{ pageRows.length }} / {{ total }} 张</span>
       <select v-model="sort" aria-label="排序" class="sorts">
         <option value="">最新优先</option>
@@ -968,6 +1017,7 @@ const ratioOpts = computed(() => {
         <option value="rating">星级优先</option>
         <option value="fav">收藏优先</option>
       </select>
+      <button class="ghost" :disabled="restoring" title="恢复最近一次移入回收站的整组作品" @click="restoreLast()">撤销删除</button>
       <button class="ghost" :class="{ on: detailVisible }" title="详情面板" @click="toggleDetail">
         <Icon n="list" :s="14" /> 详情
       </button>
@@ -1030,6 +1080,7 @@ const ratioOpts = computed(() => {
       <button class="ghost tiny" :class="{ on: selRating === 0 }" title="清除星级" @click="bulkRate(0)">☆0</button>
       <button class="ghost tiny" :class="{ on: selFavAll }" title="收藏选中" @click="bulkFav">♥</button>
       <span class="sepv"></span>
+      <button class="tiny" @click="sendSelected">送去二采</button>
       <button v-if="selectedFavorites.length" class="tiny" @click="askRefine()">精修选中收藏 ({{ selectedFavorites.length }})</button>
       <button class="tiny" @click="exportSel">导出原图</button>
       <button class="tiny" title="用选中作品的快照批量新建待生成任务（每张多个变体）" @click="askRegen">批量再生成</button>
@@ -1040,7 +1091,6 @@ const ratioOpts = computed(() => {
               @click="saveSelLoraGroup">LoRA 存为组</button>
       <span class="sepv"></span>
       <button class="tiny danger" title="移入回收站（可恢复）" @click="askDelete([...sel])">移入回收站</button>
-      <button class="tiny ghost" title="恢复最近一次删除" @click="restoreLast">撤销删除</button>
       <button class="tiny ghost" @click="clearSelection">取消选择</button>
     </div>
 
@@ -1136,15 +1186,16 @@ const ratioOpts = computed(() => {
 
       <aside v-if="detailVisible && S.detailId" class="gdetail" :style="{ width: detailW + 'px' }" @pointerdown.self>
         <div class="dresizer" title="拖动调整详情宽度" @pointerdown="addDetailWidth"></div>
-        <InspectorDetail :key="`${S.detailId}:${detailVersion}`" embedded :review-folder="reviewFolder" @review="applyReview" />
+        <InspectorDetail :key="`${S.detailId}:${detailVersion}`" embedded :review-folder="reviewFolder" @review="applyReview" @locate="locateWork" />
       </aside>
       </div>
     </div>
 
-    <div v-if="ctx" class="ctxmenu" :style="{ left: ctx.x + 'px', top: ctx.y + 'px' }" @click.stop>
+    <div v-if="ctx" ref="menuEl" class="ctxmenu" :style="{ left: ctx.x + 'px', top: ctx.y + 'px' }" @click.stop>
       <button @click="copyTaskId(ctx.im)">复制任务号</button>
       <button @click="openFile(ctx.im)">打开文件位置</button>
       <button v-if="reviewFolder" @click="openFile(ctx.im, true)">打开原图位置</button>
+      <button @click="openHires([ctx.im.id]); ctx = null">送去二采</button>
       <button @click="sendRepaint(ctx.im)">送去图片重绘</button>
       <button @click="chooseSample(ctx.im)">设为 LoRA 样图…</button>
       <button @click="clearSelection(); sel.add(ctx.im.id); reuseOpen = true; ctx = null">复用配置…</button>
@@ -1304,7 +1355,7 @@ const ratioOpts = computed(() => {
         <p class="warn">不删除生成任务与执行记录；文件被其他作品引用时不会误删。</p>
         <div class="acts">
           <button class="ghost" @click="delBox = null">取消</button>
-          <button class="primary" @click="doDelete">确认删除</button>
+          <button class="primary" @click="doDelete" :disabled="deleting">确认删除</button>
         </div>
       </div>
     </div>
@@ -1314,6 +1365,7 @@ const ratioOpts = computed(() => {
             :more-error="moreError" :load-next-page="loadViewerPage" @close="closeViewer" @deleted="onViewerDeleted"
             @rate="rate" @fav="fav">
       <template #review="{ image }">
+        <button class="ghost" @click="openHires([image.id])">送去二采</button>
         <button class="ghost reuse-current" :disabled="reuseBusy || !S.batch" :title="`将作品 #${image.id} 的提示词和参数应用到当前生成批次`" @click="reuse(['prompt','loras','params'], 'none', image.id)">复用此图</button>
         <div class="viewer-review" role="group" aria-label="收藏与评分">
           <button type="button" class="ghost" :class="{ marked: image.fav }" :disabled="updating.has(image.id)"
@@ -1369,7 +1421,7 @@ const ratioOpts = computed(() => {
 .gfilter input,.gfilter select{height:26px;font-size:var(--fs-11-5);min-width:0}
 .w180{width:180px}.w160{width:160px}.w120{width:120px}.w100{width:100px}.wcols{width:96px}
 .review-filter{flex:none}
-.review-filter :deep(button){white-space:nowrap;height:22px}
+.gal .review-filter :deep(button){flex:0 0 auto;white-space:nowrap;height:24px;padding-inline:7px}
 .vf{width:1px;height:14px;background:var(--border-default);flex:0 0 auto}
 .chipbtn{padding:2px 8px;height:26px;background:var(--bg-elevated);border:1px solid var(--border-default);
   border-radius:var(--r-sm);color:var(--text-secondary);font-size:var(--fs-11-5)}
@@ -1451,7 +1503,7 @@ const ratioOpts = computed(() => {
 .dresizer{position:absolute;left:-3px;top:0;bottom:0;width:6px;cursor:col-resize;z-index:3}
 .dresizer:hover{background:rgba(210,245,120,.16)}
 
-.ctxmenu{position:fixed;z-index:95;background:var(--bg-elevated);border:1px solid var(--border-default);
+.ctxmenu{position:fixed;max-height:calc(100vh - 12px);overflow-y:auto;z-index:95;background:var(--bg-elevated);border:1px solid var(--border-default);
   border-radius:var(--r-md);padding:4px;min-width:170px;box-shadow:0 16px 40px #000b}
 .ctxmenu button{display:block;width:100%;text-align:left;padding:5px 9px;font-size:var(--fs-12);background:transparent;
   border:0;box-shadow:none;border-radius:3px}

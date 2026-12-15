@@ -20,7 +20,7 @@ export type Task = {
 }
 export type ImageSummary = {
   unet?: string; steps?: number; cfg?: number; sampler?: string; scheduler?: string
-  upMode?: string; up?: number; loras?: number
+  upMode?: string; up?: number; loras?: number; operation?: 'hires' | 'inpaint' | 'refine'
 }
 export type ImageRow = {
   id: number; task_id: number; name: string; path: string; thumb: string
@@ -177,9 +177,11 @@ export const api = {
         ...(opts.negDisabled ? { negDisabled: true } : {}),
       })),
   deleteImages: (ids: number[], mode: 'trash' | 'record' | 'purge' = 'trash', batch = 0) =>
-    j<{ deleted: number; trashed: number; purged: number; failed: any[] }>('/api/image/delete', { ids, mode, batch }),
-  restoreImages: (ids: number[]) => j<{ restored: number; failed: any[] }>('/api/image/restore', { ids }),
-  trashList: () => j<{ items: any[] }>('/api/trash'),
+    j<{ deleted: number; trashed: number; purged: number; failed: { id: number; error: string }[]; trashIds: number[] }>('/api/image/delete', { ids, mode, batch }),
+  restoreImages: (ids: number[]) => j<{
+    restored: number; restoredIds: number[]; renamed: number; failed: { trash: number; error: string }[]
+  }>('/api/image/restore', { ids }),
+  trashList: () => j<{ items: { id: number; group_ids?: number[]; image_id: number; deleted_at: number }[] }>('/api/trash'),
   // ---------------- 模型资源中心（Civitai）
   civSearch: (f: Record<string, any>) => {
     const qs = Object.entries(f).filter(([, v]) => v !== '' && v !== undefined && v !== null)
@@ -265,6 +267,11 @@ export const api = {
       '/api/image/reuse', { id, scope, batch, parts }),
   summary: (batch: number) =>
     j<{ counts: Record<string, number>; total: number; issues: Task[] }>(`/api/stats/summary?batch=${batch}`),
+  hiresPlan: (payload: {
+    width: number; height: number; scale: number; rounds: number; mode: string; large: string; upMax?: number
+  }, signal?: AbortSignal) => j<{
+    size: [number, number]; sample: [number, number]; safe: boolean; targets: { w: number; h: number }[]
+  }>('/api/images/hires-plan', payload, signal),
   hires: (imageId: number, payload: {
     scale?: number; rounds?: number; denoise?: number; denoise2?: number | null
     steps?: number | null; cfg?: number | null; sampler?: string | null; scheduler?: string | null

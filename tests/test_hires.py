@@ -142,7 +142,7 @@ def test_hires_endpoint_creates_task(env):
     # 改倍率会生成新任务
     other = client.post(f"/api/images/{iid}/hires",
                         json={"scale": 1.5, "rounds": 1, "denoise": 0.4, "seedMode": "new"})
-    assert other.status_code == 200 and other.json()["size"] in ([2880, 1616], [2880, 1624])
+    assert other.status_code == 200 and other.json()["size"] == [2880, 1616]
 
 
 def test_hires_endpoint_validation(env):

@@ -35,9 +35,9 @@ def ensure() -> None:
 class PreviewItem(BaseModel):
     prompt: str
     negative: str = ""
-    ratio: str = "2:3"
+    ratio: str = ""
     name: str = ""
-    seed: int = 0
+    seed: int | None = Field(None, ge=0)
     overrides: dict = Field(default_factory=dict)
 
 
@@ -72,20 +72,18 @@ def preview(req: PreviewReq):
 
     lib, nt = _lib_notes()
     rows, snaps, errors = [], [], []
+    base = core.effective_settings(req.batch_id)
+    used = {item.seed for item in req.items if item.seed is not None}
     for i, it in enumerate(req.items):
+        # 三层继承：全局 → 批次 → 本次预览（任务的临时覆盖）
+        eff = {**base, **req.overrides, **it.overrides}
         row = {"idx": i, "prompt": it.prompt.strip(), "neg": it.negative.strip(),
-               "ratio": it.ratio or "2:3", "seed": int(it.seed or 0),
+               "ratio": it.ratio or eff.get("ratio") or "2:3",
+               "seed": it.seed if it.seed is not None else core.random_seed(used),
                "name": (it.name or f"创作 {i + 1}").strip()}
         if not row["prompt"]:
             errors.append({"index": i, "error": "提示词为空"})
             continue
-        # 三层继承：全局 → 批次 → 本次预览（任务的临时覆盖）
-        try:
-            eff = core.effective_settings(req.batch_id)
-        except Exception:
-            eff = dict(core.DEFAULTS)
-        eff.update(req.overrides or {})
-        eff.update(it.overrides or {})
         try:
             snap, cfg_hash = core.freeze_plan(dict(row), eff, lib, nt)
         except ValueError as e:
@@ -153,8 +151,8 @@ def enqueue(req: EnqueueReq):
     src = dict(req.source or {})
     src.setdefault("origin", "manual")
     src.setdefault("preview_token", req.token)
-    idx0 = (core.DB.q("SELECT COALESCE(MAX(idx),-1) m FROM tasks WHERE batch_id=?",
-                      (batch_id,), one=True)["m"] or -1) + 1
+    idx0 = core.DB.q("SELECT COALESCE(MAX(idx),-1)+1 m FROM tasks WHERE batch_id=?",
+                     (batch_id,), one=True)["m"]
     ids = []
     for i, it in enumerate(items):
         row, snap = it["row"], it["snapshot"]
@@ -164,7 +162,7 @@ def enqueue(req: EnqueueReq):
             "INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,seed,status,snapshot,cfg_hash,"
             "w,h,created_at,creation_source) VALUES(?,?,?,?,?,?,?,'pending',?,?,?,?,?,?)",
             (batch_id, idx0 + i, row.get("name") or f"创作 {i + 1}", row.get("prompt"),
-             row.get("neg") or "", row.get("ratio") or "2:3", int(snap.get("seed") or 0),
+             row.get("neg") or "", snap.get("ratio") or row.get("ratio") or "2:3", int(snap.get("seed") or 0),
              json.dumps(snap, ensure_ascii=False), it["cfg_hash"],
              int(snap.get("fw") or 0), int(snap.get("fh") or 0), core.now(),
              json.dumps(src_one, ensure_ascii=False)))

@@ -53,6 +53,7 @@ export const S = reactive({
   matrixSource: null as { batch: number; imageId: number } | null,
   // 从作品画廊右键「送去图片重绘」交给图片重绘工作区选中的作品
   repaintTarget: null as { id: number } | null,
+  hiresTarget: null as { ids: number[] } | null,
   viewScope: 'batch' as 'batch' | 'all' | 'fav',
   caps: { samplers: [] as string[], schedulers: [] as string[], samplers_advanced: [] as string[],
           schedulers_advanced: [] as string[], stale: true, fetched_at: 0 },
@@ -61,6 +62,14 @@ export const S = reactive({
   selTasks: new Set<number>(),
   scopeData: null as ScopeView | null,
 })
+
+/** 仅交给二采页预览，用户明确提交后才新增任务。 */
+export function openHires(ids: number[]) {
+  const selected = [...new Set(ids)].filter(id => Number.isSafeInteger(id) && id > 0)
+  if (!selected.length) return say('请先选择作品')
+  S.hiresTarget = { ids: selected }
+  S.ws = 'hires'
+}
 
 /** 顶栏和底栏跟随实际运行批次，排除已取消的历史任务。 */
 export const queueSummary = computed(() => {

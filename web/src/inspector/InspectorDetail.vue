@@ -2,12 +2,12 @@
 // 作品详情：完整提示词 + 实际参数 + 二次创作动作（只读历史，改动生成新任务）
 import { computed, onMounted, ref, watch } from 'vue'
 import Icon from '../components/Icon.vue'
-import { S, say, sayReview, refresh, revealWork } from '../stores/useApp'
+import { S, say, sayReview, refresh, revealWork, openHires } from '../stores/useApp'
 import { api, type ReviewFolder, type ReviewMark } from '../api'
 import PromptModal from '../components/PromptModal.vue'
 
 const props = defineProps<{ embedded?: boolean; reviewFolder?: ReviewFolder }>()
-const emit = defineEmits<{ review: [image: ReviewMark] }>()
+const emit = defineEmits<{ review: [image: ReviewMark]; locate: [id: number] }>()
 const reviewing = ref(false)
 const savingPreset = ref(false)
 const d = ref<any>(null)
@@ -20,12 +20,14 @@ const newSeed = ref<number | null>(null)
 
 function openPrompt() { showPrompt.value = true }
 function startEditLoras() {
-  draftLoras.value = loras.value.map((l: any) => ({ ...l }))
+  draftLoras.value = loras.value.map((l: any) => ({ ...l, clipWeight: l.clipWeight ?? 0 }))
   editLoras.value = true
 }
 async function regenWithLoras() {
+  if (draftLoras.value.some(l => !Number.isFinite(l.weight) || l.weight < 0 || l.weight > 3 ||
+      !Number.isFinite(l.clipWeight) || l.clipWeight < -1 || l.clipWeight > 3)) return say('模型权重范围 0–3，CLIP 权重范围 −1–3')
   try {
-    const r = await api.regenWith(S.detailId, S.batch, draftLoras.value, newSeed.value ?? undefined)
+    const r = await api.regenWith(S.detailId, S.batch, draftLoras.value, typeof newSeed.value === 'number' ? newSeed.value : undefined)
     say(`已按调整后的 LoRA 创建任务 #${r.task}`)
     editLoras.value = false
     await refresh()
@@ -38,6 +40,9 @@ async function load() {
   const revision = ++request
   const id = S.detailId
   d.value = null
+  lineage.value = []
+  sourceError.value = ''
+  tracing.value = false
   msg.value = ''
   showPrompt.value = editLoras.value = showRaw.value = false
   draftLoras.value = []
@@ -64,6 +69,40 @@ const singlePass = computed(() => {
   const s = pr.value || {}
   return String(s.upMode || '') === 'direct' || Number(s.up || 1) <= 1
 })
+const neg = computed(() => p.value.finalNegative ?? p.value.negative ?? '')
+const lineage = ref<{id: number; label: string}[]>([])
+const tracing = ref(false)
+const sourceError = ref('')
+function locate(id: number) {
+  if (props.embedded) emit('locate', id)
+  else { S.galleryFocus = id; S.ws = 'gallery' }
+}
+async function traceSources() {
+  if (tracing.value) return
+  if (lineage.value.length || sourceError.value) {
+    lineage.value = []
+    sourceError.value = ''
+    return
+  }
+  const revision = request
+  const seen = new Set([S.detailId])
+  let id = Number(d.value?.sourceImageId)
+  tracing.value = true
+  try {
+    while (id && revision === request) {
+      if (seen.has(id)) { sourceError.value = '历史记录存在循环，已停止追溯'; break }
+      if (seen.size > 8) { sourceError.value = '打开上一级作品可以继续追溯'; break }
+      seen.add(id)
+      const source = await api.imageDetail(id)
+      if (revision !== request) return
+      const kind = source.hires ? '二采' : source.inpaint ? '局部重绘' : source.refine ? '精修' : '作品'
+      lineage.value.push({ id, label: `${kind} #${id} · ${source.image.w}×${source.image.h}` })
+      id = Number(source.sourceImageId)
+    }
+  } catch (e: any) {
+    if (revision === request) sourceError.value = `源图 #${id} 暂不可用 · ${e.message}`
+  } finally { if (revision === request) tracing.value = false }
+}
 const star = computed(() => d.value?.image?.rating || 0)
 
 async function copy(text: string, label: string) {
@@ -71,7 +110,9 @@ async function copy(text: string, label: string) {
 }
 function allParams() {
   const x = { ...pr.value, loras: loras.value, seed: d.value?.image?.seed,
-              size: [d.value?.image?.w, d.value?.image?.h] }
+              size: [d.value?.image?.w, d.value?.image?.h], samplingStages: d.value?.samplingStages,
+              sourceImageId: d.value?.sourceImageId, hires: d.value?.hires,
+              inpaint: d.value?.inpaint, refine: d.value?.refine }
   copy(JSON.stringify(x, null, 2), '全部参数')
 }
 /** 完整冻结快照（含实际提交给 ComfyUI 的工作流），按需单张取，不随列表下发 */
@@ -148,26 +189,15 @@ async function savePreset(kind: 'lora' | 'full') {
 function editPromptWith(t0: string) {
   const t = prompt('编辑提示词后生成新任务', t0)
   if (!t) return
-  createFromPrompt(t)
+  createFromPrompt(t).catch(e => say('创建失败：' + e.message))
 }
 async function createFromPrompt(t: string) {
   const r = await api.importText(S.batch, `001 · 二次创作_${S.detailId}\n建议比例：${pr.value.ratio || '2:3'}
 POSITIVE PROMPT
 ${t}
 NEGATIVE PROMPT
-${p.value.negative || ''}`)
-  say(`已创建 ${r.added} 个任务，可在当前批次调整参数后生成`)
-  await refresh()
-}
-async function editPrompt() {
-  const t = prompt('编辑提示词后生成新任务', p.value.final || '')
-  if (!t) return
-  const r = await api.importText(S.batch, `001 · 二次创作_${S.detailId}\n建议比例：${pr.value.ratio || '2:3'}
-POSITIVE PROMPT
-${t}
-NEGATIVE PROMPT
-${p.value.negative || ''}`)
-  say(`已创建 ${r.added} 个任务，可在当前批次调整参数后生成`)
+${neg.value}`)
+  say(`已在当前批次按现有参数创建 ${r.added} 个任务`)
   await refresh()
 }
 </script>
@@ -206,6 +236,12 @@ ${p.value.negative || ''}`)
         </div>
         <div class="prompt mono">{{ p.final || '未记录' }}</div>
 
+        <details class="negative">
+          <summary>反向提示词 · {{ d.samplingStages?.some((s: any) => s.negativeMode === 'text') ? '接入文本' :
+            d.samplingStages?.length && d.samplingStages.every((s: any) => s.negativeMode === 'zero') ? '零条件' : '未确认' }}</summary>
+          <div class="prompt mono">{{ neg || '无' }}</div>
+          <button class="ghost tiny" @click="copy(neg, '反向提示词')">复制反向</button>
+        </details>
         <button class="ghost tiny more" @click="showRaw = !showRaw">{{ showRaw ? '收起组成' : '查看原始提示词与组成' }}</button>
         <div v-if="showRaw" class="compose">
           <div class="row"><span class="k">原始提示词</span>
@@ -213,7 +249,7 @@ ${p.value.negative || ''}`)
           <div class="row"><span class="k">统一前缀</span><div class="v mono">{{ p.prefix || '—' }}</div></div>
           <div class="row"><span class="k">统一后缀</span><div class="v mono">{{ p.suffix || '—' }}</div></div>
           <div class="row"><span class="k">LoRA 触发词</span><div class="v mono">{{ p.trigger || '—' }}</div></div>
-          <div class="row"><span class="k">反向提示词</span>
+          <div class="row"><span class="k">原始反向</span>
             <div class="v mono">{{ p.negative || '—' }}<button class="ghost tiny" @click="copy(p.negative, '反向提示词')">复制</button></div></div>
         </div>
       </section>
@@ -226,17 +262,20 @@ ${p.value.negative || ''}`)
             <span class="mono idx">{{ i + 1 }}</span>
             <span class="nm">{{ S.notes[l.name]?.zh || l.name }}</span>
             <span class="mono w">M {{ l.weight }}</span>
-            <span v-if="l.clipWeight" class="mono w dim">C {{ l.clipWeight }}</span>
+            <span class="mono w dim">C {{ l.clipWeight ?? 0 }}</span>
           </div>
         </div>
         <div v-else class="dim mono">未使用 LoRA</div>
 
         <button v-if="loras.length" class="ghost tiny more" @click="startEditLoras">调整 LoRA 权重后生成</button>
         <div v-if="editLoras" class="ledit">
-          <div v-for="(l, i) in draftLoras" :key="l.name + i" class="lerow">
+          <div v-for="(l, i) in draftLoras" :key="l.name + i" class="lweights">
             <span class="nm">{{ l.name.replace('.safetensors', '') }}</span>
-            <input class="mono w" type="number" min="0" max="3" step="0.01" v-model.number="l.weight" />
-            <input class="mono w" type="number" min="0" max="3" step="0.01" v-model.number="l.clipWeight" title="CLIP 权重" />
+            <label v-for="axis in ['weight','clipWeight']" :key="axis" class="lerow">
+              {{ axis === 'weight' ? '模型' : 'CLIP' }}
+              <input type="range" :min="axis === 'weight' ? 0 : -1" max="3" step="0.01" v-model.number="l[axis]" />
+              <input class="mono w" type="number" :min="axis === 'weight' ? 0 : -1" max="3" step="0.01" v-model.number="l[axis]" />
+            </label>
           </div>
           <div class="lerow">
             <span class="nm">Seed（留空=新随机）</span>
@@ -251,7 +290,18 @@ ${p.value.negative || ''}`)
 
       <!-- 核心参数 -->
       <section>
-        <div class="grp">生成参数</div>
+        <div class="grp">生成参数
+          <span v-if="d.hires">后置二采</span><span v-else-if="d.inpaint">局部重绘</span><span v-else-if="d.refine">精修</span>
+        </div>
+        <div v-if="d.sourceImageId" class="source">
+          <div class="acts">
+            <button @click="locate(d.sourceImageId)">源图 #{{ d.sourceImageId }}</button>
+            <button class="ghost" :disabled="tracing" @click="traceSources">{{ tracing ? '正在读取…' : lineage.length || sourceError ? '收起来源' : '追溯来源' }}</button>
+          </div>
+          <button v-for="(item, i) in lineage" :key="item.id" class="ghost tiny" @click="locate(item.id)">{{ i+1 }} · {{ item.label }}</button>
+          <div v-if="sourceError" class="warn small">{{ sourceError }}</div>
+          <div v-if="d.hires?.sourceParams" class="dim">源图 {{ d.hires.sourceParams.sampler }} / {{ d.hires.sourceParams.scheduler }} · {{ d.hires.sourceParams.steps }} 步 · CFG {{ d.hires.sourceParams.cfg }}</div>
+        </div>
         <div class="grid">
           <span>模型</span><b class="mono">{{ pr.unet || '未记录' }}</b>
           <span>Seed</span><b class="mono">{{ d.image.seed ?? '未记录' }}</b>
@@ -259,12 +309,24 @@ ${p.value.negative || ''}`)
           <span>Steps / CFG</span><b class="mono">{{ pr.steps ?? '—' }} / {{ pr.cfg ?? '—' }}</b>
           <span>denoise</span><b class="mono">{{ pr.denoise ?? '—' }}</b>
           <span>基础尺寸</span><b class="mono">{{ pr.bw ?? '—' }}×{{ pr.bh ?? '—' }} · {{ pr.ratio || '—' }}</b>
+          <template v-if="d.hires">
+            <span>放大路径</span>
+            <b>{{ d.hires.scaleMode === 'pixel' ? '像素' : '潜空间' }} · {{ d.hires.rounds }} 轮{{ d.hires.safe ? ' · 安全模式' : '' }}</b>
+            <span>采样尺寸</span><b>{{ d.hires.sample?.join('×') || '未记录' }}</b>
+            <span v-if="d.hires.safe">最终缩放</span><b v-if="d.hires.safe">Lanczos → {{ d.hires.w }}×{{ d.hires.h }}</b>
+          </template>
+          <template v-else-if="!d.inpaint && !d.refine">
           <span>放大</span>
           <b v-if="singlePass" class="mono">直出 · 单次采样</b>
           <b v-else class="mono">×{{ pr.up }} · 二段 {{ pr.upSteps ?? '—' }} 步 / den {{ pr.upDen ?? '—' }} / cfg {{ pr.upCfg ?? '—' }}</b>
+          </template>
           <span>输出</span><b class="mono">{{ d.image.w }}×{{ d.image.h }}</b>
           <span>耗时</span><b class="mono">{{ d.image.seconds ?? '—' }} s</b>
           <span>文件</span><b class="mono ell" :title="d.image.path">{{ d.image.path || '未记录' }}</b>
+        </div>
+        <div v-for="(stage,i) in d.samplingStages" :key="stage.node" class="stage-info">
+          <strong>{{ d.hires ? '二采 ' + (Number(i)+1) : i === 0 ? '主采' : '二采 ' + i }} · 反向{{ stage.negativeMode === 'text' ? '文本' : stage.negativeMode === 'zero' ? '零条件' : '未确认' }}</strong>
+          <div class="mono">{{ stage.sampler }} / {{ stage.scheduler }} · {{ stage.steps }} 步 · CFG {{ stage.cfg }} · 强度 {{ stage.denoise ?? '—' }} · Seed {{ stage.seed ?? '—' }}</div>
         </div>
         <div v-if="d.missing?.length" class="warn mono small">未记录字段：{{ d.missing.join('、') }}</div>
       </section>
@@ -280,7 +342,8 @@ ${p.value.negative || ''}`)
           <button class="primary" @click="regen(false)">同参换 Seed</button>
         </div>
         <div class="acts" style="margin-top:6px">
-          <button @click="editPrompt">编辑提示词生成</button>
+          <button @click="openHires([S.detailId])">送去二采</button>
+          <button @click="editPromptWith(p.final || '')" title="在当前批次新建文生图任务">编辑提示词生成</button>
           <button :disabled="savingPreset" @click="savePreset('lora')">存为 LoRA 组预设</button>
           <button :disabled="savingPreset" @click="savePreset('full')">存为完整配置</button>
           <button @click="exportWf">导出工作流</button>
@@ -294,7 +357,7 @@ ${p.value.negative || ''}`)
     <button v-else-if="msg" class="ghost" @click="load">重新读取</button>
     <div v-else class="empty">点击任意作品查看完整生成信息</div>
 
-    <PromptModal v-if="showPrompt" :text="p.final || ''" :negative="p.negative || ''"
+    <PromptModal v-if="showPrompt" :text="p.final || ''" :negative="neg"
                  title="完整提示词" @close="showPrompt = false"
                  @send="(t: string) => { showPrompt = false; editPromptWith(t) }" />
   </div>
@@ -340,7 +403,16 @@ section{border-bottom:1px solid var(--border-subtle);padding:10px 12px}
   border-radius:3px;color:var(--warning);font-weight:500}
 .small{font-size:var(--fs-10-5)}
 .ledit{display:flex;flex-direction:column;gap:5px;margin-top:8px;padding:8px;background:var(--bg-input);border-radius:var(--r-sm)}
-.lerow{display:grid;grid-template-columns:1fr 58px 58px;gap:6px;align-items:center;font-size:var(--fs-11)}
+.lrow2 .nm,.lweights .nm{min-width:0;overflow-wrap:anywhere}
+.lweights,.negative,.source,.stage-info{font-size:var(--fs-12);line-height:1.6;overflow-wrap:anywhere}
+.negative,.stage-info{margin-top:8px}
+.negative summary{cursor:pointer;color:var(--text-secondary)}
+.source{display:grid;gap:5px;margin-bottom:8px}
+.stage-info{padding:6px 8px;background:var(--bg-input);color:var(--text-secondary);border-radius:var(--r-sm)}
+.stage-info strong{color:var(--text-primary);font-weight:500}
+.lweights .lerow{grid-template-columns:40px minmax(0,1fr) 60px}
+.lerow input{width:100%;min-width:0}
+.lerow{display:grid;grid-template-columns:1fr minmax(84px,45%);gap:6px;align-items:center;font-size:var(--fs-11)}
 .lerow .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-secondary)}
 .lerow .w{height:22px;font-size:var(--fs-11);padding:0 4px}
 .empty{padding:30px 12px;text-align:center;color:var(--text-group);font-size:var(--fs-12)}

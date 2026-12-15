@@ -36,11 +36,11 @@ from PIL import Image, ImageChops, ImageFilter
 import core
 import meta_reader
 from workflow_builder import (build_hires_workflow, build_inpaint_workflow,
-                              build_refine_workflow, hires_plan, hires_safe_size,
-                              inpaint_plan)
+                              build_refine_workflow, effective_snapshot, hires_plan, hires_safe_size,
+                              inpaint_plan, replay_workflow, sampling_stages)
 from core import DB, SCH, notes, lora_lib, parse_prompts, now, jload, LORA_NOTES, SAMPLES
 
-APP_VERSION = "2.9.0"
+APP_VERSION = "2.10.0"
 app = FastAPI(title="Krea Studio", version=APP_VERSION)
 UPDATE_REPO = "az4325899/k2-workbench"
 # 标签库、作品列表等 JSON 体积变大后压缩返回，局域网/本机都能少传一半以上
@@ -82,6 +82,8 @@ class ImportReq(BaseModel):
     outputEdge: Literal[1024, 1440, 1920, 2560, 3072, 3840] | None = None
     ratioMode: Literal["source", "random", "1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "16:9", "9:16"] = "source"
     dryRun: bool = False
+    previewSeed: int | None = Field(None, ge=1, lt=2_000_000_000)
+    previewHash: str = ""
     confirmMismatch: bool = False
     start: bool = False                # 导入后立即派发这批新任务
     onDuplicate: str = "skip"          # skip | keep
@@ -409,6 +411,9 @@ def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", rati
         rows = DB.q(
             f"SELECT i.id,i.task_id,i.batch_id,i.path,i.thumb,i.w,i.h,i.seed,i.loras,"
             f"i.seconds,i.rating,i.fav,i.meta_ok,i.created_at,t.name,"
+            f"CASE WHEN json_valid(i.snapshot) THEN CASE WHEN json_type(i.snapshot,'$.hires')='object' "
+            f"OR json_type(i.snapshot,'$.inpaint')='object' OR json_type(i.snapshot,'$.refine')='object' "
+            f"THEN i.snapshot END END AS derived,"
             f"CASE WHEN json_valid(i.snapshot) THEN json_extract(i.snapshot,'$.unet') END AS s_unet,"
             f"CASE WHEN json_valid(i.snapshot) THEN json_extract(i.snapshot,'$.steps') END AS s_steps,"
             f"CASE WHEN json_valid(i.snapshot) THEN json_extract(i.snapshot,'$.cfg') END AS s_cfg,"
@@ -426,6 +431,14 @@ def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", rati
                 "upMode": row.pop("s_upmode"), "up": row.pop("s_up"),
                 "loras": row.pop("s_loras") or 0,
             }
+            raw = row.pop("derived")
+            if raw:
+                # 列表不传完整工作流，校正旧版本二采作品曾沿用的源图摘要。
+                resolved = effective_snapshot(json.loads(raw))
+                row["summary"].update({k: resolved[k] for k in ("sampler", "scheduler", "steps", "cfg")
+                                       if k in resolved})
+                row["summary"]["operation"] = next((k for k in ("hires", "inpaint", "refine")
+                                                      if resolved.get(k)), None)
     else:
         rows = DB.q(f"SELECT i.*, t.name FROM images i LEFT JOIN tasks t ON t.id=i.task_id{w}"
                     f" ORDER BY {order} LIMIT ? OFFSET ?", tuple(args) + (lim, off))
@@ -954,8 +967,14 @@ MATRIX_NUMERIC_BOUNDS = {
 
 @app.post("/api/matrix/run")
 def matrix_run(r: MatrixReq):
-    """X/Y 矩阵：冻结全部非实验变量，只让两个轴变化（LoRA 轴做局部权重修改）。"""
-    if r.axisX.key not in AXIS_KEYS or r.axisY.key not in AXIS_KEYS:
+    """单变量实验以一个固定行保存，沿用矩阵的预览、执行及结果查看。"""
+    single = r.axisY.key == "fixed"
+    if single and r.axisY.values != ["固定"]:
+        raise HTTPException(400, "单变量实验只允许一个固定行")
+    toggle = r.axisX.key == "loraToggle"
+    if toggle and (not single or not r.imageId or r.axisX.values != ["开启", "关闭"]):
+        raise HTTPException(400, "LoRA 开关实验需要以作品为基础，对比开启和关闭两种状态")
+    if (not toggle and r.axisX.key not in AXIS_KEYS) or (not single and r.axisY.key not in AXIS_KEYS):
         raise HTTPException(400, "轴变量不在支持范围")
     if not r.axisX.values or not r.axisY.values:
         raise HTTPException(400, "X/Y 至少各给一个值")
@@ -1001,6 +1020,8 @@ def matrix_run(r: MatrixReq):
             raise HTTPException(400, "作品快照无法读取")
         if not isinstance(source, dict) or not all(source.get(key) for key in ("unet", "clip", "vae", "sampler", "scheduler")) or not isinstance(source.get("loras"), list):
             raise HTTPException(400, "作品没有完整的基础参数快照")
+        if not all(isinstance(item, dict) and item.get("name") for item in source["loras"]):
+            raise HTTPException(400, "作品的 LoRA 快照不完整")
         if source.get("initImage") or source.get("refine") or source.get("inpaint") or source.get("hires"):
             raise HTTPException(400, "请选择由文生图生成的作品作为实验基础")
         base = {**core.DEFAULTS, **source, "outDir": base.get("outDir") or ""}
@@ -1017,6 +1038,16 @@ def matrix_run(r: MatrixReq):
         raise HTTPException(400, "缺少基础提示词")
     if base.get("initImage"):
         raise HTTPException(400, "当前配置使用了续采样源图，请选择文生图基础配置")
+    if single and source:
+        if source.get("seed") is None or not source.get("finalPrompt"):
+            raise HTTPException(400, "作品缺少实际 Seed 或最终提示词，无法固定实验条件")
+        if (r.seed is not None and r.seed != source["seed"]) or r.negDisabled is not None:
+            raise HTTPException(400, "单变量实验不能覆盖作品的基础 Seed 或负面状态")
+        if r.axisX.key in ("loraWeight", "loraToggle") and not any(
+                item.get("name") == r.axisX.lora for item in source["loras"]):
+            raise HTTPException(400, "请选择原作品已挂载的 LoRA")
+    if single and r.axisX.key == "upDen" and (base.get("upMode") == "direct" or float(base.get("up") or 1) <= 1):
+        raise HTTPException(400, "当前配置未启用二采，无法比较二段 denoise")
     if r.negDisabled is not None:
         base["disableNeg"] = r.negDisabled
 
@@ -1044,7 +1075,12 @@ def matrix_run(r: MatrixReq):
             seed, cell_ratio = base_seed, ratio
             for ax, value in ((r.axisX, vx), (r.axisY, vy)):
                 key = ax.key
-                if key == "loraWeight":
+                if key == "fixed":
+                    continue
+                if key == "loraToggle":
+                    if value == "关闭":
+                        loras = [item for item in loras if item["name"] != ax.lora]
+                elif key == "loraWeight":
                     loras = _apply_lora_weight(loras, ax.lora or "", float(value))
                 elif key == "ratio":
                     cell_ratio = str(value)
@@ -1060,15 +1096,26 @@ def matrix_run(r: MatrixReq):
             eff.update(loraMode="fixed", loraFixed=loras, ratio=cell_ratio,
                        importLoraPresetId=0, importLoraPresetName="")
             if source:
-                eff.update(loraExclude=[], loraDisabled=[])
-            name = f"MX_{r.axisX.key}{_vtag(vx)}_x_{r.axisY.key}{_vtag(vy)}"[:60]
+                eff.update(loraExclude=[], loraDisabled=[], derived_from_image=r.imageId)
+            if single:
+                tag = ("on" if vx == "开启" else "off") if toggle else _vtag(vx)
+                name = f"MX_{r.axisX.key}_{xi + 1}_{tag}"
+            else:
+                name = f"MX_{r.axisX.key}{_vtag(vx)}_x_{r.axisY.key}{_vtag(vy)}"[:60]
             try:
                 # 提示词展开使用同一个种子，即使实验轴本身是采样 Seed。
                 snap, _ = core.freeze_plan({"name": name, "prompt": prompt, "neg": neg, "seed": base_seed,
                                             "ratio": cell_ratio}, eff, lib, nt)
             except (TypeError, ValueError) as exc:
                 raise HTTPException(400, f"第 {yi + 1} 行第 {xi + 1} 列：{exc}") from exc
-            if source and not any(axis.key == "loraWeight" for axis in (r.axisX, r.axisY)):
+            if single and source:
+                # 保留原图的精确权重、实际尺寸和展开文本，避免重新取词、舍入或改变触发词。
+                snap["loras"] = loras
+                if r.axisX.key != "ratio":
+                    for key in ("bw", "bh", "stage2w", "stage2h", "fw", "fh", "ratio"):
+                        if source.get(key):
+                            snap[key] = source[key]
+            if source and (single or not any(axis.key == "loraWeight" for axis in (r.axisX, r.axisY))):
                 snap["finalPrompt"] = source.get("finalPrompt") or snap["finalPrompt"]
                 snap["injectedTriggers"] = source.get("injectedTriggers", snap["injectedTriggers"])
             if source and r.negDisabled is None and not snap.get("disableNeg"):
@@ -1087,7 +1134,7 @@ def matrix_run(r: MatrixReq):
     first = plan_snapshots[0][1]
     summary = {"planHash": plan_hash, "cols": len(r.axisX.values), "rows": len(r.axisY.values),
                "count": len(plan_cells), "seed": base_seed, "baseLoras": base_loras,
-               "base": {k: base.get(k) for k in ("unet", "clip", "vae", "cfg", "steps", "sampler", "scheduler", "upMode", "upDen")},
+               "base": {k: base.get(k) for k in ("unet", "clip", "vae", "cfg", "steps", "sampler", "scheduler", "upMode", "up", "upDen", "upCfg")},
                "baseSize": [first["fw"], first["fh"]], "negativeDisabled": bool(first.get("disableNeg"))}
     if r.dryRun:
         return ok(**summary, cells=plan_cells)
@@ -1607,11 +1654,15 @@ def png_import(p: dict):
 TRASH_DIR = os.path.join(core.OUT_ROOT, "_trash")
 
 
-def _refcount(path: str, exclude_id: int = 0) -> int:
-    if not path:
-        return 0
-    return DB.q("SELECT COUNT(*) n FROM images WHERE (path=? OR thumb=?) AND id<>?",
-                (path, path, exclude_id), one=True)["n"]
+def _work_references(c, rows):
+    paths = {r.get(k) for r in rows for k in ("path", "thumb")} - {None, ""}
+    # 原图和缩略图共用同一文件时，每条作品只算一次引用。
+    return dict(c.execute(
+        "WITH affected(path) AS (SELECT value FROM json_each(?))"
+        " SELECT path, COUNT(*) FROM (SELECT id, path FROM images WHERE path IN (SELECT path FROM affected)"
+        " UNION SELECT id, thumb FROM images WHERE thumb IN (SELECT path FROM affected)) GROUP BY path",
+        (json.dumps(list(paths)),),
+    ))
 
 
 def _move_work_file_to_trash(image_id, key, src, roots=None):
@@ -1622,9 +1673,10 @@ def _move_work_file_to_trash(image_id, key, src, roots=None):
     return dst
 
 
-def _work_trash_record(work, moved):
+def _work_trash_record(work, moved, group_id):
+    # 不改历史表结构。只在文件映射里附上操作编号，作品快照保持原样。
     return (work["id"], json.dumps(work, ensure_ascii=False, default=str), work.get("path"),
-            json.dumps(moved, ensure_ascii=False), now())
+            json.dumps({**moved, "_group": group_id}, ensure_ascii=False), now())
 
 
 _INSERT_WORK_TRASH = "INSERT INTO image_trash(image_id,payload,orig_path,trash_path,deleted_at) VALUES(?,?,?,?,?)"
@@ -1636,87 +1688,171 @@ def image_delete(p: dict):
 
     保存中的作品拒绝删除；多记录共用同一文件时不会误删。
     """
-    ids = [int(x) for x in (p.get("ids") or [])]
+    ids = list(dict.fromkeys(int(x) for x in (p.get("ids") or [])))
     mode = p.get("mode") or "trash"
     batch = int(p.get("batch") or 0)
     if mode not in {"trash", "record", "purge"}:
         raise HTTPException(400, "未知的作品删除方式")
     if not ids:
         raise HTTPException(400, "未选择作品")
-    qs = ",".join("?" * len(ids))
-    rows = DB.q(f"SELECT i.*, t.status AS tstatus FROM images i LEFT JOIN tasks t ON t.id=i.task_id "
-                f"WHERE i.id IN ({qs})", tuple(ids))
-    if batch and any(r["batch_id"] != batch for r in rows):
-        raise HTTPException(409, "所选作品包含其他批次，未执行删除")
-    saving = [r["id"] for r in rows if r.get("tstatus") == "saving"]
-    if saving:
-        raise HTTPException(409, f"有 {len(saving)} 张作品正在保存，暂不能删除")
-    failed, trashed, purged, removed = [], 0, 0, 0
-    img_cols = {c["name"] for c in DB.q("PRAGMA table_info(images)")} if mode == "trash" else set()
-    for r in rows:
-        moved = {}
-        errors = []
-        if mode in ("trash", "purge"):
-            for key in ("path", "thumb"):
-                src = r.get(key)
-                if not src or not os.path.isfile(src) or _refcount(src, r["id"]) != 0:
+    roots = _allowed_file_roots() if mode != "record" else None
+    group_id = secrets.token_hex(16)
+    failed, moves, trash_ids = [], [], []
+    try:
+        with DB.lock, DB.conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            rows = [dict(r) for r in c.execute(
+                "SELECT i.*, t.status AS tstatus FROM images i LEFT JOIN tasks t ON t.id=i.task_id "
+                "WHERE i.id IN (SELECT value FROM json_each(?)) ORDER BY i.id", (json.dumps(ids),))]
+            if batch and any(r["batch_id"] != batch for r in rows):
+                raise HTTPException(409, "所选作品包含其他批次，未执行删除")
+            saving = [r["id"] for r in rows if r.pop("tstatus") == "saving"]
+            if saving:
+                raise HTTPException(409, f"有 {len(saving)} 张作品正在保存，暂不能删除")
+            refs = _work_references(c, rows) if roots is not None else {}
+            for r in rows:
+                if mode == "trash":
+                    failure = _trash_work(c, r, roots, refs, moves, group_id, trash_ids)
+                    if failure:
+                        failed.append(failure)
                     continue
-                try:
-                    if mode == "trash":
-                        moved[key] = _move_work_file_to_trash(r["id"], key, src)
-                    else:
-                        os.remove(_safe(src))
-                except Exception as e:
-                    errors.append({"id": r["id"], "file": src, "error": str(e)})
-        if errors:
-            # 文件没处理成功就不能删记录：否则界面说「已移入回收站」，磁盘上却还在
-            failed.extend(errors)
-            continue
-        if mode == "trash":
-            payload = {k: r[k] for k in r if k in img_cols}
-            DB.x(_INSERT_WORK_TRASH, _work_trash_record(payload, moved))
-            trashed += 1
-        elif mode == "purge":
-            purged += 1
-        DB.x("DELETE FROM images WHERE id=?", (r["id"],))
-        removed += 1
-    if batch:
-        DB.x("UPDATE batches SET updated_at=? WHERE id=?", (now(), batch))
-    return ok(deleted=removed, trashed=trashed, purged=purged, failed=failed)
+                if mode == "purge":
+                    paths = {r.get("path"), r.get("thumb")} - {None, ""}
+                    try:
+                        for src in paths:
+                            if refs[src] == 1 and os.path.isfile(src):
+                                os.remove(_safe(src, roots=roots))
+                    except Exception as e:
+                        failed.append({"id": r["id"], "file": src, "error": str(e)})
+                        continue
+                    for src in paths:
+                        refs[src] -= 1
+                c.execute("DELETE FROM images WHERE id=?", (r["id"],))
+            if batch:
+                c.execute("UPDATE batches SET updated_at=? WHERE id=?", (now(), batch))
+    except Exception:
+        _undo_batch_trash_moves(moves)
+        raise
+    removed = len(rows) - len(failed)
+    return ok(deleted=removed, trashed=len(trash_ids), purged=removed if mode == "purge" else 0,
+              trashIds=trash_ids, failed=failed)
 
 
 @app.get("/api/trash")
 def trash_list():
-    rows = DB.q("SELECT id, image_id, orig_path, trash_path, deleted_at FROM image_trash ORDER BY id DESC LIMIT 200")
+    rows = DB.q("SELECT id, image_id, orig_path, trash_path, deleted_at, "
+                "CASE WHEN json_valid(trash_path) THEN json_extract(trash_path, '$._group') END AS group_id "
+                "FROM image_trash ORDER BY id DESC LIMIT 200")
+    # 「撤销上一次」可跨批次、跨分页。旧记录没有分组标记，逐条恢复。
+    if rows:
+        latest = rows[0]
+        group = latest["group_id"]
+        latest["group_ids"] = [r["id"] for r in DB.q(
+            "SELECT id FROM image_trash WHERE CASE WHEN json_valid(trash_path) "
+            "THEN json_extract(trash_path, '$._group') END=? ORDER BY id", (group,)
+        )] if group else [latest["id"]]
     return {"items": rows}
+
+
+def _restore_file(source, original):
+    """独占创建目标，直到数据库提交成功都保留回收站内的原件。"""
+    os.makedirs(os.path.dirname(original), exist_ok=True)
+    stem, ext = os.path.splitext(original)
+    for i in range(10000):
+        dst = original if not i else f"{stem}_restored_{i}{ext}"
+        try:
+            try:
+                os.link(source, dst)
+            except FileExistsError:
+                continue
+            except OSError:
+                # 不同磁盘或文件系统不支持硬链接时仍使用独占创建。
+                with open(source, "rb") as src, open(dst, "xb") as out:
+                    try:
+                        shutil.copyfileobj(src, out)
+                        out.flush()
+                    except Exception:
+                        out.close()
+                        os.remove(dst)
+                        raise
+            return dst
+        except FileExistsError:
+            continue
+    raise OSError(f"同名文件过多，无法恢复：{original}")
+
+
+def _restore_work(c, tid, roots, created, restored_paths):
+    row = c.execute("SELECT * FROM image_trash WHERE id=?", (tid,)).fetchone()
+    if not row:
+        raise ValueError("回收站条目已恢复或不存在")
+    payload = json.loads(row["payload"])
+    moved = json.loads(row["trash_path"] or "{}")
+    if payload.get("id") != row["image_id"] or not payload.get("path"):
+        raise ValueError("回收站记录缺少有效的作品信息")
+    # 某些旧记录原图和缩略图指向同一文件，另有多条作品共用一个文件。
+    sources = {payload[k]: moved[k] for k in ("path", "thumb") if moved.get(k)}
+    paths = dict.fromkeys(payload[k] for k in ("path", "thumb") if payload.get(k))
+    for original in paths:
+        dst = _safe(original, must_exist=False, roots=roots)
+        if original in sources:
+            src = _safe(sources[original], must_exist=False, roots=[os.path.realpath(TRASH_DIR)])
+            if not os.path.isfile(src):
+                raise FileNotFoundError(f"回收站缺少文件：{original}")
+            sources[original] = src
+            paths[original] = dst
+        else:
+            paths[original] = restored_paths.get(original, dst)
+            if not os.path.isfile(paths[original]):
+                raise FileNotFoundError(f"共享文件不存在：{original}")
+    for original, source in sources.items():
+        paths[original] = _restore_file(source, paths[original])
+        created.append(paths[original])
+    for key in ("path", "thumb"):
+        if payload.get(key):
+            payload[key] = paths[payload[key]]
+    cols = [r["name"] for r in c.execute("PRAGMA table_info(images)") if r["name"] in payload]
+    c.execute(f"INSERT INTO images({','.join(cols)}) VALUES({','.join('?' * len(cols))})",
+              tuple(payload[k] for k in cols))
+    if payload["path"] != row["orig_path"]:
+        c.execute("UPDATE tasks SET out_path=? WHERE id=? AND out_path=?",
+                  (payload["path"], payload.get("task_id"), row["orig_path"]))
+    c.execute("DELETE FROM image_trash WHERE id=?", (tid,))
+    return paths, sources
 
 
 @app.post("/api/image/restore")
 def image_restore(p: dict):
     """从回收站恢复：文件移回原位并重建作品记录（星级/收藏/快照随 payload）。"""
-    tids = [int(x) for x in (p.get("ids") or [])]
+    # 共享时，最后一条删除的记录携带实体文件，需先还原。
+    tids = sorted({int(x) for x in (p.get("ids") or [])}, reverse=True)
     if not tids:
         raise HTTPException(400, "未选择回收站条目")
-    done, failed = 0, []
+    roots = _allowed_file_roots()
+    done, failed, renamed, restored_paths = [], [], 0, {}
     for tid in tids:
-        row = DB.q("SELECT * FROM image_trash WHERE id=?", (tid,), one=True)
-        if not row:
+        created = []
+        try:
+            with DB.lock, DB.conn() as c:
+                c.execute("BEGIN IMMEDIATE")
+                paths, sources = _restore_work(c, tid, roots, created, restored_paths)
+        except Exception as e:
+            detail = str(e.detail) if isinstance(e, HTTPException) else str(e)
+            for path in created:
+                try:
+                    os.remove(path)
+                except OSError as exc:
+                    detail += f"。临时文件清理失败：{exc}"
+            failed.append({"trash": tid, "error": detail})
             continue
-        payload = json.loads(row["payload"] or "{}")
-        move = json.loads(row["trash_path"] or "{}")
-        for key, dst in move.items():
+        restored_paths.update(paths)
+        renamed += int(any(dst != original for original, dst in paths.items()))
+        done.append(tid)
+        for source in set(sources.values()):
             try:
-                if dst and os.path.isfile(dst) and payload.get(key):
-                    os.makedirs(os.path.dirname(payload[key]), exist_ok=True)
-                    shutil.move(dst, payload[key])
-            except Exception as e:
-                failed.append({"trash": tid, "error": str(e)})
-        cols = [k for k in payload.keys()]
-        qs = ",".join("?" * len(cols))
-        DB.x(f"INSERT OR REPLACE INTO images({','.join(cols)}) VALUES({qs})", tuple(payload[c] for c in cols))
-        DB.x("DELETE FROM image_trash WHERE id=?", (tid,))
-        done += 1
-    return ok(restored=done, failed=failed)
+                os.remove(source)
+            except OSError as e:
+                print("[trash] 作品已恢复，清理副本失败", e, flush=True)
+    return ok(ok=not failed, restored=len(done), restoredIds=done, renamed=renamed, failed=failed)
 
 
 @app.get("/api/image/detail")
@@ -1735,6 +1871,7 @@ def image_detail(id: int):
                 snap = json.loads(im[key]); snap_src = label; break
         except Exception:
             continue
+    snap = effective_snapshot(snap)
     # 元数据（以 PNG 内为准，缺失则回落到快照）
     file_meta = {}
     try:
@@ -1807,6 +1944,7 @@ def image_detail(id: int):
             "trigger": ", ".join(injected) or trigger_added or file_meta.get("trigger") or "",
             "injected": injected,
             "final": final_prompt or raw_prompt,
+            "finalNegative": _final_negative(snap, file_meta.get("negative") or im.get("neg")),
         },
         "params": {
             "unet": snap.get("unet"), "clip": snap.get("clip"), "vae": snap.get("vae"),
@@ -1821,6 +1959,9 @@ def image_detail(id: int):
         },
         "loras": snap.get("loras") or file_meta.get("loras") or [],
         "workflow": snap.get("workflow") or {},
+        "samplingStages": sampling_stages(snap.get("workflow")),
+        "sourceImageId": snap.get("derived_from_image") or created_from.get("sourceImageId"),
+        "hires": snap.get("hires"), "inpaint": snap.get("inpaint"), "refine": snap.get("refine"),
         "created_from": created_from,
         "disableNeg": bool(snap.get("disableNeg")),
         "meta_ok": im.get("meta_ok"),
@@ -1829,7 +1970,7 @@ def image_detail(id: int):
         "missing": sorted([k for k, v in {
             "unet": snap.get("unet"), "steps": snap.get("steps"), "sampler": snap.get("sampler"),
             "seed": im.get("seed"), "final_prompt": final_prompt,
-        }.items() if v in (None, "", 0)]),
+        }.items() if v in (None, "") or (v == 0 and k != "seed")]),
     }
     return detail
 
@@ -1844,6 +1985,14 @@ def image_snapshot(id: int):
     raw = row.get("snapshot") or row.get("task_snapshot")
     if not raw:
         raise HTTPException(404, "该作品没有参数快照")
+    try:
+        snapshot = json.loads(raw)
+        if isinstance(snapshot, dict):
+            resolved = effective_snapshot(snapshot)
+            if resolved is not snapshot:
+                raw = json.dumps(resolved, ensure_ascii=False)
+    except ValueError:
+        pass
     return {"snapshot": raw}
 
 
@@ -2037,7 +2186,7 @@ def image_reuse(p: dict):
     raw = im.get("snapshot")
     if not raw:
         raise HTTPException(404, "该作品没有参数快照")
-    snap = json.loads(raw)
+    snap = effective_snapshot(json.loads(raw))
     keys = ["unet", "clip", "clipType", "vae", "steps", "cfg", "sampler", "scheduler", "denoise",
             "up", "upSteps", "upDen", "upCfg", "upSampler", "upScheduler", "upMax",
             "upPasses", "upPassFactor", "upPassDenoise", "upPassSteps", "upPassMax",
@@ -2160,8 +2309,19 @@ def set_param(p: dict):
     size_keys = {"outW", "outH"}
     if size_patch:
         patch = p["patch"]
-        if not isinstance(patch, dict) or not size_keys <= patch.keys() <= size_keys | {"ratio"}:
+        mode_keys = {"upMode", "up", "upPasses", "upPassFactor"}
+        if not isinstance(patch, dict) or not size_keys <= patch.keys() <= size_keys | {"ratio"} | mode_keys:
             raise HTTPException(400, "尺寸调整须同时提交宽度和高度")
+        # 收藏与普通尺寸调整共用事务，非法出图方式不能造成部分写入。
+        if mode_keys.intersection(patch):
+            mode = patch.get("upMode")
+            if mode not in ("direct", "latent") or (mode == "direct" and len(mode_keys.intersection(patch)) > 1):
+                raise HTTPException(400, "尺寸收藏的出图方式无效")
+            if "upPasses" in patch and (type(patch["upPasses"]) is not int or patch["upPasses"] not in (2, 3, 4)):
+                raise HTTPException(400, "采样轮次须为 2–4 次")
+            for key, low, high in (("up", 1, 8), ("upPassFactor", 1.05, 2)):
+                if key in patch and (type(patch[key]) not in (int, float) or not low <= patch[key] <= high):
+                    raise HTTPException(400, f"尺寸收藏的 {key} 超出范围 {low}–{high}")
         for key in size_keys:
             value = patch[key]
             if type(value) is not int or (value != 0 and not 64 <= value <= 4096):
@@ -2172,8 +2332,10 @@ def set_param(p: dict):
     else:
         if not k:
             raise HTTPException(400, "缺少参数名")
-        if k not in core.DEFAULTS:
+        if k not in core.SETTING_KEYS:
             raise HTTPException(400, f"未知参数「{k}」：当前进程可能尚未加载该设置，重启 Studio 后生效")
+        if not core.valid_stage_setting(k, p.get("value")):
+            raise HTTPException(400, f"二采参数「{k}」无效")
         patch = {k: p.get("value")}
 
     scope = p.get("scope") or "global"
@@ -2287,11 +2449,12 @@ def config_import(p: dict):
     if not isinstance(st, dict) or not st:
         raise HTTPException(400, "配置为空")
     # 只接受当前进程认识的设置项；未知字段忽略并回报，不让旧配置把未知键写进库
-    ignored = sorted(k for k in st if k not in core.DEFAULTS)
-    accepted = {k: v for k, v in st.items() if k in core.DEFAULTS}
+    ignored = sorted(k for k in st if k not in core.SETTING_KEYS)
+    accepted = {k: v for k, v in st.items() if k in core.SETTING_KEYS}
     if not accepted:
         raise HTTPException(400, "配置里没有可识别的设置项")
-    bad = [k for k, v in accepted.items() if not isinstance(v, (str, int, float, bool, list, dict, type(None)))]
+    bad = [k for k, v in accepted.items() if not isinstance(v, (str, int, float, bool, list, dict, type(None)))
+           or not core.valid_stage_setting(k, v)]
     if bad:
         raise HTTPException(400, "配置字段类型无效：" + "、".join(sorted(bad)[:8]))
     DB.set_settings(accepted)
@@ -2400,6 +2563,8 @@ def workflow_apply(p: dict):
             patch["up"] = 1.0                    # 原工作流没有二阶段 → 明确关闭
         for k in ("upSteps", "upCfg", "upDen", "upSampler", "upScheduler"):
             if stage2.get(k) is not None:
+                if not core.valid_stage_setting(k, stage2[k]):
+                    raise HTTPException(400, f"二采参数「{k}」无效")
                 patch[k] = stage2[k]
         if float(patch.get("up") or 1) > 1.001:
             errs = core.validate_upscale({**DB.get_settings(), **patch})
@@ -2434,7 +2599,7 @@ def workflow_apply(p: dict):
     else:
         with DB.lock, DB.conn() as c:
             for k, v in patch.items():
-                if k not in core.DEFAULTS:
+                if k not in core.SETTING_KEYS:
                     continue
                 c.execute("INSERT INTO settings(key,value) VALUES(?,?) "
                           "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -2654,7 +2819,16 @@ def lora_stats():
 # ------------------------------------------------------------------ 写入
 @app.post("/api/import")
 def import_prompts(r: ImportReq):
-    second_pass = r.secondPass if r.secondPass is not None else (True if r.outputEdge else None)
+    batch_settings = core.effective_settings(r.batch)
+    fixed_w = int(batch_settings.get("outW") or 0)
+    fixed_h = int(batch_settings.get("outH") or 0)
+    fixed_size = min(fixed_w, fixed_h) >= 64
+    batch_ratio = (core.ratio_label(fixed_w, fixed_h) if fixed_size else
+                   batch_settings.get("ratio") or "2:3")
+    second_pass = r.secondPass
+    if second_pass is None:
+        second_pass = (batch_settings.get("upMode") != "direct" and
+                       float(batch_settings.get("up") or 1) > 1)
     native_edge = round(r.nativeEdge / 8) * 8 if r.nativeEdge else None
     if r.outputEdge and native_edge and (not second_pass or native_edge >= r.outputEdge):
         raise HTTPException(422, "固定输出长边时，自定义原生尺寸需要开启二采且小于输出长边")
@@ -2662,6 +2836,8 @@ def import_prompts(r: ImportReq):
     for x in rows:
         if r.ratioMode not in ("source", "random"):
             x["ratio"] = r.ratioMode
+        elif not x["ratio"]:
+            x["ratio"] = batch_ratio
         q = ", ".join([t for t in [r.prefix.strip(), x["prompt"], r.suffix.strip()] if t])
         if r.replaceFrom:
             q = q.replace(r.replaceFrom, r.replaceTo)
@@ -2685,11 +2861,16 @@ def import_prompts(r: ImportReq):
     segs = len(re.findall(r"(?m)^[=]{3,}$", r.text)) + 1 if r.text.strip() else 0
     mismatch = bool(rows) and segs != len(rows) and segs > 1
     selected = list(dict.fromkeys(r.loraPresetIds))
-    with DB.lock, DB.conn() as c:
-        if not r.dryRun:
-            c.execute("BEGIN IMMEDIATE")
+
+    def existing_tasks(c):
+        # 规划可能耗时（读取模型、抽 LoRA、展开通配符），期间不占用队列的数据库写锁。
         if not c.execute("SELECT 1 FROM batches WHERE id=?", (r.batch,)).fetchone():
             raise HTTPException(404, "导入目标批次不存在，请重新选择")
+        return c.execute("SELECT id,idx,prompt,neg,ratio,overrides FROM tasks WHERE batch_id=? ORDER BY id",
+                         (r.batch,)).fetchall()
+
+    with DB.lock, DB.conn() as c:
+        existing = existing_tasks(c)
         presets = []
         if selected:
             available = {p["id"]: p for p in _read_lora_presets(c)}
@@ -2700,7 +2881,7 @@ def import_prompts(r: ImportReq):
                 presets.append(preset)
 
         exist = {}
-        for t in c.execute("SELECT id,prompt,neg,ratio,overrides FROM tasks WHERE batch_id=?", (r.batch,)):
+        for t in existing:
             try:
                 override = json.loads(t["overrides"] or "{}") or {}
             except ValueError:
@@ -2725,66 +2906,107 @@ def import_prompts(r: ImportReq):
                 available_for_row.append((preset, ratio_key))
             variants.append((x, available_for_row))
 
-        base = {"total": len(rows), "segments": segs, "mismatch": mismatch,
-                "duplicate": len(dup_rows), "duplicates": dup_rows[:20],
-                "preview": [{"name": x["name"], "ratio": x["ratio"], "prompt": x["prompt"][:80]} for x in rows[:20]]}
-        if r.dryRun:
-            return {"ok": True, **base, "wouldAdd": sum(len(groups) for _, groups in variants) * r.multiplicity}
-        if mismatch and not r.confirmMismatch:
-            return JSONResponse(status_code=409, content={
-                "error": "解析条数与分隔符数量不一致，请确认后再导入",
-                "needConfirm": True, **base})
-        idx0 = c.execute("SELECT COALESCE(MAX(idx),-1) FROM tasks WHERE batch_id=?", (r.batch,)).fetchone()[0] + 1
-        batch_rows = []
-        params = {}
-        if r.cfg is not None:
-            params["cfg"] = r.cfg
-        if r.steps is not None:
-            params["steps"] = r.steps
-        if second_pass is not None:
-            params.update(upMode="latent" if second_pass else "direct", upPasses=2)
-            params["up"] = 1.5 if second_pass else 1
-        if native_edge or r.outputEdge or r.ratioMode != "source":
-            params.update(outW=0, outH=0)
-        if native_edge:
-            params["importNativeEdge"] = native_edge
-        if r.outputEdge:
-            params["importOutputEdge"] = r.outputEdge
-        ratios = [name for name, _ in core.RATIO_PRESETS]
-        for x, groups in variants:
-            if not groups:
-                continue
-            for m in range(r.multiplicity):
-                name = x["name"] if m == 0 else f'{x["name"]}_{m + 1}'
-                ratio = random.choice(ratios) if r.ratioMode == "random" else x["ratio"] or "2:3"
-                seed = random.randrange(1, 2_000_000_000) if presets else None
-                for preset, ratio_key in groups:
-                    task_name = f'{preset["name"]} · {name}' if preset else name
-                    overrides = dict(params)
-                    if r.ratioMode == 'random':
-                        overrides['importLoraRatio'] = ratio_key
-                    if preset:
-                        overrides.update(loraMode="fixed", loraFixed=[{**item, "on": True} for item in preset["items"]],
-                                         importLoraPresetId=preset["id"], importLoraPresetName=preset["name"],
-                                         importLoraRatio=ratio_key)
-                    batch_rows.append((r.batch, idx0 + len(batch_rows), task_name, x["prompt"], x["neg"], ratio,
-                                       seed, now(), json.dumps(overrides, ensure_ascii=False) if overrides else None))
-        # 逐条插入以拿到真实任务 ID，供「导入并立即开始」只派发这一批
-        ids = []
+    params = {}
+    if r.cfg is not None:
+        params["cfg"] = r.cfg
+    if r.steps is not None:
+        params["steps"] = r.steps
+    if r.negAll.strip():
+        params["universalNeg"] = r.negAll.strip()
+    if r.secondPass is not None:
+        params.update(upMode="latent" if second_pass else "direct", upPasses=2,
+                      up=1.5 if second_pass else 1)
+    elif not second_pass and batch_settings.get("upMode") != "direct":
+        params["upMode"] = "direct"
+    if native_edge or r.outputEdge:
+        params.update(outW=0, outH=0)
+    if native_edge:
+        params["importNativeEdge"] = native_edge
+    if r.outputEdge:
+        params["importOutputEdge"] = r.outputEdge
+
+    # 两次请求重放同一随机流。每个独立变体抽一次，只有跨 LoRA 组的同组对照共用。
+    preview_seed = r.previewSeed or core.random_seed()
+    rng = random.Random(preview_seed)
+    used_seeds: set[int] = set()
+    digest = hashlib.sha256()
+    idx0 = max((t["idx"] for t in existing if t["idx"] is not None), default=-1) + 1
+    ratios = [name for name, _ in core.RATIO_PRESETS]
+    preview, batch_rows = [], []
+    count = sum(len(groups) for _, groups in variants) * r.multiplicity
+    lib, nt = (core.lora_lib(), core.notes()) if count else ([], {})
+    batch_settings.pop("loraPresets", None)  # 不把整套预设库复制到每张图片
+    idx = idx0
+    for x, groups in variants:
+        if not groups:
+            continue
+        for m in range(r.multiplicity):
+            name = x["name"] if m == 0 else f'{x["name"]}_{m + 1}'
+            ratio = rng.choice(ratios) if r.ratioMode == "random" else x["ratio"]
+            seed = core.random_seed(used_seeds, rng=rng)
+            for preset, ratio_key in groups:
+                task_name = f'{preset["name"]} · {name}' if preset else name
+                overrides = dict(params)
+                if fixed_size and not native_edge and not r.outputEdge and ratio != batch_ratio:
+                    w, h = core.size_at_long_edge(ratio, max(fixed_w, fixed_h))
+                    overrides.update(outW=w, outH=h)
+                if r.ratioMode == "random":
+                    overrides["importLoraRatio"] = ratio_key
+                if preset:
+                    overrides.update(loraMode="fixed", loraFixed=[{**item, "on": True} for item in preset["items"]],
+                                     importLoraPresetId=preset["id"], importLoraPresetName=preset["name"],
+                                     importLoraRatio=ratio_key)
+                row = {**x, "name": task_name, "ratio": ratio, "seed": seed, "idx": idx}
+                idx += 1
+                try:
+                    snap, cfg_hash = core.freeze_plan(row, {**batch_settings, **overrides}, lib, nt)
+                except ValueError as e:
+                    raise HTTPException(422, f"{task_name}：{e}") from e
+                graph = snap["workflow"]
+                digest.update(json.dumps([graph, snap["finalNegative"]], ensure_ascii=False, sort_keys=True).encode())
+                if len(preview) < 20:
+                    stages = sampling_stages(graph)
+                    warnings = list(snap["syntaxWarnings"])
+                    if r.outputEdge and max(snap["fw"], snap["fh"]) != r.outputEdge:
+                        warnings.append(f"二采长边 {r.outputEdge} px，沿用批次的追加采样后还会继续放大。"
+                                        "仅需所选尺寸可将采样方式改为二次采样或直出。")
+                    preview.append({"name": task_name, "ratio": snap["ratio"], "prompt": x["prompt"][:80],
+                                    "seed": seed, "fw": snap["fw"], "fh": snap["fh"],
+                                    "passes": len(stages), "loras": snap["loras"],
+                                    "negativeModes": [s["negativeMode"] for s in stages],
+                                    "finalPrompt": snap["finalPrompt"], "finalNegative": snap["finalNegative"],
+                                    "warnings": warnings})
+                if not r.dryRun:
+                    batch_rows.append((r.batch, row["idx"], task_name, x["prompt"], x["neg"], snap["ratio"],
+                                       seed, now(), json.dumps(overrides, ensure_ascii=False) if overrides else None,
+                                       snap["fw"], snap["fh"], json.dumps(snap, ensure_ascii=False), cfg_hash))
+    base = {"total": len(rows), "segments": segs, "mismatch": mismatch, "duplicate": len(dup_rows),
+            "duplicates": dup_rows[:20], "preview": preview,
+            "previewSeed": preview_seed, "previewHash": digest.hexdigest()}
+    if r.dryRun:
+        return {"ok": True, **base, "wouldAdd": count}
+    if r.previewHash and r.previewHash != base["previewHash"]:
+        raise HTTPException(409, "工作流或待导入条目已变化，请重新解析并确认")
+    if mismatch and not r.confirmMismatch:
+        return JSONResponse(status_code=409, content={
+            "error": "解析条数与分隔符数量不一致，请确认后再导入", "needConfirm": True, **base})
+    if not batch_rows:
+        return {"ok": True, "imported": False, **base, "added": 0, "tasks": [], "skippedDuplicate": len(dup_rows)}
+    ids = []
+    with DB.lock, DB.conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if existing_tasks(c) != existing:
+            raise HTTPException(409, "导入期间批次任务已变化，请重新解析并确认")
         for row in batch_rows:
-            cur = c.execute("INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,seed,status,created_at,overrides)"
-                            " VALUES(?,?,?,?,?,?,?, 'pending', ?,?)", row)
+            cur = c.execute("INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,seed,status,created_at,overrides,"
+                            "w,h,snapshot,cfg_hash) VALUES(?,?,?,?,?,?,?, 'pending', ?,?,?,?,?,?)", row)
             ids.append(cur.lastrowid)
-        if not ids:
-            return {"ok": True, "imported": False, **base, "added": 0, "tasks": [], "skippedDuplicate": len(dup_rows)}
-        if r.negAll.strip():
-            c.execute("UPDATE batches SET overrides=json_set(COALESCE(overrides,'{}'),'$.universalNeg',json(?))"
-                      " WHERE id=?", (json.dumps(r.negAll.strip(), ensure_ascii=False), r.batch))
         c.execute("UPDATE batches SET updated_at=? WHERE id=?", (now(), r.batch))
-    out = {"ok": True, "imported": True, **base, "added": len(batch_rows), "tasks": ids,
+    out = {"ok": True, "imported": True, **base, "added": len(batch_rows), "frozen": len(ids), "tasks": ids,
            "skippedDuplicate": 0 if r.onDuplicate == "keep" else len(dup_rows)}
     if r.start and ids:
         out.update(SCH.run_batch(r.batch, ids))
+        out["frozen"] = len(ids)
     return out
 
 
@@ -2858,8 +3080,10 @@ def preview_delete_batches(p: dict):
 @app.post("/api/batch/delete_bulk")
 def del_batches_bulk(p: dict):
     ids, mode = _batch_delete_ids(p), _batch_delete_mode(p)
-    items = [_delete_batch(bid, mode) for bid in ids]
+    group_id = secrets.token_hex(16)
+    items = [_delete_batch(bid, mode, group_id) for bid in ids]
     return ok(items=items, deleted=[item["id"] for item in items if item["deleted"]],
+              trashIds=[tid for item in items for tid in item.get("trashIds", [])],
               blocked=[{"id": item["id"], "error": item["error"]} for item in items if not item["deleted"]])
 
 
@@ -2917,7 +3141,7 @@ def _undo_batch_trash_moves(moves):
     return failed
 
 
-def _trash_batch_work(c, work, roots, references, transaction_moves):
+def _trash_work(c, work, roots, references, transaction_moves, group_id, trash_ids):
     moved = {}
     changes = []
     src = ""
@@ -2938,7 +3162,7 @@ def _trash_batch_work(c, work, roots, references, transaction_moves):
             moved[key] = dst
             changes.append((fp, dst))
         src = ""
-        c.execute(_INSERT_WORK_TRASH, _work_trash_record(work, moved))
+        trash_id = c.execute(_INSERT_WORK_TRASH, _work_trash_record(work, moved, group_id)).lastrowid
         c.execute("DELETE FROM images WHERE id=?", (work["id"],))
     except Exception as e:
         c.execute("ROLLBACK TO batch_work")
@@ -2946,6 +3170,7 @@ def _trash_batch_work(c, work, roots, references, transaction_moves):
         detail = "；".join([detail, *_undo_batch_trash_moves(changes)])
         return {"id": work["id"], "file": src or work.get("path") or "", "error": detail}
     else:
+        trash_ids.append(trash_id)
         transaction_moves.extend(changes)
         for path in {work.get("path"), work.get("thumb")} - {None, ""}:
             references[path] -= 1
@@ -2954,27 +3179,22 @@ def _trash_batch_work(c, work, roots, references, transaction_moves):
     return None
 
 
-def _delete_batch(bid, mode):
+def _delete_batch(bid, mode, group_id=None):
     roots = _allowed_file_roots() if mode == "files" else None
+    group_id = group_id or secrets.token_hex(16)
     moves = []
     try:
         with SCH.lock, DB.lock, DB.conn() as c:
             c.execute("BEGIN IMMEDIATE")
             item = _batch_delete_preview(c, [bid])[0]
-            item.update(deleted=False, trashed=0, deletedFiles=0, keptFiles=0, failed=[])
+            item.update(deleted=False, trashed=0, deletedFiles=0, keptFiles=0, failed=[], trashIds=[])
             if item["error"]:
                 return item
             if mode == "files":
-                references = dict(c.execute(
-                    "WITH affected(path) AS (SELECT path FROM images WHERE batch_id=?"
-                    " UNION SELECT thumb FROM images WHERE batch_id=?)"
-                    " SELECT path, COUNT(*) FROM (SELECT id, path FROM images WHERE path IN (SELECT path FROM affected)"
-                    " UNION SELECT id, thumb FROM images WHERE thumb IN (SELECT path FROM affected)) GROUP BY path",
-                    (bid, bid),
-                ))
-                rows = c.execute("SELECT * FROM images WHERE batch_id=? ORDER BY id", (bid,)).fetchall()
+                rows = [dict(r) for r in c.execute("SELECT * FROM images WHERE batch_id=? ORDER BY id", (bid,))]
+                references = _work_references(c, rows)
                 for row in rows:
-                    failure = _trash_batch_work(c, dict(row), roots, references, moves)
+                    failure = _trash_work(c, row, roots, references, moves, group_id, item["trashIds"])
                     if failure:
                         item["failed"].append(failure)
                     else:
@@ -3240,6 +3460,8 @@ def task_unlock(p: dict):
 
 @app.post("/api/settings")
 def set_settings(p: SettingsPatch):
+    if any(not core.valid_stage_setting(k, v) for k, v in p):
+        raise HTTPException(400, "二采参数无效")
     DB.set_settings(dict(p))
     return ok(settings=DB.get_settings())
 
@@ -3281,7 +3503,7 @@ def compose(r: ComposeReq):
         else:
             idx0 = c.execute("SELECT COALESCE(MAX(idx),-1) FROM tasks WHERE batch_id=?", (r.batch,)).fetchone()[0] + 1
         ids = []
-        seed = r.seed
+        used_seeds: set[int] = set()
         # 插队必须真正抢在已提升优先级的任务前面：只改 idx 仍会被 priority DESC 压住
         prio = 0
         if r.front:
@@ -3289,6 +3511,7 @@ def compose(r: ComposeReq):
                              (r.batch,)).fetchone()[0]
         task_override = json.dumps({"disableNeg": True}, ensure_ascii=False) if r.negDisabled else None
         for i in range(n):
+            seed = r.seed if r.seed is not None else core.random_seed(used_seeds)
             ids.append(c.execute(
                 "INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,seed,status,overrides,created_at,priority)"
                 " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
@@ -3423,12 +3646,18 @@ def _retry_tasks(rows: list[dict], start: bool):
         return {"ok": False, "count": 0, "error": "没有可重试的任务"}
     if start and len({row["batch_id"] for row in rows}) != 1:
         raise HTTPException(400, "请按批次分别重试任务")
+    refresh_loras = False
     for row in rows:
         if row.get("snapshot"):
-            problems = core.validate_upscale(json.loads(row["snapshot"]))
+            snap = json.loads(row["snapshot"])
+            refresh_loras |= bool(snap.get("loras"))
+            problems = core.validate_upscale(snap)
             if problems:
                 return {"ok": False, "count": 0, "error": f"任务 #{row['id']}：{'；'.join(problems)}",
                         "refreeze": [row["id"]]}
+    if refresh_loras:
+        # 刚补回的 LoRA 可能还不在 60 秒缓存中。每次手动重试只刷新一次。
+        core.lora_lib(force=True)
     DB.many("UPDATE tasks SET status='pending',attempts=0,error=NULL,save_error=NULL,"
             "recovery_reason=NULL,prompt_id=NULL,attempt_id=NULL,client_id=NULL,out_meta=NULL,out_path=NULL "
             "WHERE id=? AND status IN ('failed','interrupted','cancelled')", [(tid,) for tid in ids])
@@ -3491,23 +3720,56 @@ def _gcd(a: int, b: int) -> int:
     return a or 1
 
 
-def _add_regen_task(img: dict, batch: int, seed: Optional[int], loras: Optional[list[dict]] = None) -> int:
-    """从历史图快照派生新任务：换 seed 时同步重建快照与工作流（真实提交的内容）。"""
-    snap = {}
+def _verify_replay_inputs(graph: dict, operation: str, meta: dict):
+    """只读核验 ComfyUI 实际加载的副本，不能用同名文件代替原图或遮罩。"""
+    root = os.path.realpath(os.path.join(core.COMFY_ROOT, "input"))
+    required = {"LoadImage"}
+    if operation == "inpaint":
+        required.update(("LoadImageMask", "SetLatentNoiseMask", "ImageCompositeMasked"))
+    elif operation == "refine" and meta.get("mode") == "regen":
+        required.clear()  # 用户明确选择了从空白 latent 开始的「同参重绘」。
+    if not required.issubset({n["class_type"] for n in graph.values()}):
+        raise ValueError("派生工作流缺少源图或遮罩节点，请从源作品重新创建")
+    for node in graph.values():
+        if node["class_type"] not in ("LoadImage", "LoadImageMask"):
+            continue
+        mask = node["class_type"] == "LoadImageMask"
+        label = "遮罩" if mask else "源图"
+        name = node["inputs"].get("image")
+        if not isinstance(name, str) or not name or os.path.isabs(name):
+            raise ValueError(f"{label}输入路径无效")
+        path = os.path.realpath(os.path.join(root, name))
+        if not path.startswith(root + os.sep) or not os.path.isfile(path):
+            raise ValueError(f"{label}缺失，请补齐 ComfyUI/input/{name}")
+        # 旧版续采样只存储文件路径。其他派生工作流都包含原文件 SHA-256。
+        digest = meta.get("maskSha256" if mask else "sha256")
+        if operation != "initImage" and (not digest or _review_digest(path) != digest):
+            raise ValueError(f"{label}哈希不符，请恢复原文件 ComfyUI/input/{name}")
+
+
+def _add_regen_task(img: dict, batch: int, seed: Optional[int], loras: Optional[list[dict]] = None,
+                    *, reserved: set[int] | None = None) -> int:
+    """派生作品保留实际冻结工作流。明确换种时只移动各采样 Seed。"""
     try:
-        snap = json.loads(img.get("snapshot") or "{}")
-    except Exception:
-        pass
+        snap = effective_snapshot(json.loads(img.get("snapshot") or "{}"))
+    except (ValueError, TypeError, AttributeError):
+        snap = {}
     if not snap:
         raise HTTPException(409, "该作品没有参数快照，无法保证同参复现")
 
     # None=新种子；0 是合法固定种子，必须原样保留
-    new_seed = int(seed) if seed is not None else (int(time.time() * 1000) % 2_000_000_000)
+    used = reserved if reserved is not None else set()
+    if type(img.get("seed")) is int:
+        used.add(img["seed"])
+    new_seed = int(seed) if seed is not None else core.random_seed(used)
+    if not 0 <= new_seed < 2**63:
+        raise HTTPException(422, "种子需为非负 63 位整数")
+    selected = loras if loras is not None else (snap.get("loras") or [])
     use_loras = [{"name": l["name"], "weight": float(l.get("weight", 1.0)),
-                  "clipWeight": float(l.get("clipWeight", 0) or 0)} for l in (loras or snap.get("loras") or [])]
+                  "clipWeight": float(l.get("clipWeight", 0) or 0)} for l in selected]
     snap["seed"] = new_seed
     snap["loras"] = use_loras
-    snap["loraMode"] = "fixed"
+    snap["loraMode"] = "fixed" if use_loras else "none"
     snap["loraFixed"] = use_loras
 
     # 画幅：直接读快照，不用输出宽高反推；无快照尺寸时才退回图片尺寸（不做 1:1 静默回退）
@@ -3525,29 +3787,45 @@ def _add_regen_task(img: dict, batch: int, seed: Optional[int], loras: Optional[
     snap["ratio"] = ratio or "2:3"
 
     pos = snap.get("finalPrompt") or img["prompt"]
-    neg = snap.get("negative") or img["neg"] or core.DEFAULT_NEG
+    neg = _final_negative(snap, img.get("neg") or core.DEFAULT_NEG)
     prefix = f"studio/{core.safe_name((img.get('name') or 'regen'))}_v"
-    wf = core.build_workflow(snap, pos, neg, new_seed, bw, bh, sw, sh, use_loras, prefix)
     source_workflow = snap.get("workflow")
-    if (seed is not None and new_seed == img.get("seed") and not loras
-            and core.extreme_canvas(snap, bw, bh, sw, sh) and isinstance(source_workflow, dict)):
-        source_save = source_workflow.get("9") or {}
-        if source_save.get("class_type") == "SaveImage" and source_save.get("inputs", {}).get("images"):
-            # 原 Seed 复现沿用冻结的首采构图，避免升级后重新取景。
-            wf = {**source_workflow, "9": {
-                **source_save, "inputs": {**source_save["inputs"], "filename_prefix": prefix},
-            }}
+    operation = next((k for k in ("hires", "inpaint", "refine", "initImage") if snap.get(k)), None)
+    same = new_seed == img.get("seed") and loras is None
+    if operation or (same and isinstance(source_workflow, dict) and source_workflow):
+        try:
+            if not isinstance(source_workflow, dict) or not source_workflow:
+                raise ValueError("派生作品缺少冻结工作流，请从源作品重新创建")
+            if operation:
+                meta = snap[operation] if operation != "initImage" else {}
+                _verify_replay_inputs(source_workflow, operation, meta)
+            wf = replay_workflow(source_workflow, new_seed, prefix, use_loras if loras is not None else None)
+        except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
+            raise HTTPException(409, f"无法复现作品 #{img.get('id')}：{exc}")
+    else:
+        wf = core.build_workflow(snap, pos, neg, new_seed, bw, bh, sw, sh, use_loras, prefix)
     snap["workflow"] = wf
     snap["derived_from_image"] = img.get("id")
     snap["frozen_at"] = core.now()
-
-    idx = (DB.q("SELECT COALESCE(MAX(idx),-1) m FROM tasks WHERE batch_id=?", (batch,), one=True)["m"] or -1) + 1
+    snap.pop("sharpenVariant", None)
+    snap = effective_snapshot(snap)
+    # regen 专指收藏里的「同参重绘」，调度器会额外归档一份。普通再生成不能触发归档。
+    origin = operation if operation in ("hires", "inpaint", "refine") else "replay"
+    if origin == "refine" and snap["refine"].get("mode") == "regen":
+        origin = "regen"
+    source_info = {"origin": origin, "sourceImageId": img.get("id"), "replay": True}
     nm = ((img.get("name") or "regen") + "_v")[:60]
-    tid = DB.x("INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,seed,status,snapshot,cfg_hash,created_at)"
-               " VALUES(?,?,?,?,?,?,?, 'pending', ?, ?, ?)",
-               (batch, idx, nm, pos, neg, snap["ratio"], new_seed, json.dumps(snap, ensure_ascii=False),
-                core.sha(json.dumps([pos, neg, new_seed, use_loras], sort_keys=True)), core.now()))
-    return tid
+    identity = core.sha(json.dumps([wf, pos, neg, new_seed, use_loras], sort_keys=True))
+    with DB.lock, DB.conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if not c.execute("SELECT 1 FROM batches WHERE id=? AND COALESCE(archived,0)=0", (batch,)).fetchone():
+            raise HTTPException(409, "目标批次不存在或已归档")
+        idx = c.execute("SELECT COALESCE(MAX(idx),-1)+1 FROM tasks WHERE batch_id=?", (batch,)).fetchone()[0]
+        return c.execute(
+            "INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,seed,w,h,status,snapshot,cfg_hash,creation_source,created_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?, 'pending', ?, ?, ?, ?)",
+            (batch, idx, nm, pos, neg, snap["ratio"], new_seed, fw, fh, json.dumps(snap, ensure_ascii=False),
+             identity, json.dumps(source_info), core.now())).lastrowid
 
 
 @app.post("/api/image/regen")
@@ -3576,6 +3854,9 @@ def regen_batch(r: BatchRegenReq):
     单张缺少参数快照时跳过并计入 skipped，不让一张坏数据毁掉整批。
     """
     created, skipped = [], []
+    reserved = {row["seed"] for row in DB.q(
+        "SELECT seed FROM images WHERE id IN (SELECT value FROM json_each(?)) AND seed IS NOT NULL",
+        (json.dumps(r.ids),))}
     for iid in r.ids:
         img = DB.q("SELECT i.*, t.name FROM images i LEFT JOIN tasks t ON t.id=i.task_id WHERE i.id=?", (iid,), one=True)
         if not img:
@@ -3595,7 +3876,7 @@ def regen_batch(r: BatchRegenReq):
                     w = max(0.05, round((float(l.get("weight", 1.0)) + (v - (r.variants - 1) / 2) * 0.1) * 20) / 20)
                     l2.append({"name": l["name"], "weight": w, "clipWeight": l.get("clipWeight", 0)})
             try:
-                created.append(_add_regen_task(img, r.batch, seed, l2))
+                created.append(_add_regen_task(img, r.batch, seed, l2, reserved=reserved))
             except HTTPException as e:
                 if e.status_code == 409:
                     skipped.append({"id": iid, "name": img.get("name"), "reason": e.detail})
@@ -3642,6 +3923,21 @@ def _refine_params(batch_id: int, steps: int | None, denoise: float | None) -> t
     return value, strength
 
 
+def _derived_base(snapshot: dict) -> dict:
+    """源图可多次派生，新快照不继承上一轮的类型、输入图或锐化文件名。"""
+    return {k: v for k, v in snapshot.items()
+            if k not in ("inpaint", "hires", "refine", "initImage", "srcW", "srcH", "sharpenVariant")}
+
+
+def _final_negative(snapshot: dict, fallback=None) -> str:
+    if snapshot.get("disableNeg"):
+        return ""
+    for key in ("finalNegative", "negative", "rawNegative"):
+        if snapshot.get(key) is not None:
+            return str(snapshot[key]).strip()
+    return str(fallback or "").strip()
+
+
 def _favorite_refine_plan(im: dict, edge: int, roots: list[str],
                           steps: int = 16, denoise: float = 0.25, mode: str = "refine"):
     """mode='refine' 以原图为起点放大重绘；mode='regen' 用同一套参数在目标尺寸从零重绘。"""
@@ -3678,11 +3974,12 @@ def _favorite_refine_plan(im: dict, edge: int, roots: list[str],
     ratio = snapshot.get("ratio") or im.get("ratio") or f"{unit_w}:{unit_h}"
     refine = {"sourceImageId": im["id"], "sha256": digest, "sourceSteps": snapshot.get("steps"),
               "steps": steps, "denoise": denoise, "mode": "regen" if regen else "refine"}
+    snapshot = _derived_base(snapshot)
     snapshot.update(seed=seed, bw=width, bh=height, fw=fw, fh=fh, stage2w=fw, stage2h=fh,
                     outW=fw, outH=fh, ratio=ratio, workflow=graph, frozen_at=now(),
                     derived_from_image=im["id"], steps=steps, denoise=denoise,
                     up=1, upMode="direct", upPasses=1, refine=refine)
-    return snapshot, cfg_hash, name, path, stage, digest
+    return effective_snapshot(snapshot), cfg_hash, name, path, stage, digest
 
 
 INPAINT_DIR = os.path.join(core.DATA, "inpaint")
@@ -3761,21 +4058,19 @@ def inpaint_image(image_id: int, r: InpaintReq):
         raise HTTPException(422, "源图格式或尺寸超出局部重绘范围")
     if (im.get("w"), im.get("h")) != (width, height):
         raise HTTPException(422, "源文件尺寸与作品记录不一致")
-    prompt_text = (r.prompt or "").strip() or str(
-        snapshot.get("rawPrompt") or snapshot.get("finalPrompt") or im.get("prompt") or "").strip()
+    snapshot = effective_snapshot(snapshot)
+    original_prompt = str(snapshot.get("finalPrompt") or snapshot.get("rawPrompt") or im.get("prompt") or "").strip()
+    original_negative = _final_negative(snapshot, im.get("neg"))
+    prompt_text = (r.prompt or "").strip() or original_prompt
     if not prompt_text:
         raise HTTPException(422, "缺少提示词")
-    if len(prompt_text) > 4000:
+    if prompt_text != original_prompt and len(prompt_text) > 4000:
         raise HTTPException(422, "提示词过长（最多 4000 字）")
-    if r.negative is not None:
-        neg_text = r.negative.strip()
-    else:
-        raw_neg = snapshot.get("rawNegative")
-        neg_text = str(raw_neg if raw_neg is not None else (snapshot.get("negative") or im.get("neg") or "")).strip()
+    neg_text = original_negative if r.negative is None or snapshot.get("disableNeg") else r.negative.strip()
     steps = int(r.steps if r.steps is not None else (snapshot.get("steps") or DB.get_settings().get("steps") or 16))
     steps = max(1, min(80, steps))
     denoise = round(float(r.denoise), 3)
-    seed = int(r.seed) if r.seed is not None else secrets.randbelow(2**31 - 1) + 1
+    seed = int(r.seed) if r.seed is not None else core.random_seed({snapshot.get("seed")})
 
     binary, bbox, area = _inpaint_mask(r.mask, width, height)
     try:
@@ -3810,13 +4105,12 @@ def inpaint_image(image_id: int, r: InpaintReq):
         mask_stage = f"studio_inpaint/mask_{mask_digest[:16]}.png"
         _review_copy(path, os.path.join(comfy_input, src_stage), digest)
         _review_copy(mask_path, os.path.join(comfy_input, mask_stage), mask_digest)
-        original_prompt = str(snapshot.get("finalPrompt") or snapshot.get("rawPrompt") or "").strip()
-        original_negative = str(snapshot.get("negative") or snapshot.get("rawNegative") or "").strip()
         graph = build_inpaint_workflow(
             source_wf, src_stage, mask_stage, plan, seed, steps, denoise, r.cfg,
             f"studio/inpaint_{image_id}_{max(plan['sw'], plan['sh'])}",
             prompt_text=None if prompt_text == original_prompt else prompt_text,
-            negative_text=None if neg_text == original_negative else neg_text)
+            negative_text=None if neg_text == original_negative else neg_text,
+            inherited_negative=original_negative, disable_negative=bool(snapshot.get("disableNeg")))
     except ValueError as e:
         raise HTTPException(422, str(e))
     except OSError as e:
@@ -3831,14 +4125,20 @@ def inpaint_image(image_id: int, r: InpaintReq):
         "sample": [plan["sw"], plan["sh"]], "feather": int(r.feather),
         "mask": mask_rel, "maskSha256": mask_digest, "area": round(area, 5),
     }
-    snap = dict(snapshot)
+    snap = _derived_base(snapshot)
+    if prompt_text != original_prompt:
+        # 手动重写的局部描述是实际提交文本，不再包含原模板的自动注入规则。
+        snap.update(prefix="", suffix="", pre="", post="", injectedTriggers=[], injectTrigger=False,
+                    rawPrompt=prompt_text, syntaxWarnings=[])
+    if neg_text != original_negative:
+        snap["rawNegative"] = neg_text
     snap.update(seed=seed, bw=width, bh=height, fw=width, fh=height, stage2w=width, stage2h=height,
                 outW=width, outH=height, ratio=ratio, workflow=graph, frozen_at=now(),
                 derived_from_image=im["id"], steps=steps, denoise=denoise, up=1, upMode="direct",
-                upPasses=1, inpaint=meta, rawPrompt=prompt_text, finalPrompt=prompt_text,
+                upPasses=1, inpaint=meta, finalPrompt=prompt_text,
                 negative=neg_text, finalNegative=neg_text)
-    if r.cfg is not None:
-        snap["cfg"] = float(r.cfg)
+    snap = effective_snapshot(snap)
+    meta = snap["inpaint"]
     cfg_hash = core.sha(json.dumps([im["id"], graph, mask_digest], sort_keys=True))
     name = f"局部重绘 · 作品{im['id']} · {prompt_text}"[:100]
     source_info = {"origin": "inpaint", **meta}
@@ -3866,6 +4166,37 @@ def inpaint_image(image_id: int, r: InpaintReq):
         SCH.broadcast({"type": "state"})
     return ok(tasks=created, existing=existing, batch=target_batch, seed=seed,
               box=meta["box"], sample=meta["sample"])
+
+
+class HiresPlanReq(BaseModel):
+    width: int = Field(ge=64, le=4096)
+    height: int = Field(ge=64, le=4096)
+    scale: float = Field(default=1.35, ge=1.1, le=2.0)
+    rounds: int = Field(default=1, ge=1, le=2)
+    mode: Literal["latent", "pixel"] = "latent"
+    large: Literal["safe", "full"] = "safe"
+    upMax: int = 4096
+
+
+def _plan_hires(width, height, r: HiresPlanReq | HiresReq, cap):
+    try:
+        plan = hires_plan(width, height, r.scale, r.rounds, r.mode, cap)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    w, h = plan["outW"], plan["outH"]
+    safe = hires_safe_size(w, h) if r.large == "safe" and (max(w, h) > 2880 or w * h > 4_200_000) else None
+    if safe and plan["rounds"] > 1:
+        raise HTTPException(422, "安全分辨率放大只支持 1 轮，请把「轮次」设为 1（先安全尺寸重采样，再放大到目标）")
+    return plan, safe
+
+
+@app.post("/api/images/hires-plan")
+def preview_hires(r: HiresPlanReq):
+    """与提交共用尺寸及安全采样规划，不访问数据库，不写文件。"""
+    plan, safe = _plan_hires(r.width, r.height, r, r.upMax)
+    size = [plan["outW"], plan["outH"]]
+    return ok(size=size, sample=[safe["w"], safe["h"]] if safe else size,
+              safe=bool(safe), targets=plan["targets"])
 
 
 @app.post("/api/images/{image_id}/hires")
@@ -3897,16 +4228,8 @@ def hires_image(image_id: int, r: HiresReq):
     prompt_text = str(snapshot.get("finalPrompt") or snapshot.get("rawPrompt") or im.get("prompt") or "").strip()
     if not prompt_text:
         raise HTTPException(422, "源作品缺少提示词快照，无法二采")
-    try:
-        plan = hires_plan(width, height, r.scale, r.rounds, r.mode,
-                          int(snapshot.get("upPassMax") or 4096))
-    except ValueError as e:
-        raise HTTPException(422, str(e))
-    auto_big = (max(plan["outW"], plan["outH"]) > 2880
-                or plan["outW"] * plan["outH"] > 4_200_000)
-    safe = hires_safe_size(plan["outW"], plan["outH"]) if (r.large == "safe" and auto_big) else None
-    if safe and plan["rounds"] > 1:
-        raise HTTPException(422, "安全分辨率放大只支持 1 轮，请把「轮次」设为 1（先安全尺寸重采样，再放大到目标）")
+    snapshot = effective_snapshot(snapshot)
+    plan, safe = _plan_hires(width, height, r, snapshot.get("upPassMax") or 4096)
     steps = int(r.steps if r.steps is not None else (snapshot.get("upSteps") or snapshot.get("steps") or 8))
     steps = max(4, min(40, steps))
     denoise = round(float(r.denoise), 3)
@@ -3920,10 +4243,10 @@ def hires_image(image_id: int, r: HiresReq):
             raise HTTPException(422, "固定种子需要提供 seed")
         seed = int(r.seed)
     elif r.seedMode == "new" or type(snapshot.get("seed")) is not int:
-        seed = secrets.randbelow(2**31 - 1) + 1
+        seed = core.random_seed({snapshot.get("seed")})
     else:
         seed = int(snapshot["seed"])
-    neg_text = str(snapshot.get("negative") or snapshot.get("rawNegative") or im.get("neg") or "").strip()
+    neg_text = _final_negative(snapshot, im.get("neg"))
 
     digest = _review_digest(path)
     comfy_input = os.path.realpath(os.path.join(core.COMFY_ROOT, "input"))
@@ -3939,7 +4262,8 @@ def hires_image(image_id: int, r: HiresReq):
         graph = build_hires_workflow(
             source_wf, src_stage, sample_plan, seed, denoise, denoise2, steps, cfg, prefix,
             sampler=sampler, scheduler=scheduler,
-            final_w=plan["outW"] if safe else None, final_h=plan["outH"] if safe else None)
+            final_w=plan["outW"] if safe else None, final_h=plan["outH"] if safe else None,
+            negative_text=neg_text, disable_negative=bool(snapshot.get("disableNeg")))
     except ValueError as e:
         raise HTTPException(422, str(e))
     except OSError as e:
@@ -3949,7 +4273,9 @@ def hires_image(image_id: int, r: HiresReq):
     ratio = snapshot.get("ratio") or f"{plan['outW'] // rational}:{plan['outH'] // rational}"
     meta = {
         "sourceImageId": im["id"], "sha256": digest, "fromW": width, "fromH": height,
-        "scale": plan["scale"], "rounds": plan["rounds"], "mode": plan["mode"],
+        "scale": plan["scale"], "rounds": plan["rounds"], "scaleMode": plan["mode"],
+        "sourceParams": {key: snapshot.get(key) for key in
+                         ("steps", "cfg", "sampler", "scheduler", "denoise", "seed")},
         "targets": plan["targets"], "w": plan["outW"], "h": plan["outH"],
         "denoise": denoise, "denoise2": denoise2, "steps": steps, "cfg": cfg,
         "sampler": sampler, "scheduler": scheduler, "seed": seed,
@@ -3957,13 +4283,15 @@ def hires_image(image_id: int, r: HiresReq):
         "safe": safe,
         "sample": [int(safe["w"]), int(safe["h"])] if safe else [plan["outW"], plan["outH"]],
     }
-    snap = dict(snapshot)
+    snap = _derived_base(snapshot)
     snap.update(seed=seed, bw=width, bh=height, fw=plan["outW"], fh=plan["outH"],
                 stage2w=plan["outW"], stage2h=plan["outH"], outW=plan["outW"], outH=plan["outH"],
                 ratio=ratio, workflow=graph, frozen_at=now(), derived_from_image=im["id"],
                 steps=steps, denoise=denoise, up=1, upMode="direct", upPasses=1, hires=meta,
                 outDir=os.path.dirname(path),   # 与源图同目录，方便对照打开
                 sharpen=0)                      # 二采不再额外做全局锐化变体（噪点会被放大）
+    snap = effective_snapshot(snap)
+    meta = snap["hires"]
     cfg_hash = core.sha(json.dumps([im["id"], graph, digest], sort_keys=True))
     name = f"后置二采 · 作品{im['id']} · ×{plan['scale']}"[:100]
     source_info = {"origin": "hires", **meta}

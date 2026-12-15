@@ -4,6 +4,130 @@
 纯函数：只依赖传入的快照与尺寸，不读写数据库，方便单测与复用。
 """
 import math
+from copy import deepcopy
+
+
+def sampling_stages(graph: dict) -> list[dict]:
+    """从冻结工作流读取采样参数和实际条件连接，兼容旧快照。"""
+    stages = []
+    if not isinstance(graph, dict):
+        return stages
+    # Studio 以递增 ID 建立各采样阶段。导出文件可能按字符串排序（13 在 7 前）。
+    for key in sorted(graph, key=lambda k: int(k) if str(k).isdigit() else math.inf):
+        node = graph[key]
+        if not isinstance(node, dict) or node.get("class_type") not in ("KSampler", "KSamplerAdvanced"):
+            continue
+        data = node.get("inputs")
+        if not isinstance(data, dict):
+            continue
+        link = data.get("negative")
+        neg = graph.get(str(link[0])) if isinstance(link, list) and link else None
+        kind = neg.get("class_type") if isinstance(neg, dict) else None
+        stages.append({
+            "node": key, "seed": data.get("seed", data.get("noise_seed")),
+            "steps": data.get("steps"), "cfg": data.get("cfg"), "denoise": data.get("denoise"),
+            "sampler": data.get("sampler_name"), "scheduler": data.get("scheduler"),
+            "negativeMode": {"CLIPTextEncode": "text", "ConditioningZeroOut": "zero"}.get(kind, "unknown"),
+        })
+    return stages
+
+
+def effective_snapshot(snapshot: dict) -> dict:
+    """校正旧派生图的参数摘要，不写回历史数据。每个快照只保留当前操作。"""
+    if not isinstance(snapshot, dict):
+        return {}
+    graph = snapshot.get("workflow") or {}
+    derived = [k for k in ("hires", "inpaint", "refine") if isinstance(snapshot.get(k), dict) and snapshot[k]]
+    if not derived or not isinstance(graph, dict):
+        return snapshot
+    # 早期快照会继承上一步的 hires/inpaint/refine 标记，实际载入路径标明本轮操作。
+    paths = [str(n["inputs"].get("image", "")) for n in graph.values()
+             if isinstance(n, dict) and n.get("class_type") == "LoadImage" and isinstance(n.get("inputs"), dict)]
+    current = next((k for k in derived if any(p.startswith(f"studio_{k}/") for p in paths)), derived[-1])
+    result = {k: v for k, v in snapshot.items() if k not in derived}
+    meta = dict(snapshot[current])
+    stages = sampling_stages(graph)
+    if stages:
+        params = {k: stages[0][k] for k in ("cfg", "sampler", "scheduler", "steps", "denoise", "seed")
+                  if stages[0].get(k) is not None}
+        result.update(params)
+        meta.update(params)
+        if current == "hires":
+            # 旧版本只在 hires 内保存实际参数，顶层和 up* 仍然是源图的值。
+            for field, value in (("upSteps", "steps"), ("upCfg", "cfg"), ("upDen", "denoise"),
+                                 ("upSampler", "sampler"), ("upScheduler", "scheduler")):
+                if value in params:
+                    result[field] = params[value]
+            meta.setdefault("scaleMode", "latent" if any(
+                isinstance(n, dict) and n.get("class_type") == "LatentUpscale" for n in graph.values()) else "pixel")
+    result[current] = meta
+    return result
+
+
+def _attach_loras(graph, model, clip, loras):
+    """在模型和 CLIP 两条链上按顺序挂载，模型专用节点不截断 CLIP。"""
+    nid = 30
+    for item in loras:
+        while str(nid) in graph:
+            nid += 1
+        sid = str(nid)
+        cw = float(item.get("clipWeight") or 0)
+        inputs = {"model": model, "lora_name": item["name"], "strength_model": float(item["weight"])}
+        if cw:
+            inputs.update(clip=clip, strength_clip=cw)
+            clip = [sid, 1]
+        graph[sid] = {"class_type": "LoraLoader" if cw else "LoraLoaderModelOnly", "inputs": inputs}
+        model = [sid, 0]
+    return model, clip
+
+
+def replay_workflow(source: dict, seed: int, prefix: str, loras: list[dict] | None = None) -> dict:
+    """重放已冻结的 Studio 图。保留逐阶段 Seed 偏移和全部图像、遮罩及缩放节点。"""
+    graph = deepcopy(source)
+    stages = sampling_stages(graph)
+    saves = [n["inputs"] for n in graph.values() if n.get("class_type") == "SaveImage"]
+    if not stages or not saves or any(type(s["seed"]) is not int for s in stages):
+        raise ValueError("缺少可重放的采样或保存节点")
+    delta = seed - stages[0]["seed"]
+    for stage in stages:
+        sampler = graph[stage["node"]]
+        field = "seed" if sampler["class_type"] == "KSampler" else "noise_seed"
+        sampler["inputs"][field] = stage["seed"] + delta
+    for save in saves:
+        save["filename_prefix"] = prefix
+    if loras is not None:
+        # 只在明确改变挂载时改线；保留原条件节点与遮罩路径。
+        samplers = [graph[s["node"]]["inputs"] for s in stages]
+        encoders = [n["inputs"] for n in graph.values() if n["class_type"] == "CLIPTextEncode"]
+        old = {key for key, node in graph.items() if node["class_type"] in ("LoraLoader", "LoraLoaderModelOnly")}
+
+        def root(nodes, field):
+            if not nodes or any(n.get(field) != nodes[0].get(field) for n in nodes):
+                raise ValueError("该工作流包含多条模型或 CLIP 链，无法安全调整 LoRA")
+            link = nodes[0].get(field)
+            seen = set()
+            while isinstance(link, list) and link and link[0] in old:
+                if link[0] in seen:
+                    raise ValueError("LoRA 节点存在循环引用")
+                seen.add(link[0])
+                link = graph[link[0]]["inputs"].get(field)
+            if not isinstance(link, list) or len(link) != 2 or link[0] not in graph:
+                raise ValueError("原模型或 CLIP 链缺失")
+            return link
+
+        model, clip = root(samplers, "model"), root(encoders, "clip")
+        for key in old:
+            del graph[key]
+        model, clip = _attach_loras(graph, model, clip, loras)
+        for sampler in samplers:
+            sampler["model"] = model
+        for encoder in encoders:
+            encoder["clip"] = clip
+    return graph
+
+
+def _text_negative(cfg, disabled):
+    return not disabled and float(cfg or 0) > 1.01
 
 
 def extreme_canvas(snap: dict, w: int, h: int, fw: int, fh: int) -> tuple[int, int] | None:
@@ -33,7 +157,7 @@ def build_workflow(snap: dict, prompt: str, neg: str, seed: int, w: int, h: int,
         "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": snap.get("clip"), "type": snap.get("clipType", "krea2"), "device": "default"}},
         "3": {"class_type": "VAELoader", "inputs": {"vae_name": snap.get("vae")}},
         "4": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": prompt}},
-        "5": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": neg}} if float(snap.get("cfg") or 1) > 1.01 and not snap.get("disableNeg")
+        "5": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": neg}} if _text_negative(snap.get("cfg"), snap.get("disableNeg"))
         else {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["4", 0]}},
         "6": {"class_type": "EmptyLatentImage", "inputs": {"width": lw, "height": lh, "batch_size": 1}},
         "7": {"class_type": "KSampler", "inputs": {
@@ -45,20 +169,7 @@ def build_workflow(snap: dict, prompt: str, neg: str, seed: int, w: int, h: int,
         "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["3", 0]}},
         "9": {"class_type": "SaveImage", "inputs": {"images": ["8", 0], "filename_prefix": prefix}},
     }
-    mo, co, n = ["1", 0], ["2", 0], 30
-    for l in loras:
-        sid = str(n)
-        n += 1
-        cw = float(l.get("clipWeight") or 0)
-        if cw != 0:          # 非零（含负值）都要走 LoraLoader，负权重是合法调节手段
-            g[sid] = {"class_type": "LoraLoader", "inputs": {"model": mo, "clip": co, "lora_name": l["name"],
-                                                             "strength_model": float(l["weight"]),
-                                                             "strength_clip": cw}}
-            mo, co = [sid, 0], [sid, 1]
-        else:
-            g[sid] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": mo, "lora_name": l["name"],
-                                                                      "strength_model": float(l["weight"])}}
-            mo = [sid, 0]
+    mo, co = _attach_loras(g, ["1", 0], ["2", 0], loras)
     g["4"]["inputs"]["clip"] = co
     if g["5"]["class_type"] == "CLIPTextEncode":
         g["5"]["inputs"]["clip"] = co
@@ -66,7 +177,7 @@ def build_workflow(snap: dict, prompt: str, neg: str, seed: int, w: int, h: int,
 
     up = 0.0 if direct else float(snap.get("up") or 1)
     plan = pass_plan(snap)
-    nid = 60
+    nid = max(60, 30 + len(loras))
 
     def add(cls: str, inputs: dict):
         nonlocal nid
@@ -108,10 +219,15 @@ def build_workflow(snap: dict, prompt: str, neg: str, seed: int, w: int, h: int,
             g["12"] = {"class_type": "LatentUpscaleBy", "inputs": {
                 "samples": ["7", 0], "upscale_method": "nearest-exact",
                 "scale_by": max(fw / max(w, 1), fh / max(h, 1))}}
+        up_cfg = float(snap.get("upCfg", snap.get("cfg", 1.0)))
+        up_neg = ["5", 0]
+        if _text_negative(up_cfg, snap.get("disableNeg")) != (g["5"]["class_type"] == "CLIPTextEncode"):
+            up_neg = (add("CLIPTextEncode", {"clip": co, "text": neg}) if up_cfg > 1.01
+                      else add("ConditioningZeroOut", {"conditioning": ["4", 0]}))
         g["13"] = {"class_type": "KSampler", "inputs": {
-            "model": mo, "positive": ["4", 0], "negative": ["5", 0], "latent_image": ["12", 0],
+            "model": mo, "positive": ["4", 0], "negative": up_neg, "latent_image": ["12", 0],
             "seed": seed + 11, "steps": int(snap.get("upSteps", 8)),
-            "cfg": float(snap.get("upCfg", snap.get("cfg", 1.0))),
+            "cfg": up_cfg,
             "sampler_name": snap.get("upSampler") or snap.get("sampler", "euler"),
             "scheduler": snap.get("upScheduler") or snap.get("scheduler", "simple"),
             "denoise": float(snap.get("upDen", 0.42))}}
@@ -251,10 +367,29 @@ def _clip_link(source: dict, link, depth: int = 0):
     return None
 
 
+def _stage_negative(source, sampler, add, cfg, text, disabled):
+    """只有目标阶段的条件模式改变时才重接，优先复用原 CLIP（包含 LoRA）。"""
+    link = sampler["negative"]
+    if text is None and not disabled:
+        return link
+    current = source[link[0]]
+    if not _text_negative(cfg, disabled):
+        if current["class_type"] == "ConditioningZeroOut":
+            return link
+        return add("ConditioningZeroOut", {"conditioning": sampler["positive"]})
+    if current["class_type"] == "CLIPTextEncode" and current["inputs"].get("text") == text:
+        return link
+    clip = _clip_link(source, link) or _clip_link(source, sampler["positive"])
+    if not clip:
+        raise ValueError("原作品缺少 CLIP 文本编码节点，无法连接反向提示词")
+    return add("CLIPTextEncode", {"clip": clip, "text": text})
+
+
 def build_inpaint_workflow(source: dict, image: str, mask: str, plan: dict,
                            seed: int, steps: int, denoise: float,
                            cfg: float | None, prefix: str,
-                           prompt_text: str | None = None, negative_text: str | None = None) -> dict:
+                           prompt_text: str | None = None, negative_text: str | None = None,
+                           *, inherited_negative: str | None = None, disable_negative: bool = False) -> dict:
     """涂抹局部重绘：裁剪放大 → 遮罩约束采样 → 解码回缩 → 按遮罩回贴原图。
 
     image / mask 为 ComfyUI input 下的相对路径；plan 来自 inpaint_plan()。
@@ -300,11 +435,17 @@ def build_inpaint_workflow(source: dict, image: str, mask: str, plan: dict,
         if not clip:
             raise ValueError("原作品缺少 CLIP 文本编码节点，无法替换提示词")
         positive_link = add("CLIPTextEncode", {"text": prompt_text, "clip": clip})
-    if negative_text is not None:
+    if negative_text == "" and not disable_negative:
+        # 兼容显式清空反向文本的请求：用空文本编码，不能再接回原图的负面词。
         clip = _clip_link(source, sampler["negative"]) or _clip_link(source, sampler["positive"])
         if not clip:
             raise ValueError("原作品缺少 CLIP 文本编码节点，无法替换反向提示词")
         negative_link = add("CLIPTextEncode", {"text": negative_text, "clip": clip})
+    elif negative_text is not None or cfg is not None or disable_negative:
+        actual_cfg = cfg if cfg is not None else sampler.get("cfg")
+        negative_link = _stage_negative(source, sampler, add, actual_cfg,
+                                        negative_text if negative_text is not None else inherited_negative,
+                                        disable_negative)
 
     x0, y0, cw, ch = int(plan["x"]), int(plan["y"]), int(plan["w"]), int(plan["h"])
     sw, sh = int(plan["sw"]), int(plan["sh"])
@@ -383,7 +524,8 @@ def build_hires_workflow(source: dict, image: str, plan: dict, seed: int,
                          denoise: float, denoise2: float, steps: int,
                          cfg: float | None, prefix: str,
                          sampler: str | None = None, scheduler: str | None = None,
-                         final_w: int | None = None, final_h: int | None = None) -> dict:
+                          final_w: int | None = None, final_h: int | None = None,
+                          *, negative_text: str | None = None, disable_negative: bool = False) -> dict:
     """后置二采：以成品图为起点逐轮放大重采样（latent 或像素放大），不改模型/LoRA/条件链。
 
     image 为 ComfyUI input 下的相对路径；plan 来自 hires_plan()。
@@ -424,6 +566,8 @@ def build_hires_workflow(source: dict, image: str, plan: dict, seed: int,
 
     if not plan.get("targets"):
         raise ValueError("后置二采缺少目标尺寸")
+    negative = _stage_negative(source, sampler_in, add, cfg if cfg is not None else sampler_in.get("cfg"),
+                               negative_text, disable_negative)
     tile = {"tile_size": 512, "overlap": 64, "temporal_size": 64, "temporal_overlap": 8}
     pixels = add("LoadImage", {"image": image})
     for i, target in enumerate(plan["targets"]):
@@ -436,7 +580,7 @@ def build_hires_workflow(source: dict, image: str, plan: dict, seed: int,
             latent = add("VAEEncodeTiled", {**tile, "pixels": pixels, "vae": vae})
             latent = add("LatentUpscale", {"samples": latent, "upscale_method": "bislerp",
                                            "width": tw, "height": th, "crop": "disabled"})
-        inputs = {**sampler_in, "latent_image": latent, "seed": seed + i * 17,
+        inputs = {**sampler_in, "negative": negative, "latent_image": latent, "seed": seed + i * 17,
                   "steps": int(steps), "denoise": float(denoise if i == 0 else denoise2)}
         if cfg is not None:
             inputs["cfg"] = float(cfg)
