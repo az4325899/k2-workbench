@@ -2726,10 +2726,10 @@ async def ws_proxy(ws: WebSocket):
     await ws.accept()
     import aiohttp
     client_id = ws.query_params.get("clientId") or "krea-studio"
-    url = f"ws://127.0.0.1:8188/ws?clientId={client_id}"
     try:
+        url = core.comfy_ws_url(client_id)
         async with aiohttp.ClientSession() as sess:
-            async with sess.ws_connect(url, timeout=10) as up:
+            async with sess.ws_connect(url) as up:
                 async def down():
                     async for msg in up:
                         if msg.type == aiohttp.WSMsgType.TEXT:
@@ -2749,7 +2749,13 @@ async def ws_proxy(ws: WebSocket):
                         elif m.get("bytes") is not None:
                             await up.send_bytes(m["bytes"])
 
-                await asyncio.gather(down(), up_())
+                pumps = [asyncio.create_task(down()), asyncio.create_task(up_())]
+                try:
+                    await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    for pump in pumps:
+                        pump.cancel()
+                    await asyncio.gather(*pumps, return_exceptions=True)
     except (WebSocketDisconnect, Exception):
         pass
     finally:

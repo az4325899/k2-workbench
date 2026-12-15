@@ -362,6 +362,8 @@ def test_notes_migration_keeps_user_content(env, monkeypatch, tmp_path):
 
 def test_remote_does_not_overwrite_user_fields(env, monkeypatch, tmp_path):
     db, loras, root = env
+    # 只验证传入的远程字段，不访问样图服务。
+    db.set_settings({"autoPullSamples": False})
     (loras / "B.safetensors").write_bytes(b"x")
     aid = lib.asset_upsert_file("B.safetensors", str(loras / "B.safetensors"), "SHA2", 1, 0)
     lib.asset_update(aid, {"zh": "用户中文名", "effect": "用户效果", "weight": 0.55,

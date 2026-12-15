@@ -278,11 +278,22 @@ def test_comfy_launch_spawns_and_records_pid(tmp_path, monkeypatch):
     assert "main.py" in (tmp_path / "logs" / "comfy.log").read_text(encoding="utf-8", errors="replace")
     st = core.comfy_launch_status({"comfyDir": str(d)})
     assert st["has_main"] and st["launched_pid"] == r["pid"]
+    assert st["launching"] is True
     # 只结束我们自己拉起的这个 PID
     if os.name == "nt":
         subprocess.run(["taskkill", "/PID", str(r["pid"]), "/T", "/F"], capture_output=True)
     else:
         os.kill(r["pid"], 15)
+
+
+@pytest.mark.parametrize("base,expected", [
+    ("http://127.0.0.1:8188", "ws://127.0.0.1:8188/ws"),
+    ("http://localhost:18188/", "ws://localhost:18188/ws"),
+    ("https://example.invalid/proxy/comfy/", "wss://example.invalid/proxy/comfy/ws"),
+])
+def test_progress_uses_configured_comfy_endpoint(monkeypatch, base, expected):
+    monkeypatch.setattr(core, "COMFY", base)
+    assert core.comfy_ws_url("studio+1&tab=2") == expected + "?clientId=studio%2B1%26tab%3D2"
 
 
 def test_comfy_launch_routes(monkeypatch):

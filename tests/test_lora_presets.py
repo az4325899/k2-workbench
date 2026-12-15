@@ -176,6 +176,15 @@ def test_gallery_filter_by_lora_preset_members(env, tmp_path):
     # 组合其它筛选：只在该组成员内生效
     only_one = client.get(f"/api/images?lora_group={pid}&scope=all&q=不是").json()
     assert only_one["total"] == 0
+    # 合并后的跨页二采筛选也要保留 LoRA 组约束。
+    db.x("UPDATE images SET rating=5, fav=1 WHERE id IN (?,?)", (match1, extra))
+    db.x("UPDATE images SET rating=4 WHERE id=?", (match2,))
+    url = f"/api/images?lora_group={pid}&scope=all&rating=4&compact=2&limit=1"
+    pages = [client.get(url + f"&offset={offset}").json() for offset in (0, 1)]
+    assert [page["total"] for page in pages] == [2, 2]
+    assert {page["items"][0]["id"] for page in pages} == {match1, match2}
+    fav = client.get(url + "&fav=1").json()
+    assert fav["total"] == 1 and fav["items"][0]["id"] == match1
 
 
 def test_import_expands_each_prompt_per_lora_preset(env, monkeypatch):

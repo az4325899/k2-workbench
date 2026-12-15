@@ -888,16 +888,28 @@ def _launch_save(state: dict) -> None:
     os.replace(tmp, COMFY_LAUNCH_FILE)
 
 
+def comfy_ws_url(client_id: str) -> str:
+    """进度与任务使用同一个 ComfyUI 地址，保留反代的路径前缀。"""
+    url = urllib.parse.urlsplit(COMFY)
+    scheme = {"http": "ws", "https": "wss"}[url.scheme]
+    return urllib.parse.urlunsplit((scheme, url.netloc, url.path.rstrip("/") + "/ws",
+                                    urllib.parse.urlencode({"clientId": client_id}), ""))
+
+
 def _pid_alive(pid: int) -> bool:
     """只用 PID 判断我们自己拉起的进程是否还活着；不碰别人的进程。"""
     if not pid or pid <= 0:
         return False
     if os.name == "nt":
         try:
-            out = subprocess.run(["tasklist", "/FI", f"PID eq {int(pid)}", "/NH"],
-                                 capture_output=True, text=True, timeout=8).stdout
-            return str(int(pid)) in out
-        except Exception:
+            # 只等待这个 PID，不枚举进程，也不解析本地代码页的 tasklist 输出。
+            import _winapi
+            handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, int(pid))
+            try:
+                return _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_TIMEOUT
+            finally:
+                _winapi.CloseHandle(handle)
+        except (OSError, OverflowError, ValueError):
             return False
     try:
         os.kill(pid, 0)
