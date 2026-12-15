@@ -124,7 +124,7 @@ export const api = {
     return j<{ items: Task[]; total: number }>(`/api/tasks?${params}`, undefined, signal)
   },
   taskDetail: (id: number) => j<{ task: Task }>(`/api/task/detail?id=${id}`),
-  images: async (batch: number, f: { rating?: number; exact_rating?: number; fav?: number; lora?: string; ratio?: string; q?: string; scope?: string; sort?: string; limit?: number; offset?: number; unrated?: number; name?: string; unet?: string; source?: string; tag?: string; date_from?: number; date_to?: number; compact?: number; after_id?: number } = {}, signal?: AbortSignal) => {
+  images: async (batch: number, f: { rating?: number; exact_rating?: number; fav?: number; lora?: string; lora_group?: number; ratio?: string; q?: string; scope?: string; sort?: string; limit?: number; offset?: number; unrated?: number; name?: string; unet?: string; source?: string; tag?: string; date_from?: number; date_to?: number; compact?: number; after_id?: number } = {}, signal?: AbortSignal) => {
     const { exact_rating: exact, ...filters } = f
     const get = (params: typeof f) => {
       const qs = Object.entries(params).filter(([, v]) => v !== '' && v !== undefined && v !== null)
@@ -230,10 +230,12 @@ export const api = {
   loraPresets: () => j<{ items: LoraPreset[] }>('/api/lora/presets'),
   loraPresetSave: (body: { name?: string; items?: LoraPresetItem[]; imageId?: number; taskId?: number }) =>
     j<{ ok: boolean; preset: LoraPreset }>('/api/lora/presets', body),
-  loraPresetUpdate: (id: number, items: LoraPresetItem[]) =>
-    j<{ ok: boolean; preset: LoraPreset }>('/api/lora/presets/update', { id, items }),
+  loraPresetUpdate: (id: number, items: LoraPresetItem[], name?: string) =>
+    j<{ ok: boolean; preset: LoraPreset }>('/api/lora/presets/update', { id, items, ...(name === undefined ? {} : { name }) }),
   loraPresetRename: (id: number, name: string) => j<{ ok: boolean; preset: LoraPreset }>('/api/lora/presets/rename', { id, name }),
   loraPresetRemove: (id: number) => j<{ ok: boolean; removed: number }>('/api/lora/presets/remove', { id }),
+  loraPresetSample: (id: number, imageId: number) =>
+    j<{ ok: boolean; preset: LoraPreset }>('/api/lora/presets/sample', { id, imageId }),
   loraPresetApply: (id: number, scope = 'batch', batch = 0) =>
     j<{ ok: boolean; applied: number }>('/api/lora/presets/apply', { id, scope, batch }),
   setParam: (key: string, value: any, opts: { scope?: string; batch?: number; ids?: number[] } = {}) =>

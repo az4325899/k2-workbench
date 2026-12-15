@@ -91,6 +91,93 @@ def test_update_preset_changes_only_members(env):
     assert db.q("SELECT overrides FROM batches WHERE id=?", (bid,), one=True) == before
 
 
+def test_update_preset_can_rename_atomically_and_keep_legacy_cover(env):
+    client, db, _ = env
+    items = [{"name": "a.safetensors", "weight": 0.65, "clipWeight": -0.15}]
+    legacy = {"id": 5, "name": "作品1136 LoRA组合", "items": items}
+    plain = {"id": 6, "name": "另一组", "imageId": 900, "items": items}
+    db.set_settings({"loraPresets": [legacy, plain]})
+    route = "/api/lora/presets/update"
+    new_items = [{"name": "b.safetensors", "weight": 0.4, "clipWeight": 0.1}]
+    assert client.post(route, json={"id": 5, "name": "   ", "items": new_items}).status_code == 422
+    assert client.post(route, json={"id": 5, "name": "x" * 121, "items": new_items}).status_code == 422
+    r = client.post(route, json={"id": 5, "name": " 夜景组 ", "items": new_items}).json()
+    assert r["preset"] == {"id": 5, "name": "夜景组", "imageId": 1136, "items": new_items}
+    # 已有 imageId 的组改名不改封面来源；其余组和批次覆盖不受影响
+    r2 = client.post(route, json={"id": 6, "name": "另一组改名", "items": items}).json()
+    assert r2["preset"]["imageId"] == 900 and r2["preset"]["name"] == "另一组改名"
+    listed = client.get("/api/lora/presets").json()["items"]
+    assert [(x["id"], x["name"]) for x in listed] == [(5, "夜景组"), (6, "另一组改名")]
+    assert db.q("SELECT overrides FROM batches", one=True).get("overrides") is None
+
+
+def _insert_work(db, bid, out, name, loras):
+    path = out / f"{name}.png"
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + name.encode())
+    raw = loras if isinstance(loras, str) else json.dumps(loras, ensure_ascii=False)
+    db.x("INSERT INTO images(task_id,batch_id,path,w,h,seed,loras,prompt,created_at)"
+         " VALUES(?,?,?,?,?,?,?,?,?)", (1, bid, str(path), 64, 96, 1, raw, "p", 1))
+    return db.q("SELECT id FROM images ORDER BY id DESC LIMIT 1", one=True)["id"]
+
+
+def test_set_preset_sample_from_gallery_image(env, tmp_path, monkeypatch):
+    client, db, bid = env
+    out = tmp_path / "out"
+    out.mkdir(exist_ok=True)
+    monkeypatch.setattr(app_mod, "_allowed_file_roots", lambda: [str(out)])
+    items = [{"name": "a.safetensors", "weight": 0.6, "clipWeight": 0},
+             {"name": "b.safetensors", "weight": 0.3, "clipWeight": -0.1}]
+    r = client.post("/api/lora/presets", json={"name": "选样组", "items": items}).json()
+    pid = r["preset"]["id"]
+    img = _insert_work(db, bid, out, "sample-work", items)
+    assert client.post("/api/lora/presets/sample", json={"id": pid, "imageId": 99999}).status_code == 404
+    assert client.post("/api/lora/presets/sample", json={"id": 99999, "imageId": img}).status_code == 404
+    okr = client.post("/api/lora/presets/sample", json={"id": pid, "imageId": img})
+    assert okr.status_code == 200 and okr.json()["preset"]["imageId"] == img
+    listed = client.get("/api/lora/presets").json()["items"]
+    assert listed[0]["imageId"] == img
+    # 改名/改成员保留样图来源
+    upd = client.post("/api/lora/presets/update",
+                      json={"id": pid, "name": "选样组改名", "items": items}).json()["preset"]
+    assert upd["imageId"] == img and upd["name"] == "选样组改名"
+    # 作品文件缺失时不能设为样图
+    db.x("UPDATE images SET path=? WHERE id=?", (str(tmp_path / "missing.png"), img))
+    assert client.post("/api/lora/presets/sample", json={"id": pid, "imageId": img}).status_code == 404
+
+
+def test_gallery_filter_by_lora_preset_members(env, tmp_path):
+    client, db, bid = env
+    out = tmp_path / "out"
+    out.mkdir(exist_ok=True)
+    items = [{"name": "a.safetensors", "weight": 0.7, "clipWeight": 0},
+             {"name": "b.safetensors", "weight": 0.4, "clipWeight": 0.1}]
+    pid = client.post("/api/lora/presets", json={"name": "双挂组", "items": items}).json()["preset"]["id"]
+    match1 = _insert_work(db, bid, out, "m1", [{"name": "a.safetensors", "weight": 0.2},
+                                                {"name": "b.safetensors", "weight": 0.9}])
+    match2 = _insert_work(db, bid, out, "m2", [{"name": "b.safetensors", "weight": 0.5},
+                                                {"name": "a.safetensors", "weight": 0.5, "clipWeight": 0.2}])
+    only_a = _insert_work(db, bid, out, "only-a", [{"name": "a.safetensors", "weight": 0.5}])
+    extra = _insert_work(db, bid, out, "extra", [{"name": "a.safetensors"}, {"name": "b.safetensors"},
+                                                  {"name": "c.safetensors"}])
+    swapped = _insert_work(db, bid, out, "swapped", [{"name": "a.safetensors"}, {"name": "c.safetensors"}])
+    _insert_work(db, bid, out, "bad-json", "not-json")
+    _insert_work(db, bid, out, "null-item", [{"name": "b.safetensors"}, {"foo": "x"}])
+    _insert_work(db, bid, out, "dup", [{"name": "a.safetensors"}, {"name": "a.safetensors"}])
+    r = client.get(f"/api/images?lora_group={pid}&scope=all&limit=50")
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert {x["id"] for x in data["items"]} == {match1, match2}
+    assert data["total"] == 2
+    for iid in (only_a, extra, swapped):
+        assert iid not in {x["id"] for x in data["items"]}
+    # 不存在的组 = 空结果，不会退化成全部作品
+    none = client.get("/api/images?lora_group=999999&scope=all&limit=50").json()
+    assert none["total"] == 0 and none["items"] == []
+    # 组合其它筛选：只在该组成员内生效
+    only_one = client.get(f"/api/images?lora_group={pid}&scope=all&q=不是").json()
+    assert only_one["total"] == 0
+
+
 def test_import_expands_each_prompt_per_lora_preset(env, monkeypatch):
     client, db, bid = env
     presets = [{"id": i, "name": f"组{i}",

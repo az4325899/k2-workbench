@@ -8,7 +8,7 @@ import Viewer from './Viewer.vue'
 import InspectorDetail from '../inspector/InspectorDetail.vue'
 import ProjectPanel from './ProjectPanel.vue'
 import { S, say, sayAction, sayReview, revealWork, openBatchTasks, boot } from '../stores/useApp'
-import { api, ApiError, type ImageRow, type ReviewFolder, type ReviewMark } from '../api'
+import { api, ApiError, type ImageRow, type LoraPreset, type ReviewFolder, type ReviewMark } from '../api'
 import { useDialogFocus } from '../stores/useDialog'
 
 type Layout = 'auto' | 'big' | 'masonry' | 'single'
@@ -18,16 +18,24 @@ const LS = (k: string) => 'ks_g_' + k
 const saved = (() => { try { return JSON.parse(localStorage.getItem(LS('filters')) || '{}') } catch { return {} } })()
 const requestedBatch = S.galleryBatch
 S.galleryBatch = null
-const emptyFilters = { q: '', unet: '', rating: 0, fav: false, ratio: '', days: 0 }
+const requestedLoraGroup = Number(S.galleryLoraGroup || 0)
+S.galleryLoraGroup = 0
+const requestedPick = S.gallerySamplePick
+S.gallerySamplePick = null
+/** 选样模式：从 LoRA 组进入时非空，点击作品直接设为该组样图 */
+const samplePick = ref<{ id: number; name: string } | null>(requestedPick)
+const emptyFilters = { q: '', unet: '', rating: 0, fav: false, ratio: '', days: 0, loraGroup: 0 }
 const reviewFilters = [{ v: 'all', t: 'All' },
   ...Array.from({ length: 5 }, (_, i) => ({ v: String(i + 1), t: `${i + 1}星` })), { v: 'fav', t: '喜欢' }]
 // 常规入口恢复画廊的筛选。从工作台进入时先显示目标批次的全部作品。
 const savedBatch = saved.picked === true && saved.batch != null ? Number(saved.batch) : 0
+const incomingGroup = requestedLoraGroup || requestedPick?.id || 0
 const f = reactive(requestedBatch === null ? {
   q: saved.q || '', unet: saved.unet || '', batch: savedBatch,
   rating: !saved.fav && [1, 2, 3, 4, 5].includes(Number(saved.rating)) ? Number(saved.rating) : 0,
   fav: !!saved.fav, ratio: saved.ratio || '', days: Number(saved.days || 0),
-} : { ...emptyFilters, batch: requestedBatch })
+  loraGroup: incomingGroup || Number(saved.loraGroup || 0),
+} : { ...emptyFilters, batch: requestedBatch, loraGroup: incomingGroup })
 const reviewFilter = computed({
   get: () => f.fav ? 'fav' : f.rating ? String(f.rating) : 'all',
   set: value => { f.fav = value === 'fav'; f.rating = Number(value) || 0 },
@@ -152,6 +160,11 @@ onUnmounted(() => window.clearInterval(pollTimer))
 function emptyFacets() { return { models: [], sources: [], ratios: [], tags: [] } }
 /* 筛选项来自库里真实出现过的值（避免选出永远 0 条的模型） */
 const facets = ref<Awaited<ReturnType<typeof api.galleryFacets>>>(emptyFacets())
+/* LoRA 组筛选：按组成员名集合匹配作品实际挂载的 LoRA */
+const loraGroupOpts = ref<LoraPreset[]>([])
+async function loadLoraGroupOpts() {
+  try { loraGroupOpts.value = (await api.loraPresets()).items || [] } catch { /* 保持已有选项 */ }
+}
 async function loadFacets() {
   const batch = f.batch
   const request = ++facetsRevision
@@ -166,6 +179,7 @@ function query(offset: number) {
   return {
     ...(f.q ? { q: f.q } : {}), ...(f.unet ? { unet: f.unet } : {}),
     ...(f.rating ? { exact_rating: f.rating } : {}), ...(f.fav ? { fav: 1 } : {}),
+    ...(f.loraGroup ? { lora_group: f.loraGroup } : {}),
     ...(f.ratio ? { ratio: f.ratio } : {}), ...(d ? { date_from: d } : {}),
     ...(sort.value ? { sort: sort.value } : {}),
     scope: f.batch ? 'batch' : 'all', compact: 2, limit: PAGE, offset,
@@ -352,6 +366,11 @@ function toggleSel(im: ImageRow, e?: MouseEvent) {
   lastPick.value = im.id
 }
 function onCardClick(im: ImageRow, e: MouseEvent) {
+  if (samplePick.value) {
+    e.preventDefault()
+    void chooseSampleWork(im)
+    return
+  }
   if (e.shiftKey || e.ctrlKey || e.metaKey) {
     e.preventDefault()
     toggleSel(im, e)
@@ -360,6 +379,29 @@ function onCardClick(im: ImageRow, e: MouseEvent) {
   lastPick.value = im.id
   focus.value = Math.max(0, rows.value.findIndex(x => x.id === im.id))
   showDetail(im.id)
+}
+const choosingId = ref(0)
+async function chooseSampleWork(im: ImageRow) {
+  const pick = samplePick.value
+  if (!pick || choosingId.value) return
+  choosingId.value = im.id
+  try {
+    await api.loraPresetSample(pick.id, im.id)
+    say(`已将作品 #${im.id} 设为 LoRA 组「${pick.name}」的样图`)
+    samplePick.value = null
+    localStorage.setItem('ks_mc_tab', 'groups')
+    S.ws = 'lora'
+  } catch (e: any) {
+    say('设为样图失败：' + (e?.message || '未知错误'))
+  } finally {
+    choosingId.value = 0
+  }
+}
+function cancelSamplePick() {
+  if (choosingId.value) return
+  samplePick.value = null
+  localStorage.setItem('ks_mc_tab', 'groups')
+  S.ws = 'lora'
 }
 const updating = reactive(new Set<number>())
 const detailVersion = ref(0)
@@ -625,6 +667,7 @@ function openViewer(im?: ImageRow) {
   viewerIdx.value = Math.max(0, i)
 }
 function onCardDoubleClick(im: ImageRow, e: MouseEvent) {
+  if (samplePick.value) return
   if (!e.shiftKey && !e.ctrlKey && !e.metaKey) openViewer(im)
 }
 function closeViewer() { viewerIdx.value = -1 }
@@ -913,6 +956,7 @@ onMounted(() => {
   }
   load()
   loadFacets()
+  loadLoraGroupOpts()
 })
 let unsubScroll: (() => void) | null = null
 onUnmounted(() => {
@@ -927,7 +971,7 @@ onUnmounted(() => {
 function clearFilters() {
   Object.assign(f, emptyFilters)
 }
-const activeFilters = computed(() => [f.q, f.unet, f.rating, f.fav, f.ratio, f.days].filter(Boolean).length)
+const activeFilters = computed(() => [f.q, f.unet, f.rating, f.fav, f.ratio, f.days, f.loraGroup].filter(Boolean).length)
 const shortName = (v: string) => (v || '').replace(/\.(safetensors|gguf|ckpt)$/i, '')
 /** 卡片角标：让精修/重绘出来的作品在网格里能一眼分辨 */
 const ORIGIN_LBL: Record<string, string> = { refine: '精修', regen: '重绘' }
@@ -945,6 +989,13 @@ const ratioOpts = computed(() => {
 
 <template>
   <main class="gal">
+    <div v-if="samplePick" class="gpickbar" role="status">
+      <Icon n="image" :s="15" />
+      <b>为 LoRA 组「{{ samplePick.name }}」选择样图</b>
+      <span class="hint">已按本组成员筛选作品；点击任意作品即设为该组样图{{ f.loraGroup ? '' : '（当前显示全部作品）' }}。</span>
+      <div class="grow"></div>
+      <button class="ghost tiny" :disabled="!!choosingId" @click="cancelSamplePick">取消并返回</button>
+    </div>
     <!-- 视图条：布局 / 密度 / 排序 -->
     <div class="gbar">
       <b class="ttl">作品画廊</b>
@@ -996,6 +1047,14 @@ const ratioOpts = computed(() => {
         <option value="">全部模型（{{ facets.models.length }}）</option>
         <option v-if="f.unet && !facets.models.some(m => m.v === f.unet)" :value="f.unet">{{ shortName(f.unet) }}</option>
         <option v-for="m in facets.models" :key="m.v" :value="m.v">{{ shortName(m.v) }} · {{ m.n }}</option>
+      </select>
+      <select v-model.number="f.loraGroup" aria-label="LoRA 组" class="w180"
+              title="按 LoRA 组筛选：作品实际挂载的 LoRA 名称集合与该组成员完全一致">
+        <option :value="0">全部 LoRA 组</option>
+        <option v-if="f.loraGroup && !loraGroupOpts.some(g => g.id === f.loraGroup)" :value="f.loraGroup">
+          {{ samplePick?.id === f.loraGroup ? samplePick.name : `LoRA 组 #${f.loraGroup}` }}
+        </option>
+        <option v-for="g in loraGroupOpts" :key="g.id" :value="g.id">{{ g.name }} · {{ g.items.length }} 个</option>
       </select>
       <span class="vf"></span>
       <Seg v-model="reviewFilter" class="review-filter" aria-label="星级与喜欢" :options="reviewFilters" />
@@ -1061,7 +1120,7 @@ const ratioOpts = computed(() => {
         <!-- 瀑布流 -->
         <div v-if="layout === 'masonry'" class="mason" :style="{ columnCount: cols, columnGap: gap + 'px', '--card-gap': gap + 'px' }">
           <figure v-for="im in rows" :key="im.id" :data-gid="im.id" class="card"
-                  :class="{ sel: sel.has(im.id), cur: im.id === S.detailId }"
+                  :class="{ sel: sel.has(im.id), cur: im.id === S.detailId, picking: !!samplePick, pending: choosingId === im.id }"
                   @mouseenter="hoverId = im.id" @mouseleave="hoverId = 0" @click="onCardClick(im, $event)"
                   @dblclick="onCardDoubleClick(im, $event)" @contextmenu="openCtx(im, $event)">
             <button class="pick" :class="{ on: sel.has(im.id) }" :aria-pressed="sel.has(im.id)"
@@ -1072,6 +1131,7 @@ const ratioOpts = computed(() => {
               <Icon n="star" :s="12" aria-hidden="true" />{{ im.rating }}
             </span>
             <span v-if="ORIGIN_LBL[im.origin || '']" class="origin-badge">{{ ORIGIN_LBL[im.origin!] }}</span>
+            <span v-if="samplePick" class="picktag">{{ choosingId === im.id ? '正在设为样图…' : '设为样图' }}</span>
             <img :src="`/api/thumb?id=${im.id}`" :width="im.w || undefined" :height="im.h || undefined" loading="lazy" alt="" />
 
             <div class="ratebar" @click.stop @dblclick.stop>
@@ -1089,7 +1149,7 @@ const ratioOpts = computed(() => {
         <!-- 网格 / 单张 -->
         <div v-else class="grid" :style="gridStyle">
           <figure v-for="im in rows" :key="im.id" :data-gid="im.id" class="card"
-                  :class="{ sel: sel.has(im.id), cur: im.id === S.detailId, crop }"
+                  :class="{ sel: sel.has(im.id), cur: im.id === S.detailId, crop, picking: !!samplePick, pending: choosingId === im.id }"
                   @mouseenter="hoverId = im.id" @mouseleave="hoverId = 0" @click="onCardClick(im, $event)"
                   @dblclick="onCardDoubleClick(im, $event)" @contextmenu="openCtx(im, $event)">
             <button class="pick" :class="{ on: sel.has(im.id) }" :aria-pressed="sel.has(im.id)"
@@ -1100,6 +1160,7 @@ const ratioOpts = computed(() => {
               <Icon n="star" :s="12" aria-hidden="true" />{{ im.rating }}
             </span>
             <span v-if="ORIGIN_LBL[im.origin || '']" class="origin-badge">{{ ORIGIN_LBL[im.origin!] }}</span>
+            <span v-if="samplePick" class="picktag">{{ choosingId === im.id ? '正在设为样图…' : '设为样图' }}</span>
             <img :src="`/api/thumb?id=${im.id}`" :width="im.w || undefined" :height="im.h || undefined" loading="lazy" alt="" />
             <div class="ov">
               <span class="mono">#{{ String(im.task_id).padStart(3, '0') }}</span>
@@ -1123,7 +1184,10 @@ const ratioOpts = computed(() => {
           <button class="ghost" @click="load()">重试</button>
         </div>
         <div v-else-if="!pageRows.length" class="empty" role="status">
-          <b>没有匹配的作品</b><span>调整筛选或切换到「全部批次」</span>
+          <b>没有匹配的作品</b>
+          <span v-if="samplePick">LoRA 组「{{ samplePick.name }}」下没有符合当前筛选的作品；可清除 LoRA 组筛选，从全部作品里选择。</span>
+          <span v-else>调整筛选或切换到「全部批次」</span>
+          <button v-if="f.loraGroup" class="ghost tiny" @click="f.loraGroup = 0">清除 LoRA 组筛选</button>
         </div>
         <div v-if="hasMore" ref="moreEl" class="morebar">
           <template v-if="moreError">
@@ -1375,6 +1439,20 @@ const ratioOpts = computed(() => {
   border-radius:var(--r-sm);color:var(--text-secondary);font-size:var(--fs-11-5)}
 .chipbtn.on{color:var(--accent);border-color:rgba(210,245,120,.4)}
 .chipbtn:disabled{opacity:.45}
+
+/* 从 LoRA 组进入画廊选样 */
+.gpickbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 14px;background:var(--bg-elevated);
+  border-bottom:1px solid var(--border-subtle);font-size:var(--fs-card);flex:0 0 auto}
+.gpickbar b{font-weight:600;color:var(--text-primary)}
+.gpickbar .hint{color:var(--text-group);font-size:var(--fs-hint)}
+.gpickbar .grow{flex:1}
+.gpickbar button{font-size:var(--fs-11-5);padding:3px 8px;white-space:nowrap}
+.card.picking{cursor:pointer}
+.picktag{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);z-index:3;display:inline-flex;align-items:center;
+  padding:4px 10px;border:1px solid var(--border-selected);border-radius:var(--r-sm);background:#0b0c0ee6;
+  color:var(--text-primary);font-size:var(--fs-card);white-space:nowrap;pointer-events:none;
+  opacity:0;transition:opacity var(--dur) var(--ease)}
+.card.picking:hover .picktag,.card.picking.pending .picktag,.card.picking:focus-within .picktag{opacity:1}
 
 /* 多选条 */
 .gsel{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;margin:8px 12px 0;

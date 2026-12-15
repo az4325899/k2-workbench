@@ -40,7 +40,7 @@ from workflow_builder import (build_hires_workflow, build_inpaint_workflow,
                               inpaint_plan)
 from core import DB, SCH, notes, lora_lib, parse_prompts, now, jload, LORA_NOTES, SAMPLES
 
-APP_VERSION = "2.9.0"
+APP_VERSION = "2.9.1"
 app = FastAPI(title="Krea Studio", version=APP_VERSION)
 UPDATE_REPO = "az4325899/k2-workbench"
 # 标签库、作品列表等 JSON 体积变大后压缩返回，局域网/本机都能少传一半以上
@@ -320,12 +320,30 @@ def gallery_facets(batch: int = 0, scope: str = "batch"):
     return ok(models=models, sources=sources, ratios=ratios, tags=tags)
 
 
+def _lora_group_clause(group_id: int):
+    """按 LoRA 组筛选：作品的 LoRA 名称集合必须与该组成员完全一致（忽略顺序与权重）。"""
+    entry = next((x for x in (DB.get_settings().get("loraPresets") or [])
+                  if int(x.get("id") or 0) == int(group_id)), None)
+    names = sorted({str(it.get("name") or "").strip() for it in (entry or {}).get("items") or []
+                    if str(it.get("name") or "").strip()})
+    if not names:
+        return "0", []
+    marks = ",".join("?" * len(names))
+    sql = (f"(json_valid(i.loras) AND json_array_length(i.loras) = ? "
+           f"AND NOT EXISTS (SELECT 1 FROM json_each(i.loras) je "
+           f"WHERE json_extract(je.value, '$.name') IS NULL "
+           f"OR json_extract(je.value, '$.name') NOT IN ({marks})) "
+           f"AND (SELECT COUNT(DISTINCT json_extract(je.value, '$.name')) FROM json_each(i.loras) je "
+           f"WHERE json_extract(je.value, '$.name') IN ({marks})) = ?)")
+    return sql, [len(names), *names, *names, len(names)]
+
+
 @app.get("/api/images")
 def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", ratio: str = "", q: str = "",
            scope: str = "batch", sort: str = "", limit: int = 200, offset: int = 0,
            unrated: int = 0, has_more: int = 0, name: str = "", unet: str = "",
            source: str = "", tag: str = "", date_from: int = 0, date_to: int = 0,
-           compact: int = 0, after_id: int = 0, exact_rating: int = 0):
+           compact: int = 0, after_id: int = 0, exact_rating: int = 0, lora_group: int = 0):
     """作品查询：筛选/排序在数据库完成，支持分页及按作品 ID 读取新增页。"""
     where, args = [], []
     if scope == "all":
@@ -348,6 +366,10 @@ def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", rati
     if lora:
         where.append("LOWER(i.loras) LIKE ?")
         args.append("%" + lora.lower() + "%")
+    if lora_group:
+        clause, extra = _lora_group_clause(lora_group)
+        where.append(clause)
+        args.extend(extra)
     # 模型：按作品快照里真实使用的 UNET 精确匹配（不是当前工作台配置）
     if unet:
         where.append("(json_valid(i.snapshot) AND json_extract(i.snapshot,'$.unet') = ?)")
@@ -1232,6 +1254,30 @@ def lora_presets_list():
     return {"items": DB.get_settings().get("loraPresets") or []}
 
 
+class LoraPresetSampleReq(BaseModel):
+    id: int = Field(gt=0)
+    imageId: int = Field(gt=0)
+
+
+@app.post("/api/lora/presets/sample")
+def lora_presets_sample(p: LoraPresetSampleReq):
+    """把作品画廊里的一张作品设为 LoRA 组样图（imageId 引用作品，不复制文件）。"""
+    im = DB.q("SELECT id, path FROM images WHERE id=?", (p.imageId,), one=True)
+    if not im:
+        raise HTTPException(404, "作品不存在")
+    if not im.get("path") or not os.path.isfile(im["path"]):
+        raise HTTPException(404, "作品文件不存在")
+    with DB.lock, DB.conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        presets = _read_lora_presets(c)
+        entry = next((item for item in presets if int(item.get("id") or 0) == int(p.id)), None)
+        if entry is None:
+            raise HTTPException(404, "找不到这个 LoRA 组")
+        entry["imageId"] = int(p.imageId)
+        entry.pop("cover", None)
+        _write_lora_presets(c, presets)
+    return ok(preset=entry)
+
 @app.post("/api/lora/presets")
 def lora_presets_save(p: dict):
     """存一组 LoRA：可直接给 items，也可从某张作品/任务的实际挂载里提取。"""
@@ -1308,6 +1354,7 @@ class LoraPresetMemberEdit(BaseModel):
 
 class LoraPresetEdit(BaseModel):
     id: int = Field(gt=0)
+    name: str | None = None
     items: list[LoraPresetMemberEdit] = Field(min_length=1)
 
 
@@ -1317,12 +1364,23 @@ def lora_presets_update(p: LoraPresetEdit):
     names = {item["name"] for item in items}
     if "" in names or len(names) != len(items):
         raise HTTPException(422, "每一项都需要选择不同的 LoRA")
+    name = None
+    if p.name is not None:
+        name = p.name.strip()
+        if not 1 <= len(name) <= 120:
+            raise HTTPException(422, "组名须为 1–120 个字符")
     with DB.lock, DB.conn() as c:
         c.execute("BEGIN IMMEDIATE")
         presets = _read_lora_presets(c)
         entry = next((item for item in presets if item.get("id") == p.id), None)
         if entry is None:
             raise HTTPException(404, "找不到这个 LoRA 组")
+        if name is not None:
+            if not entry.get("imageId"):
+                source = re.fullmatch(r"作品(\d+) LoRA组合", entry.get("name") or "")
+                if source:
+                    entry["imageId"] = int(source[1])
+            entry["name"] = name
         entry["items"] = items
         _write_lora_presets(c, presets)
     return ok(preset=entry)

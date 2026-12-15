@@ -50,6 +50,9 @@ export const S = reactive({
   // 画廊定位：从工作台当前结果点进来时要聚焦的作品
   galleryFocus: 0,
   galleryFocusViewer: false,
+  // 从模型资源中心进入画廊：按 LoRA 组筛选；samplePick 非空时点击作品直接设为该组样图
+  galleryLoraGroup: 0,
+  gallerySamplePick: null as null | { id: number; name: string },
   matrixSource: null as { batch: number; imageId: number } | null,
   // 从作品画廊右键「送去图片重绘」交给图片重绘工作区选中的作品
   repaintTarget: null as { id: number } | null,
