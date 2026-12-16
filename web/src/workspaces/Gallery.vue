@@ -8,7 +8,7 @@ import Viewer from './Viewer.vue'
 import InspectorDetail from '../inspector/InspectorDetail.vue'
 import ProjectPanel from './ProjectPanel.vue'
 import { S, say, sayAction, sayReview, revealWork, openBatchTasks, boot, openHires } from '../stores/useApp'
-import { api, ApiError, type ImageRow, type LoraPreset, type ReviewFolder, type ReviewMark } from '../api'
+import { api, ApiError, imageFilename, type ImageFile, type ImageRow, type LoraPreset, type ReviewFolder, type ReviewMark } from '../api'
 import { useDialogFocus } from '../stores/useDialog'
 
 type Layout = 'auto' | 'big' | 'masonry' | 'single'
@@ -281,6 +281,10 @@ async function load(reset = true) {
   try {
     await appendPage(request)
     if (request !== revision) return
+    if (reset && f.q.trim() && !locateId.value && !samplePick.value && detailVisible.value) {
+      if (total.value === 1 && pageRows.value[0]) S.detailId = pageRows.value[0].id
+      else if (!pageRows.value.some(im => im.id === S.detailId)) S.detailId = 0
+    }
     if (reset && restoreInitialScroll) {
       if (located.value && S.detailId === located.value.id) await scrollToWork(located.value.id)
       else if (!locateId.value) await restoreScroll(request)
@@ -298,6 +302,7 @@ async function load(reset = true) {
   }
 }
 
+watch(() => f.q, () => { if (locateId.value) dismissLocation() }, { flush: 'sync' })
 watch(() => ({ ...f, sort: sort.value }), () => {
   clearTimeout(timer)
   restoreInitialScroll = false
@@ -408,6 +413,18 @@ function cancelSamplePick() {
 }
 const updating = reactive(new Set<number>())
 const detailVersion = ref(0)
+function applyRename(image: ImageFile) {
+  const row = pageRows.value.find(im => im.id === image.id)
+  const old = imageFilename(row?.path).toLowerCase()
+  if (row) Object.assign(row, image)
+  if (located.value?.id === image.id) Object.assign(located.value, image)
+  const term = f.q.trim().toLowerCase()
+  if (!term) return
+  // 用原文件名找到后改名，继续显示改名后的作品，而不是突然清空详情。
+  if (old && S.detailId === image.id && (term === old || term === old.replace(/\.[^.]+$/, '') || /^(文件名?|file)[:：]/.test(term))) {
+    f.q = '文件名:' + imageFilename(image.path)
+  } else void load()
+}
 function applyReview(image: ReviewMark) {
   const current = pageRows.value.find(x => x.id === image.id)
   if (current) Object.assign(current, image)
@@ -1018,6 +1035,9 @@ onUnmounted(() => {
 function clearFilters() {
   Object.assign(f, emptyFilters)
 }
+function searchAll() {
+  Object.assign(f, { ...emptyFilters, q: f.q, batch: 0 })
+}
 const activeFilters = computed(() => [f.q, f.unet, f.rating, f.minRating, f.fav, f.ratio, f.days, f.loraGroup].filter(Boolean).length)
 const shortName = (v: string) => (v || '').replace(/\.(safetensors|gguf|ckpt)$/i, '')
 /** 卡片角标：让精修/重绘出来的作品在网格里能一眼分辨 */
@@ -1090,9 +1110,9 @@ const ratioOpts = computed(() => {
 
     <!-- 筛选栏（独立一行，横向滚动，不换行不竖排文字） -->
     <div class="gfilter">
-      <input v-model="f.q" class="w180" placeholder="提示词 / 名称" aria-label="搜索提示词" />
-      
-      
+      <input v-model="f.q" type="search" placeholder="作品 # / 文件名 / 任务 / Seed / LoRA / 提示词" aria-label="搜索提示词"
+             title="搜文件名、任务名、提示词、LoRA 或预设名。精确查找：#3275、任务8697、Seed:522739987、文件名:樱桃"
+             @keydown.enter="!$event.isComposing && load()" />
       <select v-model="f.unet" aria-label="模型" class="w180">
         <option value="">全部模型（{{ facets.models.length }}）</option>
         <option v-if="f.unet && !facets.models.some(m => m.v === f.unet)" :value="f.unet">{{ shortName(f.unet) }}</option>
@@ -1182,7 +1202,11 @@ const ratioOpts = computed(() => {
             </span>
             <span v-if="ORIGIN_LBL[im.origin || '']" class="origin-badge">{{ ORIGIN_LBL[im.origin!] }}</span>
             <span v-if="samplePick" class="picktag">{{ choosingId === im.id ? '正在设为样图…' : '设为样图' }}</span>
-            <img :src="`/api/thumb?id=${im.id}`" :width="im.w || undefined" :height="im.h || undefined" loading="lazy" alt="" />
+            <img :src="`/api/thumb?id=${im.id}`" :width="im.w || undefined" :height="im.h || undefined" loading="lazy" :alt="imageFilename(im.path)" />
+            <div class="ov">
+              <span>作品 #{{ im.id }}</span><span v-if="im.task_id">任务 #{{ im.task_id }}</span>
+              <span class="mono dim">{{ im.w }}×{{ im.h }}</span>
+            </div>
 
             <div class="ratebar" @click.stop @dblclick.stop>
               <button v-for="n in 5" :key="n" class="ghost st" :class="{ on: (im.rating || 0) >= n }"
@@ -1211,9 +1235,9 @@ const ratioOpts = computed(() => {
             </span>
             <span v-if="ORIGIN_LBL[im.origin || '']" class="origin-badge">{{ ORIGIN_LBL[im.origin!] }}</span>
             <span v-if="samplePick" class="picktag">{{ choosingId === im.id ? '正在设为样图…' : '设为样图' }}</span>
-            <img :src="`/api/thumb?id=${im.id}`" :width="im.w || undefined" :height="im.h || undefined" loading="lazy" alt="" />
+            <img :src="`/api/thumb?id=${im.id}`" :width="im.w || undefined" :height="im.h || undefined" loading="lazy" :alt="imageFilename(im.path)" />
             <div class="ov">
-              <span class="mono">#{{ String(im.task_id).padStart(3, '0') }}</span>
+              <span>作品 #{{ im.id }}</span><span v-if="im.task_id">任务 #{{ im.task_id }}</span>
               <span class="mono dim">{{ im.w }}×{{ im.h }}</span>
             </div>
             <div class="ratebar" @click.stop @dblclick.stop>
@@ -1237,6 +1261,7 @@ const ratioOpts = computed(() => {
           <b>没有匹配的作品</b>
           <span v-if="samplePick">LoRA 组「{{ samplePick.name }}」下没有符合当前筛选的作品；可清除 LoRA 组筛选，从全部作品里选择。</span>
           <span v-else>调整筛选或切换到「全部批次」</span>
+          <button v-if="f.q.trim() && (f.batch || activeFilters > 1)" class="ghost tiny" @click="searchAll">保留关键词，在全部作品中搜索</button>
           <button v-if="f.loraGroup" class="ghost tiny" @click="f.loraGroup = 0">清除 LoRA 组筛选</button>
         </div>
         <div v-if="hasMore" ref="moreEl" class="morebar">
@@ -1250,7 +1275,7 @@ const ratioOpts = computed(() => {
 
       <aside v-if="detailVisible && S.detailId" class="gdetail" :style="{ width: detailW + 'px' }" @pointerdown.self>
         <div class="dresizer" title="拖动调整详情宽度" @pointerdown="addDetailWidth"></div>
-        <InspectorDetail :key="`${S.detailId}:${detailVersion}`" embedded :review-folder="reviewFolder" @review="applyReview" @locate="locateWork" />
+        <InspectorDetail :key="`${S.detailId}:${detailVersion}`" embedded :review-folder="reviewFolder" @review="applyReview" @locate="locateWork" @renamed="applyRename" />
       </aside>
       </div>
     </div>
@@ -1555,10 +1580,11 @@ const ratioOpts = computed(() => {
   border:1px solid color-mix(in srgb, var(--text-primary) 22%, transparent);pointer-events:none;
   backdrop-filter:blur(2px)}
 .rating-badge :deep(svg){color:var(--photo-star);fill:currentColor}
-.card .ov{position:absolute;inset:0 0 auto;display:flex;align-items:center;gap:6px;padding:10px 44px 9px 35px;
+.card .ov{position:absolute;inset:0 0 auto;display:flex;align-items:center;flex-wrap:wrap;gap:2px 7px;padding:9px 35px 12px;
   font-size:var(--fs-10);color:var(--photo-text);background:linear-gradient(#000b,transparent);opacity:0;
   overflow:hidden;white-space:nowrap;pointer-events:none;transition:opacity var(--dur) var(--ease)}
 .card:hover .ov,.card:focus-within .ov{opacity:1}
+.card:hover .origin-badge,.card:focus-within .origin-badge{opacity:0}
 .card .ov .dim{color:#ddd}
 .ratebar{position:absolute;left:50%;bottom:6px;z-index:2;display:flex;align-items:center;gap:1px;
   width:max-content;max-width:calc(100% - 12px);padding:2px;border:1px solid var(--photo-border);border-radius:5px;
@@ -1619,7 +1645,7 @@ const ratioOpts = computed(() => {
 .gal .gbar .segv button.on{background:none;box-shadow:inset 0 -2px var(--text-primary);color:var(--text-primary);font-weight:600}
 .gal .gbar.layout-settings{min-height:var(--studio-toolbar);background:var(--bg-app)}
 .gal .gfilter{flex-wrap:wrap;overflow:visible;background:var(--bg-app);gap:var(--sp2);padding:var(--sp2) var(--sp4)}
-.gal .gfilter input{flex:1 1 180px;max-width:340px}
+.gal .gfilter input{flex:1 1 260px;max-width:340px}
 .gal .gsel{margin:0;border:0;border-radius:0;border-bottom:1px solid var(--border-subtle);background:var(--bg-elevated);max-width:100%;align-self:stretch;overflow-x:auto}
 .gal .gsel .grp{padding:0;border:0}
 .gal .gsel button.on{background:var(--bg-selected);color:var(--text-primary);border-color:var(--border-selected)}

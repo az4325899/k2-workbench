@@ -1,13 +1,13 @@
 <script setup lang="ts">
 // 作品详情：完整提示词 + 实际参数 + 二次创作动作（只读历史，改动生成新任务）
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import Icon from '../components/Icon.vue'
 import { S, say, sayReview, refresh, revealWork, openHires } from '../stores/useApp'
-import { api, type ReviewFolder, type ReviewMark } from '../api'
+import { api, imageFilename, type ImageFile, type ReviewFolder, type ReviewMark } from '../api'
 import PromptModal from '../components/PromptModal.vue'
 
 const props = defineProps<{ embedded?: boolean; reviewFolder?: ReviewFolder }>()
-const emit = defineEmits<{ review: [image: ReviewMark]; locate: [id: number] }>()
+const emit = defineEmits<{ review: [image: ReviewMark]; locate: [id: number]; renamed: [image: ImageFile] }>()
 const reviewing = ref(false)
 const savingPreset = ref(false)
 const d = ref<any>(null)
@@ -17,6 +17,55 @@ const showPrompt = ref(false)
 const editLoras = ref(false)
 const draftLoras = ref<any[]>([])
 const newSeed = ref<number | null>(null)
+const filename = computed(() => imageFilename(d.value?.image?.path))
+const extension = computed(() => filename.value.match(/\.[^.]+$/)?.[0] || '')
+const stem = computed(() => filename.value.slice(0, filename.value.length - extension.value.length))
+const editingName = ref(false)
+const savingName = ref(false)
+const nameInput = ref<HTMLInputElement | null>(null)
+const nameDraft = ref('')
+const nameError = ref('')
+
+async function editName() {
+  nameDraft.value = stem.value
+  nameError.value = ''
+  editingName.value = true
+  await nextTick()
+  nameInput.value?.select()
+}
+function cancelName() {
+  if (!savingName.value) editingName.value = false
+}
+async function saveName() {
+  const id = d.value?.image?.id
+  if (savingName.value || !editingName.value || !id || id !== S.detailId) return
+  if (!nameDraft.value.trim()) { nameError.value = '请输入文件名'; return }
+  if (nameDraft.value === stem.value) return cancelName()
+  const revision = request
+  savingName.value = true
+  nameError.value = ''
+  try {
+    const { image } = await api.renameImage(id, nameDraft.value, filename.value)
+    if (revision === request && d.value?.image?.id === image.id) {
+      Object.assign(d.value.image, image)
+      editingName.value = false
+    }
+    const cached = S.images.find(im => im.id === image.id)
+    if (cached) Object.assign(cached, image)
+    emit('renamed', image)
+    say('原图已改名：' + imageFilename(image.path))
+  } catch (e: any) {
+    if (revision === request) nameError.value = e.message || '改名失败'
+    else say('原图改名失败：' + e.message)
+  } finally {
+    if (revision === request) savingName.value = false
+  }
+}
+function nameKey(e: KeyboardEvent) {
+  if (e.isComposing || e.keyCode === 229) return
+  if (e.key === 'Enter') { e.preventDefault(); void saveName() }
+  if (e.key === 'Escape') { e.preventDefault(); cancelName() }
+}
 
 function openPrompt() { showPrompt.value = true }
 function startEditLoras() {
@@ -39,6 +88,8 @@ const reading = ref(false)
 async function load() {
   const revision = ++request
   const id = S.detailId
+  editingName.value = savingName.value = false
+  nameError.value = ''
   d.value = null
   lineage.value = []
   sourceError.value = ''
@@ -205,7 +256,7 @@ ${neg.value}`)
 <template>
   <div class="dt scroll">
     <div class="hd">
-      <b class="mono">#{{ S.detailId }}</b>
+      <b class="mono">作品 #{{ S.detailId }}</b>
       <span class="mono dim">{{ d?.image?.w }}×{{ d?.image?.h }} · S:{{ d?.image?.seed }}</span>
       <div class="grow"></div>
       <button class="ghost tiny" :class="{ on: d?.image?.fav }" :title="d?.image?.fav ? '取消收藏' : '收藏'"
@@ -217,6 +268,23 @@ ${neg.value}`)
     <div v-if="msg" class="warn mono">{{ msg }}</div>
 
     <template v-if="d">
+      <div v-if="filename" class="file-row">
+        <template v-if="editingName">
+          <div class="file-edit">
+            <input ref="nameInput" v-model="nameDraft" aria-label="原图文件名" autocomplete="off"
+                   :maxlength="255 - extension.length" :disabled="savingName" @input="nameError = ''" @keydown.stop="nameKey" />
+            <span class="mono dim">{{ extension }}</span>
+            <button class="primary tiny" :disabled="savingName" @click="saveName">{{ savingName ? '保存中' : '保存' }}</button>
+            <button class="ghost tiny" :disabled="savingName" @click="cancelName">取消</button>
+          </div>
+          <div v-if="nameError" role="alert" class="file-error">{{ nameError }}</div>
+          <div v-else class="dim">保存会重命名文件夹里的原图，扩展名不变。</div>
+        </template>
+        <button v-else class="ghost file-name" :title="filename + ' · 点击修改原图文件名'"
+                aria-label="重命名原图文件" @click="editName">
+          <span>{{ filename }}</span><Icon n="edit" :s="14" />
+        </button>
+      </div>
       <!-- 星级 -->
       <div class="stars">
         <button v-for="n in 5" :key="n" class="ghost star" :class="{ on: n <= star }" :aria-label="`${n} 星`"
@@ -322,6 +390,7 @@ ${neg.value}`)
           </template>
           <span>输出</span><b class="mono">{{ d.image.w }}×{{ d.image.h }}</b>
           <span>耗时</span><b class="mono">{{ d.image.seconds ?? '—' }} s</b>
+          <span>任务</span><b class="ell" :title="d.task?.name">#{{ d.image.task_id }} · {{ d.task?.name || '未记录' }}</b>
           <span>文件</span><b class="mono ell" :title="d.image.path">{{ d.image.path || '未记录' }}</b>
         </div>
         <div v-for="(stage,i) in d.samplingStages" :key="stage.node" class="stage-info">
@@ -370,6 +439,18 @@ ${neg.value}`)
 .dim{color:var(--text-group)}
 .tiny{padding:0 6px;font-size:var(--fs-10);line-height:18px;background:transparent;border-color:var(--border-subtle);box-shadow:none}
 .tiny.on{color:var(--accent);border-color:rgba(210,245,120,.4)}
+.file-row{padding:5px 12px;border-bottom:1px solid var(--border-subtle);font-size:var(--fs-11);min-width:0}
+.file-name,.file-edit{display:flex;align-items:center;gap:6px;width:100%;min-width:0}
+.file-name{justify-content:space-between;text-align:left;background:transparent;border:0;box-shadow:none;
+  padding:3px 0;min-height:22px;height:auto;line-height:1.45;font-size:var(--fs-12);color:var(--text-primary)}
+.file-name span{min-width:0;white-space:normal;overflow-wrap:anywhere;user-select:text}
+.file-name svg{flex:none;color:var(--text-group)}
+.file-name:hover svg,.file-name:focus-visible svg{color:var(--accent)}
+.file-edit{margin-bottom:4px}
+.file-edit input{flex:1;min-width:0;height:26px;padding:0 6px;font-size:var(--fs-12)}
+.file-edit button{white-space:nowrap;flex:none;height:24px}
+.file-edit .primary{color:var(--accent);border-color:var(--accent)}
+.file-error{color:var(--warning);overflow-wrap:anywhere}
 .stars{display:flex;align-items:center;gap:var(--sp1);padding:var(--sp2) var(--studio-gutter);
   border-bottom:1px solid var(--border-subtle);min-width:0}
 .stars .tiny{flex:none;white-space:nowrap}

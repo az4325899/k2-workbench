@@ -65,6 +65,10 @@ export function loraPresetCover(preset: LoraPreset) {
   return id > 0 ? `/api/thumb?id=${id}` : ''
 }
 export type ReviewMark = { id: number; rating: number; fav: number }
+export type ImageFile = Pick<ImageRow, 'id' | 'path' | 'thumb'>
+export function imageFilename(path?: string) {
+  return (path || '').split(/[\\/]/).pop() || ''
+}
 export type ReviewFolder = 'rating' | 'fav'
 export type ReviewArchive = { root: string; copied: number; removed: number; failed: number; errors: string[] }
 export type ScopeView = { global: Settings; batch: Settings; tasks: ScopeTask[]; mixed: string[]; effective: Settings; plan?: OutputPlan }
@@ -156,6 +160,8 @@ export const api = {
     return slice(matches.slice(offset, offset + limit))
   },
   imageDetail: (id: number) => j<any>('/api/image/detail?id=' + id),
+  renameImage: (id: number, name: string, expectedName: string) =>
+    j<{ image: ImageFile }>('/api/image/rename', { id, name, expectedName }),
   imageSnapshot: (id: number) => j<{ snapshot: string }>('/api/image/snapshot?id=' + id),
   imageUpscale: (id: number, target: 3 | 4, batch: number) =>
     j<{ ok: boolean; task: number; batch: number; target: number; error?: string }>(

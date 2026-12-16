@@ -326,6 +326,10 @@ def _lora_group_clause(group_id: int):
     """按 LoRA 组筛选：作品的 LoRA 名称集合必须与该组成员完全一致（忽略顺序与权重）。"""
     entry = next((x for x in (DB.get_settings().get("loraPresets") or [])
                   if int(x.get("id") or 0) == int(group_id)), None)
+    return _lora_members_clause(entry)
+
+
+def _lora_members_clause(entry):
     names = sorted({str(it.get("name") or "").strip() for it in (entry or {}).get("items") or []
                     if str(it.get("name") or "").strip()})
     if not names:
@@ -338,6 +342,48 @@ def _lora_group_clause(group_id: int):
            f"AND (SELECT COUNT(DISTINCT json_extract(je.value, '$.name')) FROM json_each(i.loras) je "
            f"WHERE json_extract(je.value, '$.name') IN ({marks})) = ?)")
     return sql, [len(names), *names, *names, len(names)]
+
+
+def _gallery_search(q: str):
+    """明确的编号不做模糊匹配；纯数字优先作品，其次 Seed / 任务，再回退到普通文本。"""
+    match = re.fullmatch(r"(?:(作品|图片|id|任务|task|seed|种子|s)\s*[:：]?\s*)?([#＃]?)\s*([0-9]+)", q, re.I)
+    if match:
+        kind, mark, digits = match.groups()
+        digits = digits.lstrip("0") or "0"
+        if len(digits) > 19 or int(digits) > 2**63 - 1:
+            return "0", []
+        number = int(digits)
+        if (kind or "").lower() in ("seed", "种子", "s"):
+            return "i.seed=?", [number]
+        if (kind or "").lower() in ("task", "任务"):
+            return "i.task_id=?", [number]
+        if kind or mark or DB.q("SELECT 1 FROM images WHERE id=?", (number,), one=True):
+            return "i.id=?", [number]
+        if DB.q("SELECT 1 FROM images WHERE seed=? OR task_id=? LIMIT 1", (number, number), one=True):
+            return "(i.seed=? OR i.task_id=?)", [number, number]
+
+    # instr 按字面匹配，文件名中的 _、% 不被当成通配符。
+    term = q.lower()
+    only_file = re.fullmatch(r"(?:文件名?|file)[:：]\s*(.+)", term)
+    if only_file:
+        return "instr(lower(image_filename(i.path)), ?)>0", [only_file[1]]
+    fields = ("t.name", "image_filename(i.path)", "i.prompt", "t.prompt")
+    clauses = [f"instr(lower({field}), ?)>0" for field in fields]
+    params = [term] * len(fields)
+    aliases = [file for file, info in notes().items()
+               if isinstance(info, dict) and term in str(info.get("zh") or "").lower()]
+    # 只搜实际挂载的 LoRA 名称，不搜权重、JSON 键或整个冻结快照。
+    clauses.append(
+        "EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(i.loras) THEN i.loras ELSE '[]' END) l "
+        "WHERE l.type='object' AND (instr(lower(json_extract(l.value,'$.name')), ?)>0 "
+        "OR json_extract(l.value,'$.name') IN (SELECT value FROM json_each(?))))")
+    params.extend((term, json.dumps(aliases)))
+    for group in DB.get_settings().get("loraPresets") or []:
+        if term in str(group.get("name") or "").lower():
+            condition, args = _lora_members_clause(group)
+            clauses.append(condition)
+            params.extend(args)
+    return "(" + " OR ".join(clauses) + ")", params
 
 
 @app.get("/api/images")
@@ -404,10 +450,11 @@ def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", rati
             where.append("(i.ratio = ? OR (i.aspect IS NOT NULL AND i.aspect > 0 AND "
                          "ABS(i.aspect - ?) <= ?))")
             args.extend([str(ratio), round(a / b, 5), round(a / b * 0.04 + 0.0001, 5)])
+    q = q.strip()
     if q:
-        ql = "%" + q.strip().lower() + "%"
-        where.append("(LOWER(COALESCE(i.prompt,'')) LIKE ? OR LOWER(COALESCE(t.name,'')) LIKE ?)")
-        args.extend([ql, ql])
+        condition, params = _gallery_search(q)
+        where.append(condition)
+        args.extend(params)
     if after_id:
         where.append("i.id > ?")
         args.append(after_id)
@@ -2107,9 +2154,157 @@ def _review_source(row, root):
     if os.path.normcase(source).startswith(os.path.normcase(root + os.sep)):
         raise OSError("原图位于分类目录内")
     digest = _review_digest(source)
-    stem, ext = os.path.splitext(os.path.basename(source))
-    name = f"作品{row['id']}_{core.safe_name(stem, 60)}_{digest[:16]}{ext}"
-    return source, name, digest
+    return source, _review_filename(row["id"], source, digest), digest
+
+
+def _review_filename(image_id, path, digest):
+    stem, ext = os.path.splitext(os.path.basename(path))
+    return f"作品{image_id}_{core.safe_name(stem, 60)}_{digest[:16]}{ext}"
+
+
+class ImageRenameReq(BaseModel):
+    id: int = Field(gt=0, le=2**63 - 1)
+    name: str = Field(min_length=1, max_length=255)
+    expectedName: str | None = None
+
+
+_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".avif", ".gif"}
+
+
+def _image_new_stem(name, ext):
+    # 仅允许同目录内修改文件名；扩展名取自原图，而不是用户输入。
+    if re.search(r'[\x00-\x1f<>:"/\\|?*]', name):
+        raise HTTPException(422, '文件名不能包含路径、控制字符或 <>:"/\\|?*')
+    stem = name.strip()
+    if stem.lower().endswith(ext.lower()):
+        stem = stem[:-len(ext)]
+    elif os.path.splitext(stem)[1].lower() in _IMAGE_EXTENSIONS:
+        raise HTTPException(422, f"文件格式不能通过改名转换，请保留 {ext} 扩展名")
+    if not stem or stem.startswith(".") or stem.endswith((".", " ")):
+        raise HTTPException(422, "请输入有效的文件名，开头和结尾不能是点")
+    if re.fullmatch(r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³]", stem.split(".")[0].rstrip(), re.I):
+        raise HTTPException(422, "这是系统保留名称，请换一个文件名")
+    if len((stem + ext).encode("utf-16-le")) > 510:
+        raise HTTPException(422, "文件名过长，请缩短后重试")
+    return stem
+
+
+def _move_image_part(src, dst):
+    """同目录移动，不允许覆盖。回滚也使用相同的防覆盖规则。"""
+    if os.name == "nt":
+        os.rename(src, dst)
+    else:
+        os.link(src, dst)
+        try:
+            os.unlink(src)
+        except OSError:
+            os.unlink(dst)
+            raise
+
+
+def _image_rename_plan(row, stem, roots, review_root):
+    path, thumb = row["path"], row["thumb"]
+    old_stem, ext = os.path.splitext(os.path.basename(path))
+    new_path = os.path.join(os.path.dirname(path), stem + ext)
+    changes = [(path, new_path)]
+    if thumb and os.path.normcase(thumb) == os.path.normcase(path):
+        thumb = new_path
+    elif thumb and os.path.splitext(os.path.basename(thumb))[0] == old_stem:
+        # 小图与所有已生成的高清缓存一起移动，避免旧缓存被另一张同名作品复用。
+        new_thumb = os.path.join(os.path.dirname(thumb), stem + os.path.splitext(thumb)[1])
+        for sub in ("", *(f"lg{s}" for s in THUMB_STEPS if s > 640)):
+            folder = os.path.join(os.path.dirname(thumb), sub)
+            src = os.path.join(folder, os.path.basename(thumb))
+            dst = os.path.join(folder, os.path.basename(new_thumb))
+            if os.path.lexists(src):
+                changes.append((src, dst))
+            elif os.path.lexists(dst):
+                raise HTTPException(409, "目标缩略图已存在，请换一个名称")
+        thumb = new_thumb
+
+    if os.path.isdir(review_root):
+        _review_dir(os.path.dirname(review_root), os.path.basename(review_root))
+        _, old, digest = _review_source(row, review_root)
+        new = _review_filename(row["id"], new_path, digest)
+        if old != new:
+            for category in REVIEW_CATEGORIES:
+                folder = _review_dir(review_root, category)
+                src = os.path.join(folder, old)
+                if not os.path.lexists(src):
+                    continue
+                if os.path.islink(src) or not os.path.isfile(src) or _review_digest(src) != digest:
+                    raise HTTPException(409, f"「{category}」里的副本已被修改，已保留原状")
+                changes.append((src, os.path.join(folder, new)))
+    for src, dst in changes:
+        _safe(src, roots=roots)
+        if os.path.islink(src) or not os.path.isfile(src):
+            raise HTTPException(409, "作品或副本不是普通文件")
+        if os.path.lexists(dst) and not (os.path.normcase(src) == os.path.normcase(dst)
+                                         and not os.path.islink(dst) and os.path.samefile(src, dst)):
+            raise HTTPException(409, f"已存在同名文件「{os.path.basename(dst)}」，请换一个名称")
+        _safe(dst, must_exist=False, roots=roots)
+    return new_path, thumb, changes
+
+
+@app.post("/api/image/rename")
+def image_rename(r: ImageRenameReq):
+    """只改选中作品的磁盘文件与路径引用，不改任务名、原图内容或生成快照。"""
+    with REVIEW_LOCK:
+        roots, review_root = _allowed_file_roots(), _review_root()
+        moved = []
+        with DB.lock:
+            try:
+                with DB.conn() as c:
+                    c.execute("BEGIN IMMEDIATE")
+                    row = c.execute("SELECT i.id,i.task_id,i.path,i.thumb,t.status,t.out_path "
+                                    "FROM images i LEFT JOIN tasks t ON t.id=i.task_id WHERE i.id=?", (r.id,)).fetchone()
+                    if not row or not row["path"]:
+                        raise HTTPException(404, "作品没有可用的原图")
+                    if row["status"] == "saving":
+                        raise HTTPException(409, "正在保存，稍后再改名")
+                    old = row["path"]
+                    _safe(old, roots=roots)
+                    if os.path.islink(old) or not os.path.isfile(old):
+                        raise HTTPException(409, "原图不是普通文件")
+                    filename = os.path.basename(old)
+                    if r.expectedName is not None and filename != r.expectedName:
+                        raise HTTPException(409, "原图已被改名，请重新选中作品再试")
+                    base, ext = os.path.splitext(filename)
+                    if ext.lower() not in _IMAGE_EXTENSIONS:
+                        raise HTTPException(422, "只支持重命名图片文件")
+                    stem = _image_new_stem(r.name, ext)
+                    if stem == base:
+                        return ok(image={"id": r.id, "path": old, "thumb": row["thumb"]})
+                    path, thumb, changes = _image_rename_plan(row, stem, roots, review_root)
+                    # 同一路径可能使用不同斜杠。不能让另一条作品或回收站中的共享引用失效。
+                    paths = {os.path.normcase(os.path.abspath(p)) for pair in changes for p in pair}
+                    for other in c.execute("SELECT path,thumb FROM images WHERE id<>?", (r.id,)):
+                        if any(p and os.path.normcase(os.path.abspath(p)) in paths for p in other):
+                            raise HTTPException(409, "其他作品也引用了此文件或目标路径，未改名")
+                    for other in c.execute(
+                            "SELECT orig_path,json_extract(payload,'$.thumb') FROM image_trash "
+                            "WHERE json_valid(payload) AND json_valid(trash_path) AND json_extract(trash_path,'$.path') IS NULL"):
+                        if any(p and os.path.normcase(os.path.abspath(p)) in paths for p in other):
+                            raise HTTPException(409, "回收站中仍有作品共享该文件，未改名")
+                    for src, dst in changes:
+                        _move_image_part(src, dst)
+                        moved.append((src, dst))
+                    c.execute("UPDATE images SET path=?,thumb=? WHERE id=?", (path, thumb, r.id))
+                    if row["out_path"] and os.path.normcase(row["out_path"]) == os.path.normcase(old):
+                        c.execute("UPDATE tasks SET out_path=? WHERE id=?", (path, row["task_id"]))
+            except Exception as exc:
+                failures = []
+                for src, dst in reversed(moved):
+                    try:
+                        _move_image_part(dst, src)
+                    except OSError as undo:
+                        failures.append(f"「{os.path.basename(dst)}」未能移回：{undo}")
+                if failures:
+                    raise HTTPException(500, "改名失败，部分文件需手动恢复：" + "；".join(failures)) from exc
+                if isinstance(exc, OSError):
+                    raise HTTPException(409, f"无法改名，原文件已保留：{exc.strerror or exc}") from exc
+                raise
+    return ok(image={"id": r.id, "path": path, "thumb": thumb})
 
 
 def _sync_review_copies(rows, *, create=False):

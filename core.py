@@ -216,6 +216,9 @@ class DBH:
     def conn(self):
         c = sqlite3.connect(self.path, timeout=20, check_same_thread=False)
         c.row_factory = sqlite3.Row
+        # 历史作品可能混用两种目录分隔符；画廊只匹配文件名，不匹配父目录。
+        c.create_function("image_filename", 1, lambda path: (path or "").replace("\\", "/").rsplit("/", 1)[-1],
+                          deterministic=True)
         c.execute("PRAGMA journal_mode=WAL")
         return c
 
