@@ -224,6 +224,61 @@ def test_delete_batch_files_mode_removes(env):
     assert image["seed"] == 12345
 
 
+def test_gallery_batch_groups_filter_before_paging_and_preserve_works(env):
+    from fastapi.testclient import TestClient
+
+    db, out = env
+    a, _, first = _seed_image(db, out)
+    b, _, second = _seed_image(db, out)
+    other, _, third = _seed_image(db, out)
+    db.x("UPDATE images SET ratio='1:1'")
+    db.x("UPDATE batches SET archived=1 WHERE id=?", (b,))
+    originals = db.q("SELECT id, task_id, batch_id, path, snapshot FROM images ORDER BY id")
+    client = TestClient(app_mod.app)
+    url = "/api/batch/group"
+    result = client.post(url, json={"action": "create", "name": " EVA ", "ids": [a, b, a]}).json()
+    project = result["project"]
+    assert result["count"] == 2 and project != 1
+    catalog = client.get("/api/batches").json()
+    assert any(g["id"] == project and g["name"] == "EVA" for g in catalog["projects"])
+    assert {r["id"] for r in catalog["batches"] if r["project_id"] == project} == {a, b}
+    params = {"project": project, "scope": "all", "compact": 2, "limit": 1}
+    page = client.get("/api/images", params=params).json()
+    assert page["total"] == 2 and page["items"][0]["id"] == second
+    assert client.get("/api/images", params={**params, "offset": 1}).json()["items"][0]["id"] == first
+    assert client.get("/api/images", params={**params, "q": f"#{third}"}).json()["total"] == 0
+    assert client.get("/api/images", params={"project": 1}).json()["total"] == 1
+    facets = client.get("/api/gallery/facets", params={"project": project}).json()
+    assert facets["ratios"] == [{"v": "1:1", "n": 2}]
+    assert client.post(url, json={"action": "move", "project": project, "ids": [other]}).json()["count"] == 1
+    assert client.post(url, json={"action": "move", "project": 1, "ids": [a]}).json()["count"] == 1
+    assert client.post(url, json={"action": "rename", "project": project, "name": "EVA 2"}).is_success
+    assert db.q("SELECT name FROM projects WHERE id=?", (project,), one=True)["name"] == "EVA 2"
+    assert client.post(url, json={"action": "dissolve", "project": project}).json()["count"] == 2
+    assert all(r["project_id"] == 1 for r in db.q("SELECT project_id FROM batches"))
+    assert db.q("SELECT id, task_id, batch_id, path, snapshot FROM images ORDER BY id") == originals
+    assert all(Path(row["path"]).exists() for row in originals)
+
+
+def test_batch_group_rejects_duplicates_and_rolls_back_stale_selection(env):
+    from fastapi.testclient import TestClient
+
+    db, out = env
+    batch, _, _ = _seed_image(db, out)
+    client = TestClient(app_mod.app)
+    url = "/api/batch/group"
+    create = {"action": "create", "name": "EVA"}
+    assert client.post(url, json={**create, "ids": [batch, batch + 1]}).status_code == 409
+    assert len(db.q("SELECT * FROM projects")) == 1
+    project = client.post(url, json=create).json()["project"]
+    assert client.post(url, json={**create, "name": " eva "}).status_code == 409
+    move = {"action": "move", "project": project, "ids": [batch, batch + 1]}
+    assert client.post(url, json=move).status_code == 409
+    assert db.q("SELECT project_id FROM batches", one=True)["project_id"] == 1
+    assert client.post(url, json={"action": "dissolve", "project": 1}).status_code == 400
+    assert client.post(url, json={"action": "rename", "project": 1, "name": "X"}).status_code == 400
+
+
 def test_batch_delete_preview_counts_all_works_and_rechecks_active_tasks(env):
     from fastapi.testclient import TestClient
 

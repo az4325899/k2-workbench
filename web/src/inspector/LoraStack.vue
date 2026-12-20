@@ -1,18 +1,25 @@
 <script setup lang="ts">
 // LoRA 挂载栈：滑块 + 精确输入（双向）、恢复推荐权重、启停、拖拽排序、权重合计
 import { computed, ref, watch } from 'vue'
-import { S, say } from '../stores/useApp'
+import { S, type LoraMount } from '../stores/useApp'
 import Icon from '../components/Icon.vue'
 
-const props = defineProps<{ list: any[] }>()
-const emit = defineEmits<{ (e: 'add'): void; (e: 'commit', v: any[]): void }>()
+const props = defineProps<{ list: LoraMount[] }>()
+const emit = defineEmits<{ add: []; commit: [rows: LoraMount[], message?: string] }>()
 const dragIdx = ref(-1)
 const clipVisible = ref(localStorage.getItem('ks_loraClipVisible') !== '0')
 watch(clipVisible, value => localStorage.setItem('ks_loraClipVisible', value ? '1' : '0'))
 
-const list = computed(() => props.list || [])
-const sumOn = computed(() => local.value.filter((l: any) => l.on !== false)
-  .reduce((s: number, l: any) => s + Number(l.weight || 0), 0))
+// 只暂存正在输入的权重。成员、顺序和启停始终以检查器的列表为准。
+type Weight = 'weight' | 'clipWeight'
+const draft = ref<{ index: number; name: string; field: Weight; value: number }>()
+const rows = computed(() => {
+  const edit = draft.value
+  if (!edit) return props.list
+  return props.list.map((l, i) => i === edit.index && l.name === edit.name ? { ...l, [edit.field]: edit.value } : l)
+})
+const sumOn = computed(() => rows.value.filter(l => l.on !== false)
+  .reduce((s, l) => s + Number(l.weight || 0), 0))
 
 const broken = ref(new Set<string>())
 const imgOf = (n: string) => {
@@ -24,48 +31,22 @@ const recW = (n: string) => {
   return Number.isFinite(v) && v > 0 ? v : 0.8
 }
 
-function commit(next: any[]) {
-  dirty.value = true
-  emit('commit', next)
+function setW(index: number, v: number, field: Weight = 'weight') {
+  const row = props.list[index]
+  if (!row) return
+  const min = field === 'clipWeight' ? -1 : 0
+  draft.value = { index, name: row.name, field, value: Math.max(min, Math.min(3, +v.toFixed(3))) }
 }
-const local = ref<any[]>([])
-const dirty = ref(false)
-const shape = (rows: any[]) => JSON.stringify((rows || []).map((x: any) =>
-  [x.name, Number(x.weight), Number(x.clipWeight || 0), x.on !== false]))
-watch(list, v => {
-  // 保存回包可能还是上一版：用户刚改的值不能被旧数据覆盖
-  if (dirty.value) {
-    if (shape(v) !== shape(local.value)) return
-    dirty.value = false
-  }
-  local.value = (v || []).map((x: any) => ({ ...x }))
-}, { immediate: true, deep: true })
-function setW(i: number, v: number) {
-  local.value[i] = { ...local.value[i], weight: Math.max(0, Math.min(3, +v.toFixed(3))) }
-}
-function commitW() { commit(local.value.slice()) }
-function resetW(i: number) {
-  setW(i, recW(local.value[i].name))
-  commitW()
-}
-function resetClip(i: number) {
-  setClip(i, 0)
-  commitW()
-}
-function setClip(i: number, v: number) {
-  // CLIP 强度允许负值（真实节点支持），不截断为 0
-  local.value[i] = { ...local.value[i], clipWeight: Math.max(-1, Math.min(3, +v.toFixed(3))) }
+function commitW() {
+  if (!draft.value) return
+  emit('commit', rows.value)
+  draft.value = undefined
 }
 function toggleOn(i: number) {
-  const next = local.value.slice()
-  next[i] = { ...next[i], on: next[i].on === false }
-  commit(next)
+  emit('commit', props.list.map((l, j) => j === i ? { ...l, on: l.on === false } : l))
 }
 function remove(i: number) {
-  const next = local.value.slice()
-  next.splice(i, 1)
-  commit(next)
-  say('已移除 LoRA')
+  emit('commit', props.list.filter((_, j) => j !== i), '已移除 LoRA')
 }
 function startDrag(i: number, e: DragEvent) {
   dragIdx.value = i
@@ -76,23 +57,25 @@ function startDrag(i: number, e: DragEvent) {
 }
 function onDrop(i: number) {
   if (dragIdx.value < 0 || dragIdx.value === i) return
-  const next = local.value.slice()
+  const next = props.list.slice()
   const [m] = next.splice(dragIdx.value, 1)
-  next.splice(i, 0, m)
   dragIdx.value = -1
-  commit(next)
-  say('已调整 LoRA 顺序')
+  if (!m) return
+  next.splice(i, 0, m)
+  emit('commit', next, '已调整 LoRA 顺序')
 }
 function key(i: number, e: KeyboardEvent) {
+  const l = rows.value[i]
+  if (!l) return
   const st = e.shiftKey ? 0.1 : 0.01
-  if (e.key === 'ArrowUp' || e.key === 'ArrowRight') { e.preventDefault(); setW(i, list.value[i].weight + st); commitW() }
-  if (e.key === 'ArrowDown' || e.key === 'ArrowLeft') { e.preventDefault(); setW(i, list.value[i].weight - st); commitW() }
+  if (e.key === 'ArrowUp' || e.key === 'ArrowRight') { e.preventDefault(); setW(i, l.weight + st); commitW() }
+  if (e.key === 'ArrowDown' || e.key === 'ArrowLeft') { e.preventDefault(); setW(i, l.weight - st); commitW() }
 }
 </script>
 
 <template>
-  <div class="stack">
-    <div v-for="(l, i) in local" :key="l.name" class="lrow"
+  <div class="stack" @focusout="draft = undefined">
+    <div v-for="(l, i) in rows" :key="`${l.name}:${i}`" class="lrow"
          :class="{ off: l.on === false, drag: dragIdx === i }"
          @dragover.prevent @drop="onDrop(i)">
       <span class="grip" draggable="true" title="拖住这里调整执行顺序"
@@ -103,7 +86,7 @@ function key(i: number, e: KeyboardEvent) {
       <div class="main">
         <div class="top" draggable="false" @dragstart.stop.prevent>
           <span class="nm" :title="l.name">{{ S.notes[l.name]?.zh || l.name.replace('.safetensors', '') }}</span>
-          <button class="ghost tiny" title="恢复推荐权重" @click="resetW(i)">↺</button>
+          <button class="ghost tiny" title="恢复推荐权重" @click="setW(i, recW(l.name)); commitW()">↺</button>
           <input class="w mono" type="number" min="0" max="3" step="0.01" :value="l.weight" :aria-label="`${l.name} 模型权重`"
                  @input="setW(i, +($event.target as HTMLInputElement).value)" @change="commitW"
                  @keydown="key(i, $event)" />
@@ -118,15 +101,15 @@ function key(i: number, e: KeyboardEvent) {
         <div v-if="clipVisible" class="adv">
           <span class="mono">CLIP</span>
           <input class="w mono" type="number" min="-1" max="3" step="0.01" :value="l.clipWeight || 0"
-                 :aria-label="`${l.name} CLIP 权重`" @input="setClip(i, +($event.target as HTMLInputElement).value)" @change="commitW" />
+                 :aria-label="`${l.name} CLIP 权重`" @input="setW(i, +($event.target as HTMLInputElement).value, 'clipWeight')" @change="commitW" />
           <input class="advrange" type="range" min="-1" max="3" step="0.01" :value="l.clipWeight || 0"
-                 :aria-label="`${l.name} CLIP 权重滑块`" @input="setClip(i, +($event.target as HTMLInputElement).value)" @change="commitW" />
-          <button class="ghost tiny" :title="`${l.name} 重置 CLIP 权重`" @click="resetClip(i)">重置</button>
+                 :aria-label="`${l.name} CLIP 权重滑块`" @input="setW(i, +($event.target as HTMLInputElement).value, 'clipWeight')" @change="commitW" />
+          <button class="ghost tiny" :title="`${l.name} 重置 CLIP 权重`" @click="setW(i, 0, 'clipWeight'); commitW()">重置</button>
         </div>
       </div>
     </div>
 
-    <div v-if="!local.length" class="none">还没有挂载 LoRA —— 点下面「添加 LoRA」从资产库挑选</div>
+    <div v-if="!rows.length" class="none">还没有挂载 LoRA —— 点下面「添加 LoRA」从资产库挑选</div>
 
     <div class="foot">
       <button class="add" @click="emit('add')">+ 添加 LoRA</button>

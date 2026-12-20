@@ -7,8 +7,8 @@ import Seg from '../components/Seg.vue'
 import Viewer from './Viewer.vue'
 import InspectorDetail from '../inspector/InspectorDetail.vue'
 import ProjectPanel from './ProjectPanel.vue'
-import { S, say, sayAction, sayReview, revealWork, openBatchTasks, boot, openHires } from '../stores/useApp'
-import { api, ApiError, imageFilename, type ImageFile, type ImageRow, type LoraPreset, type ReviewFolder, type ReviewMark } from '../api'
+import { S, say, sayAction, sayReview, copyOriginal, revealWork, openBatchTasks, boot, openHires, loadLoraPresets } from '../stores/useApp'
+import { api, ApiError, imageFilename, type ImageFile, type ImageRow, type ReviewFolder, type ReviewMark } from '../api'
 import { useDialogFocus } from '../stores/useDialog'
 
 type Layout = 'auto' | 'big' | 'masonry' | 'single'
@@ -32,11 +32,12 @@ const savedBatch = saved.picked === true && saved.batch != null ? Number(saved.b
 const incomingGroup = requestedLoraGroup || requestedPick?.id || 0
 const f = reactive(requestedBatch === null ? {
   q: saved.q || '', unet: saved.unet || '', batch: savedBatch,
+  project: !savedBatch && !incomingGroup && S.projects.some(p => p.id === saved.project) ? Number(saved.project) : 0,
   rating: !saved.fav && [1, 2, 3, 4, 5].includes(Number(saved.rating)) ? Number(saved.rating) : 0,
   minRating: !saved.fav && !saved.rating && saved.minRating === 4 ? 4 : 0,
   fav: !!saved.fav, ratio: saved.ratio || '', days: Number(saved.days || 0),
   loraGroup: incomingGroup || Number(saved.loraGroup || 0),
-} : { ...emptyFilters, batch: requestedBatch, loraGroup: incomingGroup })
+} : { ...emptyFilters, batch: requestedBatch, project: 0, loraGroup: incomingGroup })
 const reviewFilter = computed({
   get: () => f.fav ? 'fav' : f.minRating ? '4+' : f.rating ? String(f.rating) : 'all',
   set: value => { f.fav = value === 'fav'; f.rating = Number(value) || 0; f.minRating = value === '4+' ? 4 : 0 },
@@ -102,12 +103,15 @@ function showDetail(id: number, temporary = false) {
   temporaryDetail.value = temporary
   if (!temporary) detailOpen.value = true
 }
-function pickBatch(id: number) {
-  if (id === f.batch) {
+function pickBatch(id: number, project = 0) {
+  if (locateId.value) dismissLocation()
+  if (id === f.batch && project === f.project) {
     load()
     loadFacets()
     return
   }
+  S.detailId = 0
+  f.project = project
   f.batch = id
 }
 const viewerIdx = ref(-1)
@@ -161,16 +165,11 @@ onUnmounted(() => window.clearInterval(pollTimer))
 function emptyFacets() { return { models: [], sources: [], ratios: [], tags: [] } }
 /* 筛选项来自库里真实出现过的值（避免选出永远 0 条的模型） */
 const facets = ref<Awaited<ReturnType<typeof api.galleryFacets>>>(emptyFacets())
-/* LoRA 组筛选：按组成员名集合匹配作品实际挂载的 LoRA */
-const loraGroupOpts = ref<LoraPreset[]>([])
-async function loadLoraGroupOpts() {
-  try { loraGroupOpts.value = (await api.loraPresets()).items || [] } catch { /* 保持已有选项 */ }
-}
 async function loadFacets() {
   const batch = f.batch
   const request = ++facetsRevision
   try {
-    const result = await api.galleryFacets(batch, batch ? 'batch' : 'all')
+    const result = await api.galleryFacets(batch, batch ? 'batch' : 'all', f.project)
     if (request === facetsRevision) facets.value = result
   } catch { /* 读取失败时保留同一批次的选项 */ }
 }
@@ -181,6 +180,7 @@ function query(offset: number) {
     ...(f.q ? { q: f.q } : {}), ...(f.unet ? { unet: f.unet } : {}),
     ...(f.rating ? { exact_rating: f.rating } : f.minRating ? { rating: f.minRating } : {}), ...(f.fav ? { fav: 1 } : {}),
     ...(f.loraGroup ? { lora_group: f.loraGroup } : {}),
+    ...(f.project ? { project: f.project } : {}),
     ...(f.ratio ? { ratio: f.ratio } : {}), ...(d ? { date_from: d } : {}),
     ...(sort.value ? { sort: sort.value } : {}),
     scope: f.batch ? 'batch' : 'all', compact: 2, limit: PAGE, offset,
@@ -309,10 +309,10 @@ watch(() => ({ ...f, sort: sort.value }), () => {
   prepareReload()
   timer = window.setTimeout(() => load(), 260)
 }, { flush: 'sync' })
-watch(() => f.batch, () => {
+watch([() => f.batch, () => f.project], () => {
   facets.value = emptyFacets()
   loadFacets()
-}, { flush: 'sync' })
+})
 
 /* 预加载哨兵位于画廊滚动容器内。每批结束后重新观察，覆盖内容不足一屏的情况。 */
 watch([stageEl, moreEl, loading, loadingMore, autoLoading, moreError, viewerIdx], ([stage, target, busy, adding, updating, error, viewer], _, cleanup) => {
@@ -522,6 +522,7 @@ async function saveSelLoraGroup() {
   if (!name) return
   try {
     const r = await api.loraPresetSave({ name, items, imageId })
+    void loadLoraPresets()
     say(`已存为「${r.preset.name}」，可在「LoRA 挂载管理 → 预设组」中应用`)
   } catch (e: any) { say('存组失败：' + e.message) }
 }
@@ -1020,7 +1021,7 @@ onMounted(() => {
   }
   load()
   loadFacets()
-  loadLoraGroupOpts()
+  void loadLoraPresets()
 })
 let unsubScroll: (() => void) | null = null
 onUnmounted(() => {
@@ -1036,7 +1037,7 @@ function clearFilters() {
   Object.assign(f, emptyFilters)
 }
 function searchAll() {
-  Object.assign(f, { ...emptyFilters, q: f.q, batch: 0 })
+  Object.assign(f, { ...emptyFilters, q: f.q, batch: 0, project: 0 })
 }
 const activeFilters = computed(() => [f.q, f.unet, f.rating, f.minRating, f.fav, f.ratio, f.days, f.loraGroup].filter(Boolean).length)
 const shortName = (v: string) => (v || '').replace(/\.(safetensors|gguf|ckpt)$/i, '')
@@ -1121,10 +1122,10 @@ const ratioOpts = computed(() => {
       <select v-model.number="f.loraGroup" aria-label="LoRA 组" class="w180"
               title="按 LoRA 组筛选：作品实际挂载的 LoRA 名称集合与该组成员完全一致">
         <option :value="0">全部 LoRA 组</option>
-        <option v-if="f.loraGroup && !loraGroupOpts.some(g => g.id === f.loraGroup)" :value="f.loraGroup">
+        <option v-if="f.loraGroup && !S.loraPresets.some(g => g.id === f.loraGroup)" :value="f.loraGroup">
           {{ samplePick?.id === f.loraGroup ? samplePick.name : `LoRA 组 #${f.loraGroup}` }}
         </option>
-        <option v-for="g in loraGroupOpts" :key="g.id" :value="g.id">{{ g.name }} · {{ g.items.length }} 个</option>
+        <option v-for="g in S.loraPresets" :key="g.id" :value="g.id">{{ g.name }} · {{ g.items.length }} 个</option>
       </select>
       <span class="vf"></span>
       <Seg v-model="reviewFilter" class="review-filter" aria-label="星级与喜欢" :options="reviewFilters" />
@@ -1147,7 +1148,7 @@ const ratioOpts = computed(() => {
               @click="openReviewFolders"><Icon n="folder" :s="14" /> {{ reviewOpening ? '同步中…' : '分类文件夹' }}</button>
       <button v-if="f.fav" class="chipbtn" :disabled="loading || selectingFavorites || !total"
               @click="askRefine(true)">{{ selectingFavorites ? '读取收藏…' : '精修当前筛选的收藏' }}</button>
-      <button class="chipbtn" :disabled="loading" @click="load(true)">{{ loading ? '读取中…' : '刷新' }}</button>
+      <button class="chipbtn" :disabled="loading" @click="load(true); loadLoraPresets()">{{ loading ? '读取中…' : '刷新' }}</button>
     </div>
 
     <!-- 多选操作条（与筛选栏独立） -->
@@ -1175,8 +1176,8 @@ const ratioOpts = computed(() => {
 
     <div class="gsplit">
       <aside class="gproj">
-        <button class="allbtn" :class="{ on: !f.batch }" @click="pickBatch(0)">全部批次</button>
-        <ProjectPanel mode="filter" :active-id="f.batch" @pick="pickBatch" />
+        <button class="allbtn" :class="{ on: !f.batch && !f.project }" @click="pickBatch(0)">全部批次</button>
+        <ProjectPanel mode="filter" :active-id="f.batch" :active-project="f.project" @pick="pickBatch" />
       </aside>
       <div class="gbody">
       <div ref="stageEl" class="gstage scroll" @scroll="onScroll">
@@ -1261,7 +1262,7 @@ const ratioOpts = computed(() => {
           <b>没有匹配的作品</b>
           <span v-if="samplePick">LoRA 组「{{ samplePick.name }}」下没有符合当前筛选的作品；可清除 LoRA 组筛选，从全部作品里选择。</span>
           <span v-else>调整筛选或切换到「全部批次」</span>
-          <button v-if="f.q.trim() && (f.batch || activeFilters > 1)" class="ghost tiny" @click="searchAll">保留关键词，在全部作品中搜索</button>
+          <button v-if="f.q.trim() && (f.batch || f.project || activeFilters > 1)" class="ghost tiny" @click="searchAll">保留关键词，在全部作品中搜索</button>
           <button v-if="f.loraGroup" class="ghost tiny" @click="f.loraGroup = 0">清除 LoRA 组筛选</button>
         </div>
         <div v-if="hasMore" ref="moreEl" class="morebar">
@@ -1275,12 +1276,14 @@ const ratioOpts = computed(() => {
 
       <aside v-if="detailVisible && S.detailId" class="gdetail" :style="{ width: detailW + 'px' }" @pointerdown.self>
         <div class="dresizer" title="拖动调整详情宽度" @pointerdown="addDetailWidth"></div>
-        <InspectorDetail :key="`${S.detailId}:${detailVersion}`" embedded :review-folder="reviewFolder" @review="applyReview" @locate="locateWork" @renamed="applyRename" />
+        <InspectorDetail :key="`${S.detailId}:${detailVersion}`" embedded :review-folder="reviewFolder" :preset-filter="f.loraGroup"
+                         @review="applyReview" @locate="locateWork" @renamed="applyRename" />
       </aside>
       </div>
     </div>
 
     <div v-if="ctx" ref="menuEl" class="ctxmenu" :style="{ left: ctx.x + 'px', top: ctx.y + 'px' }" @click.stop>
+      <button @click="copyOriginal(ctx.im.id); ctx = null">复制原图</button>
       <button @click="copyTaskId(ctx.im)">复制任务号</button>
       <button @click="openFile(ctx.im)">打开文件位置</button>
       <button v-if="reviewFolder" @click="openFile(ctx.im, true)">打开原图位置</button>
@@ -1545,7 +1548,7 @@ const ratioOpts = computed(() => {
 .sepv{width:1px;height:14px;background:var(--border-default);flex:0 0 auto}
 
 .gsplit{flex:1;display:flex;min-height:0;min-width:0}
-.gproj{flex:0 0 196px;display:flex;flex-direction:column;min-height:0;border-right:1px solid var(--border-subtle);
+.gproj{flex:0 0 clamp(212px,15vw,252px);display:flex;flex-direction:column;min-height:0;border-right:1px solid var(--border-subtle);
   background:var(--bg-surface)}
 .gproj .allbtn{flex:none;margin:8px 8px 4px;padding:4px 8px;font-size:var(--fs-11-5);background:transparent;
   border:1px solid var(--border-default);box-shadow:none;color:var(--text-secondary)}

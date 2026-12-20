@@ -2,11 +2,11 @@
 // 作品详情：完整提示词 + 实际参数 + 二次创作动作（只读历史，改动生成新任务）
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import Icon from '../components/Icon.vue'
-import { S, say, sayReview, refresh, revealWork, openHires } from '../stores/useApp'
-import { api, imageFilename, type ImageFile, type ReviewFolder, type ReviewMark } from '../api'
+import { S, say, sayReview, refresh, revealWork, openHires, loadLoraPresets } from '../stores/useApp'
+import { api, imageFilename, type ImageFile, type LoraPresetItem, type ReviewFolder, type ReviewMark } from '../api'
 import PromptModal from '../components/PromptModal.vue'
 
-const props = defineProps<{ embedded?: boolean; reviewFolder?: ReviewFolder }>()
+const props = defineProps<{ embedded?: boolean; reviewFolder?: ReviewFolder; presetFilter?: number }>()
 const emit = defineEmits<{ review: [image: ReviewMark]; locate: [id: number]; renamed: [image: ImageFile] }>()
 const reviewing = ref(false)
 const savingPreset = ref(false)
@@ -109,12 +109,39 @@ async function load() {
     if (request === revision) reading.value = false
   }
 }
-onMounted(load)
+onMounted(() => {
+  void load()
+  if (!props.embedded) void loadLoraPresets()
+})
 watch(() => S.detailId, load)
 
 const p = computed(() => d.value?.prompts || {})
 const pr = computed(() => d.value?.params || {})
-const loras = computed(() => (d.value?.loras || []) as any[])
+const loras = computed(() => (d.value?.loras || []) as LoraPresetItem[])
+// 依据作品实际挂载匹配，不能把当前创作批次的预设当作这张图的来源。
+const presetLabel = computed(() => {
+  const rows = loras.value
+  if (!rows.length) return
+  const path = (name: string) => String(name || '').trim().replaceAll('\\', '/')
+  const members = new Map(rows.map(l => [path(l.name), l]))
+  const sameWeight = (a: LoraPresetItem, b: LoraPresetItem) =>
+    Number(a.weight ?? 1) === Number(b.weight ?? 1) && Number(a.clipWeight ?? 0) === Number(b.clipWeight ?? 0)
+  const candidates = S.loraPresets.filter(g => g.items?.length === rows.length && g.items.every((it, i) =>
+    path(it.name) === path(rows[i]!.name) && sameWeight(it, rows[i]!)))
+  // 与画廊分组筛选一致：改过权重或顺序仍可识别相同成员，但不冒充精确匹配。
+  const exact = candidates.length > 0
+  if (!exact && members.size === rows.length) {
+    const groups = S.loraPresets.filter(g => g.items?.length === rows.length &&
+      new Set(g.items.map(it => path(it.name))).size === rows.length &&
+      g.items.every(it => members.has(path(it.name))))
+    const weighted = groups.filter(g => g.items.every(it => sameWeight(it, members.get(path(it.name))!)))
+    candidates.push(...(weighted.length ? weighted : groups))
+  }
+  const selected = candidates.find(g => g.id === props.presetFilter)
+  const name = selected?.name || candidates.map(g => g.name).join(' / ')
+  if (!name) return
+  return { name, exact, title: exact ? name : name + ' · 成员相同，权重或顺序以本图为准' }
+})
 /** 直出或没有放大时，快照里的二段参数并未参与执行 */
 const singlePass = computed(() => {
   const s = pr.value || {}
@@ -229,6 +256,7 @@ async function savePreset(kind: 'lora' | 'full') {
         && items.every((item, i) => preset.items[i]!.name === item.name
           && preset.items[i]!.weight === (item.weight ?? 1) && preset.items[i]!.clipWeight === item.clipWeight))
       if (!same) await api.loraPresetSave({ name, items, imageId })
+      void loadLoraPresets()
       say(`「${same?.name || name}」可在「LoRA 挂载管理 → 预设组」中应用`)
     } else {
       await api.saveCombo(`作品${imageId} 完整配置`, items, { ...pr.value }, 'full')
@@ -324,7 +352,12 @@ ${neg.value}`)
 
       <!-- LoRA 实际组合 -->
       <section>
-        <div class="grp">实际 LoRA（按挂载顺序）</div>
+        <div class="grp lora-heading">
+          <span>实际 LoRA（按挂载顺序）</span>
+          <span v-if="presetLabel" class="preset-name" :title="presetLabel.title"
+                :aria-label="'LoRA 预设组：' + presetLabel.name">{{ presetLabel.exact ? '' : '≈ ' }}{{ presetLabel.name }}</span>
+          <span v-else-if="loras.length" class="preset-name dim">未匹配预设</span>
+        </div>
         <div v-if="loras.length" class="loras">
           <div v-for="(l, i) in loras" :key="l.name + i" class="lrow2">
             <span class="mono idx">{{ i + 1 }}</span>
@@ -470,6 +503,10 @@ section{border-bottom:1px solid var(--border-subtle);padding:10px 12px}
 .row{display:grid;grid-template-columns:84px 1fr;gap:6px;font-size:var(--fs-11)}
 .k{color:var(--text-group)}
 .v{color:var(--text-secondary);word-break:break-word}
+.lora-heading{justify-content:space-between;white-space:nowrap}
+.preset-name{min-width:0;overflow:hidden;text-overflow:ellipsis;letter-spacing:normal;text-transform:none;
+  font-size:var(--fs-11-5);user-select:text}
+.preset-name:not(.dim){font-weight:600;color:var(--accent)}
 .loras{display:flex;flex-direction:column;gap:4px}
 .lrow2{display:grid;grid-template-columns:16px 1fr auto auto;gap:8px;align-items:center;font-size:var(--fs-11-5)}
 .idx{color:var(--text-group)}

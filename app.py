@@ -248,16 +248,21 @@ def notes_with_covers() -> dict:
     return merged
 
 
-@app.get("/api/bootstrap")
-def bootstrap():
+@app.get("/api/batches")
+def batch_catalog():
     projs = DB.q("SELECT * FROM projects ORDER BY id")
     bats = DB.q("SELECT b.*, (SELECT COUNT(*) FROM tasks t WHERE t.batch_id=b.id) n_tasks,"
                 " (SELECT COUNT(*) FROM tasks t WHERE t.batch_id=b.id AND status='completed') n_done,"
                 " (SELECT COUNT(*) FROM images i WHERE i.batch_id=b.id) n_images"
                 " FROM batches b ORDER BY b.id DESC")
+    return {"projects": projs, "batches": bats}
+
+
+@app.get("/api/bootstrap")
+def bootstrap():
     bundle = _models_bundle()
     lib = lora_lib()
-    return {"projects": projs, "batches": bats, "settings": DB.get_settings(),
+    return {**batch_catalog(), "settings": DB.get_settings(),
             "notes": notes_with_covers(), "lib": lib, "state": SCH.stats(),
             "models": {"unet": bundle["unet"], "clip": bundle["clip"], "vae": bundle["vae"]},
             "combos": DB.get_settings().get("loraCombos", []),
@@ -289,13 +294,21 @@ def task_detail(id: int):
     return {"task": row}
 
 
+def _gallery_project(where, args, project):
+    if project:
+        # 整组筛选必须先于分页和统计。已删除批次留下的作品仍只在「全部批次」中。
+        where.append("i.batch_id IN (SELECT id FROM batches WHERE COALESCE(project_id,1)=?)")
+        args.append(project)
+
+
 @app.get("/api/gallery/facets")
-def gallery_facets(batch: int = 0, scope: str = "batch"):
+def gallery_facets(batch: int = 0, scope: str = "batch", project: int = 0):
     """画廊筛选可选项：只列出库里真实出现过的模型/来源/比例/标签，避免选了永远 0 条。"""
     where, args = [], []
     if scope == "batch" and batch:
         where.append("i.batch_id=?")
         args.append(batch)
+    _gallery_project(where, args, project)
     base = (" WHERE " + " AND ".join(where)) if where else ""
 
     def facet(expr: str, table: str = "images i", join: str = "", extra: str = ""):
@@ -391,16 +404,18 @@ def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", rati
            scope: str = "batch", sort: str = "", limit: int = 200, offset: int = 0,
            unrated: int = 0, has_more: int = 0, name: str = "", unet: str = "",
            source: str = "", tag: str = "", date_from: int = 0, date_to: int = 0,
-           compact: int = 0, after_id: int = 0, exact_rating: int = 0, lora_group: int = 0):
+           compact: int = 0, after_id: int = 0, exact_rating: int = 0, lora_group: int = 0,
+           project: int = 0):
     """作品查询：筛选/排序在数据库完成，支持分页及按作品 ID 读取新增页。"""
     where, args = [], []
     if scope == "all":
         pass
     elif scope == "fav":
         where.append("COALESCE(i.fav,0)=1")
-    else:
+    elif batch or not project:
         where.append("i.batch_id=?")
         args.append(batch)
+    _gallery_project(where, args, project)
     if exact_rating > 0:
         where.append("COALESCE(i.rating,0) = ?")
         args.append(exact_rating)
@@ -3274,6 +3289,50 @@ def new_batch(p: dict):
     name = (p.get("name") or f"批次 {now()}").strip()
     return ok(id=DB.x("INSERT INTO batches(project_id,name,created_at,updated_at) VALUES(1,?,?,?)",
                       (name, now(), now())))
+
+
+class BatchGroupReq(BaseModel):
+    action: Literal["create", "move", "rename", "dissolve"]
+    project: int = Field(default=0, ge=0)
+    name: str = Field(default="", max_length=60)
+    ids: list[int] = Field(default_factory=list)
+
+
+@app.post("/api/batch/group")
+def change_batch_group(p: BatchGroupReq):
+    """沿用 projects 和 batches.project_id。分组只修改归属，不更改作品路径、任务或生成参数。"""
+    name = p.name.strip()
+    ids = list(dict.fromkeys(p.ids))
+    project = p.project
+    if p.action == "move" and not ids:
+        raise HTTPException(400, "请选择要移动的批次")
+    if p.action in ("rename", "dissolve") and project == 1:
+        raise HTTPException(400, "未分组是保留位置，不能改名或解散")
+    if p.action in ("create", "rename") and (not name or name in ("未分组", "全部批次")):
+        raise HTTPException(400, "请填写有效的分组名称")
+    with DB.lock, DB.conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        groups = {r["id"]: r["name"] for r in c.execute("SELECT id,name FROM projects")}
+        if p.action != "create" and project not in groups:
+            raise HTTPException(404, "分组不存在，请刷新批次")
+        if p.action in ("create", "rename"):
+            if any(n.casefold() == name.casefold() for i, n in groups.items()
+                   if p.action == "create" or i != project):
+                raise HTTPException(409, "已有同名分组")
+        if p.action == "rename":
+            c.execute("UPDATE projects SET name=? WHERE id=?", (name, project))
+            return ok(project=project, count=0)
+        if p.action == "dissolve":
+            moved = c.execute("UPDATE batches SET project_id=1 WHERE project_id=?", (project,)).rowcount
+            c.execute("DELETE FROM projects WHERE id=?", (project,))
+            return ok(project=1, count=moved)
+        if p.action == "create":
+            project = c.execute("INSERT INTO projects(name,created_at) VALUES(?,?)", (name, now())).lastrowid
+        moved = c.execute("UPDATE batches SET project_id=? WHERE id IN (SELECT value FROM json_each(?))",
+                          (project, json.dumps(ids))).rowcount
+        if moved != len(ids):
+            raise HTTPException(409, "部分批次不存在，本次分组未更改，请刷新批次")
+        return ok(project=project, count=moved)
 
 
 def _batch_delete_preview(c, ids):

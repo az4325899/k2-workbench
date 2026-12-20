@@ -1,5 +1,8 @@
 // 统一 API 客户端：所有请求走同源（Python 托管时自带，开发时由 vite proxy 转发）
-export type Batch = { id: number; name: string; n_tasks: number; n_done: number; n_images?: number; archived?: number }
+export type Batch = { id: number; name: string; project_id?: number; n_tasks: number; n_done: number; n_images?: number; archived?: number }
+export type BatchGroup = { id: number; name: string }
+export type BatchCatalog = { batches: Batch[]; projects: BatchGroup[] }
+export type BatchGroupChange = { action: 'create' | 'move' | 'rename' | 'dissolve'; project?: number; name?: string; ids?: number[] }
 export type BatchDeletePreview = {
   items: { id: number; name: string; tasks: number; images: number; active: number; error: string }[]
   totals: { tasks: number; images: number; active: number; blocked: number }
@@ -81,8 +84,8 @@ export type Stat = {
   /** 正在生成的批次与它的计数：跨批次运行时状态栏用它，而不是当前工作台批次 */
   run_batch?: number; run_counts?: Record<string, number>
 }
-export type Boot = {
-  batches: Batch[]; settings: Settings; notes: Record<string, any>; lib: string[]
+export type Boot = BatchCatalog & {
+  settings: Settings; notes: Record<string, any>; lib: string[]
   models: { unet: string[]; clip: string[]; vae: string[] }; state: Stat; comfy: boolean
   combos: any[]
 }
@@ -112,6 +115,21 @@ async function j<T>(p: string, body?: any, signal?: AbortSignal): Promise<T> {
   return d as T
 }
 
+// 工作台可能只刷新了网页，旧服务会忽略 project 并返回全库，不能拿全库当作整组操作。
+let batchGroupsReady = false
+const batchGroupHint = '请重启 Krea Studio 并刷新页面，再使用批次分组'
+async function readBatchCatalog(allowLegacy = false) {
+  try {
+    const catalog = await j<BatchCatalog>('/api/batches')
+    batchGroupsReady = true
+    return catalog
+  } catch (e) {
+    if (!(e instanceof ApiError) || ![404, 405].includes(e.status)) throw e
+    if (allowLegacy) return j<BatchCatalog>('/api/bootstrap')
+    throw new Error(batchGroupHint)
+  }
+}
+
 const outputSizeWrites = new Set<Promise<unknown>>()
 async function afterOutputSize<T>(submit: () => Promise<T>): Promise<T> {
   await Promise.all(outputSizeWrites)
@@ -128,7 +146,8 @@ export const api = {
     return j<{ items: Task[]; total: number }>(`/api/tasks?${params}`, undefined, signal)
   },
   taskDetail: (id: number) => j<{ task: Task }>(`/api/task/detail?id=${id}`),
-  images: async (batch: number, f: { rating?: number; exact_rating?: number; fav?: number; lora?: string; lora_group?: number; ratio?: string; q?: string; scope?: string; sort?: string; limit?: number; offset?: number; unrated?: number; name?: string; unet?: string; source?: string; tag?: string; date_from?: number; date_to?: number; compact?: number; after_id?: number } = {}, signal?: AbortSignal) => {
+  images: async (batch: number, f: { project?: number; rating?: number; exact_rating?: number; fav?: number; lora?: string; lora_group?: number; ratio?: string; q?: string; scope?: string; sort?: string; limit?: number; offset?: number; unrated?: number; name?: string; unet?: string; source?: string; tag?: string; date_from?: number; date_to?: number; compact?: number; after_id?: number } = {}, signal?: AbortSignal) => {
+    if (f.project && !batchGroupsReady) await readBatchCatalog()
     const { exact_rating: exact, ...filters } = f
     const get = (params: typeof f) => {
       const qs = Object.entries(params).filter(([, v]) => v !== '' && v !== undefined && v !== null)
@@ -249,7 +268,9 @@ export const api = {
   setParam: (key: string, value: any, opts: { scope?: string; batch?: number; ids?: number[] } = {}) =>
     j<{ layer: string; effective: any }>('/api/param', { key, value, ...opts }),
   setOutputSize: (patch: OutputSizePatch, opts: { scope: string; batch: number; ids: number[] }) => {
-    const write = j<{ layer: string; effective: OutputSizePatch }>('/api/param', { patch, ...opts })
+    // 连续点击不锁输入框；按操作顺序写入，提交任务也要等已排队的尺寸全部落库。
+    const write = Promise.allSettled([...outputSizeWrites])
+      .then(() => j<{ layer: string; effective: OutputSizePatch }>('/api/param', { patch, ...opts }))
       .finally(() => outputSizeWrites.delete(write))
     outputSizeWrites.add(write)
     return write
@@ -267,9 +288,9 @@ export const api = {
   }>('/api/comfy/launch'),
   comfyStart: () => j<{ ok: boolean; already: boolean; pid: number; message: string; log?: string }>(
     '/api/comfy/start', {}),
-  galleryFacets: (batch: number, scope = 'batch') =>    j<{ models: { v: string; n: number }[]; sources: { v: string; n: number }[];
+  galleryFacets: (batch: number, scope = 'batch', project = 0) => j<{ models: { v: string; n: number }[]; sources: { v: string; n: number }[];
         ratios: { v: string; n: number }[]; tags: { v: string; n: number }[] }>(
-      `/api/gallery/facets?batch=${batch}&scope=${scope}`),
+      `/api/gallery/facets?batch=${batch}&scope=${scope}&project=${project}`),
   reuse: (id: number, scope: 'batch' | 'global' = 'batch', batch?: number, parts?: string[]) =>
     j<{ applied: Settings; layer: string; batch: number; prompt?: string; negative?: string; seed?: number }>(
       '/api/image/reuse', { id, scope, batch, parts }),
@@ -310,6 +331,11 @@ export const api = {
     j<{ added: number; duplicate: number; total: number; segments: number; mismatch: boolean }>(
       '/api/import', { batch, text, ...opt }),
   newBatch: (name: string) => j<{ id: number }>('/api/batches', { name }),
+  batchCatalog: () => readBatchCatalog(true),
+  changeBatchGroup: async (change: BatchGroupChange) => {
+    if (!batchGroupsReady) await readBatchCatalog()
+    return j<{ project: number; count: number }>('/api/batch/group', change)
+  },
   renameBatch: (id: number, name: string) => j('/api/batch/rename', { id, name }),
   delBatch: (id: number) => j('/api/batch/delete', { id }),
   settings: (patch: Settings) => j('/api/settings', patch),

@@ -1,17 +1,18 @@
 <script setup lang="ts">
 // 属性检查器：模型感知参数控件 / 可搜索采样器 / LoRA 栈 / 三层作用域
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import Icon from '../components/Icon.vue'
 import Seg from '../components/Seg.vue'
 import ParamField from '../components/ParamField.vue'
 import RangeField from '../components/RangeField.vue'
 import SearchSelect from '../components/SearchSelect.vue'
 import LoraStack from './LoraStack.vue'
+import SizeField from './SizeField.vue'
 import LoraGroups from './LoraGroups.vue'
 import WorkflowPanel from '../components/WorkflowPanel.vue'
 import { S, say, loadScope } from '../stores/useApp'
 import { useDialogFocus } from '../stores/useDialog'
-import { D, draftBlockReason, paramWrite, primaryAction, queueMode, saveParam, submit } from '../stores/useDraft'
+import { D, draftBlockReason, fixedLoras, paramWrite, primaryAction, queueMode, saveParam, settleParams, submit } from '../stores/useDraft'
 import { api, type OutputSizePatch } from '../api'
 
 defineProps<{ taskRepair?: boolean }>()
@@ -131,12 +132,21 @@ async function restoreInherit(k: string) {
 }
 
 /** 全局作用域下不改批次覆盖值：明确说明，而不是悄悄写批次层 */
-async function put(k: string, v: any) {
+async function put(k: string, v: any, success?: string) {
   if (S.scope === 'global' && layerOf(k) === 'batch') {
     say(`「${k}」当前由本批次覆盖（显示的值来自批次）。要改这个批次请切到「批次」作用域；改全局默认不影响它`)
     return
   }
-  await saveParam(k, v)
+  await saveParam(k, v, success)
+}
+
+async function openLoraPicker() {
+  // 快选会从服务端重新取整组，不能让它读到刚删除之前的版本。
+  const { batch, scope } = S
+  if (paramWrite.saving) await settleParams()
+  if (!fields.value || batch !== S.batch || scope !== S.scope) return
+  if (!S.scopeData) return say('请先重新读取当前挂载配置')
+  S.picker = true
 }
 
 async function runPending() {
@@ -228,9 +238,11 @@ function sizeAtEdge(ratio: string, edge: number): { w: number; h: number } {
   const clamp = (v: number) => Math.max(64, Math.min(4096, r8(v)))
   return { w: clamp(a * scale), h: clamp(b * scale) }
 }
-const ratioNow = computed(() => String(eff('ratio') || '2:3'))
-const outW = computed(() => Number(eff('outW') || 0))
-const outH = computed(() => Number(eff('outH') || 0))
+// 按住时只预览；放开后也保留最后一帧，直到对应的宽高一起回读成功。
+const sizeEdit = shallowRef<OutputSizePatch>()
+const ratioNow = computed(() => sizeEdit.value?.ratio ?? String(eff('ratio') || '2:3'))
+const outW = computed(() => sizeEdit.value?.outW ?? Number(eff('outW') || 0))
+const outH = computed(() => sizeEdit.value?.outH ?? Number(eff('outH') || 0))
 const upNum = computed(() => Number(eff('up') || 1))
 const upModeNow = computed(() => String(eff('upMode') || 'latent'))
 const upPassesNow = computed(() => Math.min(4, Math.max(2, Number(eff('upPasses') || 2))))
@@ -294,7 +306,7 @@ function localPlan() {
 const plan = computed(() => {
   const local = localPlan()
   const sp = S.scopeData?.plan
-  if (!sp) return local
+  if (sizeEdit.value || !sp) return local
   if (sp.fw && sp.fh) {
     return {
       ...local,
@@ -326,7 +338,15 @@ const activeTier = computed(() => {
     return d.w === w && d.h === h
   }) || null
 })
-const sizeSaving = ref(false)
+const presetSaving = ref(false)
+const sizeSaving = computed(() => presetSaving.value || !!sizeEdit.value)
+// 短按不切换底栏文案；长按或回读较慢时才显示状态，不影响提交拦截。
+const showSizeProgress = ref(false)
+watch(() => !!sizeEdit.value, (active, _, cleanup) => {
+  if (!active) { showSizeProgress.value = false; return }
+  const id = window.setTimeout(() => { showSizeProgress.value = true }, 250)
+  cleanup(() => window.clearTimeout(id))
+})
 function submitShortcut(e: KeyboardEvent) {
   if (S.ws !== 'work' || e.key !== 'Enter' || (!e.ctrlKey && !e.metaKey) || e.altKey || e.repeat || e.isComposing || e.defaultPrevented) return
   if (!(e.target instanceof HTMLTextAreaElement) || !e.target.matches('.promptwrap textarea') ||
@@ -339,7 +359,10 @@ onUnmounted(() => window.removeEventListener('keydown', submitShortcut))
 const ratioLocked = ref(localStorage.getItem('ks_outputRatioLock') === '1')
 const sizeContext = computed(() => `${S.scope}:${S.batch}:${S.scope === 'task' ? [...S.selTasks].join(',') : ''}`)
 const lockedRatio = ref<number>()
-watch(sizeContext, () => { lockedRatio.value = undefined })
+watch(sizeContext, () => {
+  lockedRatio.value = undefined
+  sizeEdit.value = undefined
+})
 
 function toggleRatioLock() {
   ratioLocked.value = !ratioLocked.value
@@ -348,9 +371,10 @@ function toggleRatioLock() {
 }
 
 async function saveOutputSize(patch: OutputSizePatch) {
-  if (sizeSaving.value || !S.scopeData) return false
+  const manual = patch === sizeEdit.value
+  if ((!manual && sizeSaving.value) || !S.scopeData) return false
   const scope = S.scope
-  sizeSaving.value = true
+  if (!manual) presetSaving.value = true
   try {
     const r = await api.setOutputSize(patch, { scope, batch: S.batch, ids: [...S.selTasks] })
     if (!Object.entries(patch).every(([key, value]) => r.effective[key as keyof OutputSizePatch] === value)) {
@@ -367,7 +391,8 @@ async function saveOutputSize(patch: OutputSizePatch) {
     say('写入尺寸失败：' + (e as Error).message)
     return false
   } finally {
-    sizeSaving.value = false
+    if (!manual) presetSaving.value = false
+    else if (sizeEdit.value === patch) sizeEdit.value = undefined
   }
 }
 
@@ -446,24 +471,30 @@ function ratioLabel(w: number, h: number, fallback: string) {
   return `${Math.round(w) / g}:${Math.round(h) / g}`
 }
 const alignOutput = (n: number) => Math.max(64, Math.min(4096, r8(n)))
-async function setOut(which: 'w' | 'h', input: HTMLInputElement) {
-  const raw = input.valueAsNumber
+function previewOut(which: 'w' | 'h', raw: number) {
+  if (!Number.isFinite(raw) || presetSaving.value || !S.scopeData) return
   const fromWidth = which === 'w'
-  if (Number.isFinite(raw) && !sizeSaving.value && S.scopeData) {
-    let edited = alignOutput(raw)
-    let other = alignOutput(fromWidth ? sizeH.value : sizeW.value)
-    if (ratioLocked.value) {
-      lockedRatio.value ??= r8(sizeW.value) / r8(sizeH.value)
-      const multiplier = fromWidth ? 1 / lockedRatio.value : lockedRatio.value
-      const target = r8(edited * multiplier)
-      other = alignOutput(target)
-      if (target !== other) edited = alignOutput(other / multiplier)
-    }
-    const w = fromWidth ? edited : other
-    const h = fromWidth ? other : edited
-    await saveOutputSize({ outW: w, outH: h, ratio: ratioLabel(w, h, ratioNow.value) })
+  let edited = alignOutput(raw)
+  let other = alignOutput(fromWidth ? sizeH.value : sizeW.value)
+  if (ratioLocked.value) {
+    lockedRatio.value ??= r8(sizeW.value) / r8(sizeH.value)
+    const multiplier = fromWidth ? 1 / lockedRatio.value : lockedRatio.value
+    const target = r8(edited * multiplier)
+    other = alignOutput(target)
+    if (target !== other) edited = alignOutput(other / multiplier)
   }
-  input.value = String(fromWidth ? sizeW.value : sizeH.value)
+  const w = fromWidth ? edited : other
+  const h = fromWidth ? other : edited
+  if (w === sizeW.value && h === sizeH.value) return
+  sizeEdit.value = { outW: w, outH: h, ratio: ratioLabel(w, h, ratioNow.value) }
+}
+let submittedSize: OutputSizePatch | undefined
+function commitOut() {
+  const patch = sizeEdit.value
+  if (!patch || submittedSize === patch) return
+  if (!S.scopeData) { sizeEdit.value = undefined; return }
+  submittedSize = patch
+  void saveOutputSize(patch)
 }
 async function clearOut() {
   if (await saveOutputSize({ outW: 0, outH: 0 })) lockedRatio.value = undefined
@@ -505,9 +536,10 @@ async function migrateLegacyPool() {
   say(`已把 ${picks.length} 个自选 LoRA 转为固定列表`)
 }
 const loraSummary = computed(() => {
+  if (!S.scopeData) return '待读取'
   const m = String(eff('loraMode') || 'none')
   if (m === 'none') return '无'
-  if (m === 'fixed') return `固定 · ${((eff('loraFixed') || []) as any[]).length} 个`
+  if (m === 'fixed') return `固定 · ${fixedLoras.value.length} 个`
   if (String(eff('loraPool')) === 'groups') {
     const gs = (eff('loraGroups') || []) as any[]
     const total = gs.reduce((n, g) => n + Math.max(0, Number(g.max) || 0), 0)
@@ -576,7 +608,7 @@ const passFlow = computed(() => {
 </script>
 
 <template>
-  <aside class="insp scroll">
+  <aside class="insp scroll" :class="{ 'adjusting-size': sizeEdit }">
     <div class="scopebar">
       <template v-if="taskRepair">
         <span class="repair-ttl">任务参数修正</span>
@@ -789,9 +821,10 @@ const passFlow = computed(() => {
           「自选池」已并入固定列表（{{ legacyPicks.length }} 个），
           <button class="ghost tiny" style="margin-left:2px" @click="migrateLegacyPool">转为固定列表</button>
         </div>
-        <div v-if="eff('loraMode') === 'fixed'" style="margin-top:8px">
-          <LoraStack :list="(eff('loraFixed') || []) as any[]"
-                     @commit="(v: any[]) => put('loraFixed', v)" @add="S.picker = true" />
+        <p v-if="!S.scopeData" class="hint">尚未读到当前挂载配置</p>
+        <div v-else-if="eff('loraMode') === 'fixed'" style="margin-top:8px">
+          <LoraStack :list="fixedLoras"
+                     @commit="(rows, message) => put('loraFixed', rows, message)" @add="openLoraPicker" />
         </div>
         <div v-else-if="['random', 'custom_pool'].includes(String(eff('loraMode')))" style="margin-top:8px">
           <p class="hint" style="margin:0 0 6px">
@@ -801,7 +834,7 @@ const passFlow = computed(() => {
           </p>
           <div class="row">
             <button class="ghost tiny" @click="openCard('lora')">候选池与分组规则</button>
-            <button class="ghost tiny" @click="S.picker = true">挑选并切换为固定</button>
+            <button class="ghost tiny" @click="openLoraPicker">挑选并切换为固定</button>
           </div>
         </div>
         <p v-else class="hint" style="margin:6px 0 0">不使用 LoRA：本批次新任务不挂载任何 LoRA。</p>
@@ -849,20 +882,18 @@ const passFlow = computed(() => {
             <small class="mono">{{ tierDims(t.edge).w }}×{{ tierDims(t.edge).h }}</small>
           </button>
         </div>
-        <div class="whrow">
-          <label>宽<input type="number" :value="sizeW" min="64" max="4096" step="8"
-                          :readonly="sizeSaving || !S.scopeData" @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
-                          @change="setOut('w', $event.target as HTMLInputElement)"></label>
+        <div :key="sizeContext" class="whrow">
+          <SizeField label="宽" :value="sizeW" :readonly="presetSaving || !S.scopeData"
+                     @preview="previewOut('w', $event)" @commit="commitOut" />
           <button type="button" class="ratio-lock" aria-label="锁定宽高比" :aria-pressed="ratioLocked"
                   :title="ratioLocked ? '已锁定宽高比，点击解锁' : '锁定宽高比，修改一边时联动另一边'"
                   :disabled="sizeSaving || !S.scopeData" @click="toggleRatioLock">
             <Icon :n="ratioLocked ? 'lock' : 'unlock'" :s="15" />
           </button>
-          <label>高<input type="number" :value="sizeH" min="64" max="4096" step="8"
-                          :readonly="sizeSaving || !S.scopeData" @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
-                          @change="setOut('h', $event.target as HTMLInputElement)"></label>
-          <button type="button" class="ghost tiny" v-if="outW > 0 || outH > 0" title="改回按比例自动计算"
-                  :disabled="sizeSaving || !S.scopeData" @click="clearOut">自动</button>
+          <SizeField label="高" :value="sizeH" :readonly="presetSaving || !S.scopeData"
+                     @preview="previewOut('h', $event)" @commit="commitOut" />
+          <button type="button" class="ghost tiny" title="改回按比例自动计算"
+                  :disabled="sizeSaving || !S.scopeData || !(outW || outH)" @click="clearOut">自动</button>
         </div>
         <div class="segline">
           <span class="parameter-label">出图方式</span>
@@ -978,12 +1009,12 @@ const passFlow = computed(() => {
       <button class="ghost tiny" @click="openCard('post')">后处理</button>
       <button class="ghost tiny" @click="openCard('out')">输出目录</button>
       <button v-if="loraModeView === 'random'" class="ghost tiny" @click="openCard('lora')">分组规则</button>
-      <button v-else class="ghost tiny" @click="switchSection('lora'); S.picker = true">选择 LoRA</button>
+      <button v-else class="ghost tiny" @click="switchSection('lora'); openLoraPicker()">选择 LoRA</button>
     </div>
     <WorkflowPanel v-if="wfOpen" @close="wfOpen = false" />
 
     <div v-if="!taskRepair" class="genbar">
-      <div class="genstate" :class="queueMode" role="status">{{ draftBlockReason || (sizeSaving || paramWrite.saving ? '正在保存生成参数…' : primaryAction.hint) }}
+      <div class="genstate" :class="queueMode" role="status">{{ draftBlockReason || (presetSaving || paramWrite.saving ? '正在保存生成参数…' : showSizeProgress ? '正在调整输出尺寸…' : primaryAction.hint) }}
         <button v-if="S.batch && !S.scopeData" class="ghost tiny" @click="loadScope()">重新读取</button>
       </div>
       <div class="genrow">
@@ -1065,8 +1096,9 @@ section .grp{padding:var(--sp3) var(--studio-gutter) var(--sp1);border-top:0;min
 .tiers .tier[aria-pressed=true]{background:var(--bg-selected);border-color:var(--border-selected)}
 .tiers .tier[aria-pressed=true] small{color:var(--text-secondary)}
 .whrow{display:flex;align-items:center;gap:var(--sp2);margin-top:var(--sp2)}
-.whrow label{flex:1;min-width:0;display:flex;align-items:center;gap:var(--sp1);font-size:var(--fs-12);white-space:nowrap}
-.whrow input{flex:1;min-width:0;height:var(--studio-control);font-size:var(--fs-value);text-align:right}
+/* 写入期间仍拦截互斥操作，但不要让整片比例、档位和锁按钮跟着每一步忽明忽暗。 */
+.adjusting-size .sec-size button:disabled{opacity:1}
+.adjusting-size .genbar button:disabled{transition:opacity .14s ease .22s}
 .ratio-lock{flex:none;display:grid;place-items:center;width:var(--studio-control);height:var(--studio-control);padding:0;
   background:var(--bg-input);color:var(--text-secondary);box-shadow:none}
 .ratio-lock:hover{background:var(--bg-hover)}

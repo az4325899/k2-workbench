@@ -1,8 +1,9 @@
 <script setup lang="ts">
 // 审图与对比共用同一画布和缩放基准。评分、复用和回收始终作用于主图 A。
-import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, useTemplateRef, watch } from 'vue'
 import Icon from '../components/Icon.vue'
 import { api, type ImageRow, type LoraPresetItem } from '../api'
+import { copyOriginal } from '../stores/useApp'
 
 const props = defineProps<{
   images: ImageRow[]; start: number; total?: number; hasMore?: boolean
@@ -183,7 +184,6 @@ function selectPrimary(index: number) {
   if (compare.value) pickedB.value = image.id === otherId.value ? cur.value?.id : otherId.value
   else pickedB.value = undefined
   currentId.value = image.id
-  if (!compare.value) fit()
 }
 function selectImage(index: number) {
   if (!choosingB.value) return selectPrimary(index)
@@ -215,7 +215,7 @@ watch(() => props.start, selectPrimary)
 const deleting = ref(false)
 async function delCur() {
   const im = cur.value
-  if (!im || props.readOnly || deleting.value) return
+  if (!im || !primaryReady.value || props.readOnly || deleting.value) return
   deleting.value = true
   try {
     if (idx.value === props.images.length - 1 && props.hasMore) await props.loadNextPage?.()
@@ -241,12 +241,63 @@ const viewport = ref<HTMLElement>()
 const width = ref(0), height = ref(0)
 const manual = ref<number>()
 const panX = ref(0), panY = ref(0)
-const natural = ref<{ id: number; w: number; h: number }>()
-const size = computed(() => natural.value?.id === cur.value?.id ? natural.value : cur.value)
-function measured(e: Event) {
-  const image = e.target as HTMLImageElement
-  natural.value = { id: Number(image.dataset.id), w: image.naturalWidth, h: image.naturalHeight }
+// 保留正在显示的 DOM 图片，目标图在同一层隐藏解码。完成后直接显示该节点，不二次设置 src。
+const warmIds = shallowRef<number[]>([])
+function useImageLayer(wanted: () => number | undefined, primary: boolean) {
+  const layer = useTemplateRef<HTMLElement>(primary ? 'layerA' : 'layerB')
+  const shown = shallowRef<{ id: number; w: number; h: number }>()
+  const ids = computed(() => {
+    const id = wanted()
+    if (!id) return []
+    const visible = shown.value?.id
+    return [...new Set([visible || id, id, ...(primary ? warmIds.value : [])])]
+  })
+  watch([layer, wanted], async ([el, id], _, cleanup) => {
+    if (!el || !id) { shown.value = undefined; return }
+    if (id === shown.value?.id) return
+    const image = el.querySelector<HTMLImageElement>('img[data-id="' + id + '"]')
+    if (!image) return
+    let cancelled = false
+    cleanup(() => { cancelled = true })
+    try {
+      await image.decode()
+    } catch {
+      if (!cancelled && id === wanted()) onImageError(id)
+      return
+    }
+    if (cancelled || id !== wanted() || !image.isConnected) return
+    if (primary && shown.value && !compare.value) fit()
+    shown.value = { id, w: image.naturalWidth, h: image.naturalHeight }
+  }, { flush: 'post' })
+  return { shown, ids }
 }
+const { shown: frameA, ids: idsA } = useImageLayer(() => cur.value?.id, true)
+const { shown: frameB, ids: idsB } = useImageLayer(() => otherId.value, false)
+const primaryReady = computed(() => !!frameA.value && frameA.value.id === cur.value?.id)
+const displayed = computed(() => primaryReady.value ? cur.value : props.images.find(im => im.id === frameA.value?.id) || cur.value)
+const size = computed(() => frameA.value || cur.value)
+const splitVisible = computed(() => !!(otherId.value && frameA.value && frameB.value && frameA.value.id !== frameB.value.id))
+const loadingHint = ref('')
+watch([() => cur.value?.id, otherId, frameA, frameB], ([a, b], _, cleanup) => {
+  loadingHint.value = ''
+  const pending = a !== frameA.value?.id ? a : b !== frameB.value?.id ? b : undefined
+  if (!pending) return
+  const timer = window.setTimeout(() => { loadingHint.value = '正在加载作品 #' + pending + '…' }, 240)
+  cleanup(() => clearTimeout(timer))
+}, { immediate: true })
+
+// 停留后才低优先级预取相邻两张；快速翻页及 A/B 模式不额外下载。
+watch([primaryReady, idx, compare, () => props.images.length], ([ready, index, comparing], _, cleanup) => {
+  warmIds.value = []
+  if (!ready || comparing) return
+  const timer = window.setTimeout(() => {
+    warmIds.value = [index + 1, index - 1].flatMap(i => {
+      const im = props.images[i]
+      return im && im.w * im.h <= 9_000_000 ? [im.id] : []
+    })
+  }, 160)
+  cleanup(() => clearTimeout(timer))
+})
 const zoom = computed(() => manual.value ?? Math.min(1,
   (width.value || 1) / (size.value?.w || 1), (height.value || 1) / (size.value?.h || 1)))
 const imageStyle = computed(() => ({
@@ -299,10 +350,17 @@ function stopDrag(e: PointerEvent) {
 function setSplit(percent: number) { split.value = Math.min(98, Math.max(2, percent)) }
 
 function key(e: KeyboardEvent) {
-  if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey ||
+  if (e.defaultPrevented || e.isComposing || e.altKey ||
       (e.target as HTMLElement)?.closest?.('input, textarea, select, [contenteditable=true]') ||
       document.querySelector('dialog[open], [role=dialog][aria-modal=true]')) return
-  if (!props.readOnly && cur.value && !deleting.value && !e.repeat) {
+  if (e.ctrlKey || e.metaKey) {
+    if (!e.repeat && !e.shiftKey && e.key.toLowerCase() === 'c' && !window.getSelection()?.toString() && primaryReady.value && cur.value) {
+      e.preventDefault()
+      void copyOriginal(cur.value.id)
+    }
+    return
+  }
+  if (!props.readOnly && primaryReady.value && cur.value && !deleting.value && !e.repeat) {
     if (/^[0-5]$/.test(e.key)) { e.preventDefault(); emit('rate', cur.value, Number(e.key)); return }
     if (e.key.toLowerCase() === 'f') { e.preventDefault(); emit('fav', cur.value); return }
   }
@@ -334,10 +392,13 @@ onUnmounted(() => {
   <div class="vw review-surface" :class="{ 'with-diff': showDiff }" :style="{ background: bgColor }">
     <header>
       <span class="mono" aria-label="浏览进度">{{ idx + 1 }} / {{ imageCount }}</span>
-      <span v-if="cur" class="mono">{{ compare ? 'A · ' : '' }}#{{ cur.id }} · {{ size?.w }}×{{ size?.h }} <span class="seed">· S:{{ cur.seed }}</span></span>
+      <span v-if="displayed" class="mono">{{ compare ? 'A · ' : '' }}#{{ displayed.id }} · {{ size?.w }}×{{ size?.h }} <span class="seed">· S:{{ displayed.seed }}</span></span>
       <div class="grow"></div>
-      <slot v-if="cur" name="review" :image="cur" />
-      <button v-if="!readOnly" class="ghost recycle" :disabled="deleting" :title="`移入回收站 · #${cur?.id}`"
+      <button v-if="cur" class="ghost" :disabled="!primaryReady" title="复制原图 (Ctrl+C)" @click="copyOriginal(cur.id)">{{ compare ? '复制 A' : '复制原图' }}</button>
+      <div v-if="displayed" class="review-tools" :inert="!primaryReady">
+        <slot name="review" :image="displayed" />
+      </div>
+      <button v-if="!readOnly" class="ghost recycle" :disabled="deleting || !primaryReady" :title="`移入回收站 · #${cur?.id}`"
               @click="delCur">{{ deleting ? '移动中…' : compare ? '回收 A' : '移入回收站' }}</button>
       <button class="ghost" :aria-pressed="compare" title="A/B 对比 (C)" @click="toggleCompare">A/B</button>
       <button class="ghost" :aria-pressed="showDiff" title="参数差异 (D)" @click="toggleDiff">差异</button>
@@ -356,25 +417,26 @@ onUnmounted(() => {
       <div ref="viewport" :class="[compare ? 'ab' : 'single', dragging]" @pointerdown="startDrag" @pointermove="moveDrag"
            @pointerup="stopDrag" @pointercancel="stopDrag" @lostpointercapture="stopDrag"
            @dblclick="manual === undefined ? zoomAt(1, $event) : fit()">
-        <div class="layer" :style="{ clipPath: otherId ? `inset(0 ${100 - split}% 0 0)` : undefined }">
-          <img v-if="cur" :key="cur.id" :data-id="cur.id" @load="measured" class="a" :style="imageStyle" :src="`/api/full?id=${cur.id}`"
-               draggable="false" alt="" @error="onImageError(cur.id)" />
+        <div ref="layerA" class="layer" :style="{ clipPath: splitVisible ? `inset(0 ${100 - split}% 0 0)` : undefined }">
+          <img v-for="id in idsA" :key="id" :data-id="id" :class="id === frameA?.id ? 'a' : 'buffer'"
+               :style="imageStyle" :src="'/api/full?id=' + id" :fetchpriority="id === cur?.id ? 'high' : 'low'"
+               decoding="async" draggable="false" alt="" />
         </div>
-        <div v-if="otherId" class="layer" :style="{ clipPath: `inset(0 0 0 ${split}%)` }">
-          <img :key="otherId" class="b" :style="imageStyle" :src="`/api/full?id=${otherId}`"
-               draggable="false" alt="" @error="onImageError(otherId)" />
+        <div v-if="otherId" ref="layerB" class="layer" :style="{ clipPath: `inset(0 0 0 ${split}%)` }">
+          <img v-for="id in idsB" :key="id" :data-id="id" :class="splitVisible && id === frameB?.id ? 'b' : 'buffer'"
+               :style="imageStyle" :src="'/api/full?id=' + id" decoding="async" draggable="false" alt="" />
         </div>
-        <div v-if="otherId" role="slider" tabindex="0" aria-label="A/B 分割线" aria-valuemin="2"
+        <div v-if="splitVisible" role="slider" tabindex="0" aria-label="A/B 分割线" aria-valuemin="2"
              aria-valuemax="98" :aria-valuenow="Math.round(split)" class="divider" :style="{ left: split + '%' }"
              @dblclick.stop="setSplit(50)" @keydown.left.stop.prevent="setSplit(split - 2)"
              @keydown.right.stop.prevent="setSplit(split + 2)" @keydown.home.prevent="setSplit(2)" @keydown.end.prevent="setSplit(98)"></div>
         <template v-if="compare">
-          <span class="tag a"><Icon v-if="targetB" n="lock" :s="12" />A · #{{ cur?.id }}</span>
-          <span v-if="otherId" class="tag b"><Icon v-if="!targetB" n="lock" :s="12" />B · {{ otherId === sourceId ? '源图 ' : '' }}#{{ otherId }}</span>
+          <span class="tag a"><Icon v-if="targetB" n="lock" :s="12" />A · #{{ displayed?.id }}</span>
+          <span v-if="splitVisible" class="tag b"><Icon v-if="!targetB" n="lock" :s="12" />B · {{ frameB?.id === sourceId ? '源图 ' : '' }}#{{ frameB?.id }}</span>
         </template>
       </div>
-      <div v-if="imageError || (compare && ((sourceFailed && !pickedB) || !otherId))" class="notice" role="status">
-        {{ imageError || (sourceFailed ? '源图不可用' : loadingMore || (!dA && !detailFailed) ? '正在加载…' : '暂无其他作品可对比') }}
+      <div v-if="imageError || loadingHint || (compare && ((sourceFailed && !pickedB) || !otherId))" class="notice" role="status">
+        {{ imageError || loadingHint || (sourceFailed ? '源图不可用' : loadingMore || (!dA && !detailFailed) ? '正在加载…' : '暂无其他作品可对比') }}
       </div>
       <template v-if="imageCount > 1">
         <button class="nav nav-prev" type="button" aria-label="上一张" title="上一张（←）"
@@ -454,6 +516,7 @@ onUnmounted(() => {
   border-bottom:1px solid var(--border-subtle)}
 header .mono{color:var(--text-mono)}
 .grow{flex:1}
+.review-tools{display:contents}
 .vw header button{font-size:var(--fs-card);height:var(--ctl-h-sm);white-space:nowrap}
 .vw header button.recycle{color:var(--danger)}
 .zoom-tools,.pick{display:flex;align-items:center;gap:2px}
@@ -464,7 +527,8 @@ header button[aria-pressed=true],.pick button[aria-pressed=true]{background:var(
 .single,.ab{position:absolute;inset:6px 56px;overflow:hidden;cursor:grab;touch-action:none;user-select:none}
 .pan{cursor:grabbing}
 .layer{position:absolute;inset:0;pointer-events:none}
-.layer img{display:block;position:absolute;top:50%;left:50%;max-width:none;max-height:none;object-fit:contain}
+.layer img{display:block;position:absolute;top:50%;left:50%;max-width:none;max-height:none;object-fit:contain;pointer-events:auto}
+.layer img.buffer{visibility:hidden;pointer-events:none}
 .divider{position:absolute;top:0;bottom:0;width:28px;transform:translateX(-50%)}
 .divider,.split{cursor:ew-resize}
 .divider::before,.divider::after{position:absolute;content:'';left:50%;transform:translateX(-50%)}

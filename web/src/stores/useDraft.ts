@@ -1,6 +1,6 @@
 // 创作草稿与提交：左侧编辑、右侧生成按钮共用同一份状态，避免两处副本互相覆盖。
-import { computed, reactive, shallowReactive, watch } from 'vue'
-import { S, say, refresh, loadScope } from './useApp'
+import { computed, reactive, shallowReactive, shallowRef, watch } from 'vue'
+import { S, say, refresh, loadScope, type LoraMount } from './useApp'
 import { api } from '../api'
 
 export type NegMode = 'inherit' | 'custom' | 'off'
@@ -240,7 +240,14 @@ export function clearDraft() {
 export const paramWrite = reactive({ saving: '', error: '', failed: [] as string[] })
 const inflight = new Set<Promise<void>>()
 
-export async function saveParam(key: string, value: any) {
+// 卡片和计数共用最后一次提交的列表。只在原作用域内覆盖较早的回包，落库或失败后交还给服务端。
+const pendingFixed = shallowRef<{ rows: LoraMount[]; current: () => boolean }>()
+export const fixedLoras = computed<LoraMount[]>(() => {
+  const edit = pendingFixed.value
+  return edit?.current() ? edit.rows : S.scopeData?.effective.loraFixed ?? []
+})
+
+export async function saveParam(key: string, value: any, success?: string) {
   if (!S.batch) { say('先选择用于创作的批次'); return }
   if (typeof value === 'number' && !Number.isFinite(value)) return
   if (S.scope === 'task' && !S.selTasks.size) { say('切到「任务」作用域并勾选任务后，才能改单任务参数'); return }
@@ -248,6 +255,8 @@ export async function saveParam(key: string, value: any) {
   const current = () => target.batch === S.batch && target.scope === S.scope &&
     (target.scope !== 'task' || (target.ids.length === S.selTasks.size && target.ids.every(id => S.selTasks.has(id))))
   const payload = JSON.parse(JSON.stringify({ value }))
+  const edit = key === 'loraFixed' ? { rows: payload.value, current } : undefined
+  if (edit) pendingFixed.value = edit
   paramWrite.saving = key
   // 批次覆盖按整份 JSON 保存。串行写入，避免快速改两项时旧请求覆盖新值。
   const job = Promise.allSettled([...inflight]).then(async () => {
@@ -257,6 +266,7 @@ export async function saveParam(key: string, value: any) {
       paramWrite.failed = paramWrite.failed.filter(item => item !== key)
       if (!paramWrite.failed.length) paramWrite.error = ''
       await loadScope()
+      if (success && current() && S.scopeData && (!edit || pendingFixed.value === edit)) say(success)
     } catch (e: any) {
       if (!current()) return say(`批次 #${target.batch} 的参数「${key}」保存失败`)
       if (!paramWrite.failed.includes(key)) paramWrite.failed.push(key)
@@ -266,6 +276,7 @@ export async function saveParam(key: string, value: any) {
   })
   inflight.add(job)
   try { await job } finally {
+    if (edit && pendingFixed.value === edit) pendingFixed.value = undefined
     inflight.delete(job)
     if (!inflight.size) paramWrite.saving = ''
   }

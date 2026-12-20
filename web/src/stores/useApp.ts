@@ -1,5 +1,5 @@
 import { computed, reactive } from 'vue'
-import { api, ApiError, type Batch, type ImageRow, type ReviewArchive, type ReviewFolder, type ReviewMark, type ScopeView, type Settings, type Stat, type Task } from '../api'
+import { api, ApiError, type Batch, type BatchGroup, type ImageRow, type LoraPreset, type ReviewArchive, type ReviewFolder, type ReviewMark, type ScopeView, type Settings, type Stat, type Task } from '../api'
 import { expectPrompt, P } from './useProgress'
 
 const LAST_WS = localStorage.getItem('ks_lastWs')
@@ -15,6 +15,8 @@ export const S = reactive({
   queueTarget: null as { batch: number; filter: string } | null,
   comfy: false,
   batches: [] as Batch[],
+  projects: [] as BatchGroup[],
+  loraPresets: [] as LoraPreset[],
   batch: 0,
   tasks: [] as Task[],
   images: [] as ImageRow[],
@@ -130,6 +132,39 @@ export function sayReview(message: string, archive?: ReviewArchive | null) {
   }
 }
 
+async function originalPng(id: number) {
+  const response = await fetch('/api/full?id=' + id)
+  if (!response.ok) throw new Error('无法读取原图')
+  const blob = await response.blob()
+  if (blob.type === 'image/png') return blob
+  // 剪贴板的通用图片格式为 PNG；其他格式也按原始像素大小复制。
+  const bitmap = await createImageBitmap(blob)
+  try {
+    const canvas = document.createElement('canvas')
+    canvas.width = bitmap.width
+    canvas.height = bitmap.height
+    const ctx = canvas.getContext('2d')
+    if (!ctx) throw new Error('无法读取原图像素')
+    ctx.drawImage(bitmap, 0, 0)
+    return await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(png => png ? resolve(png) : reject(new Error('无法转换图片')), 'image/png')
+    })
+  } finally { bitmap.close() }
+}
+
+export async function copyOriginal(id: number) {
+  if (!navigator.clipboard?.write || typeof ClipboardItem === 'undefined') {
+    return say('当前浏览器不支持直接复制，请打开大图，右键选择「复制图片」')
+  }
+  try {
+    // 在点击或按键的用户手势中立即请求写入，不能先等待大文件下载。
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': originalPng(id) })])
+    say('已复制原图 #' + id)
+  } catch {
+    say('图片复制失败，请检查原图和剪贴板权限，或在大图上右键复制')
+  }
+}
+
 export async function revealWork(image: ReviewMark & { path?: string }, group?: ReviewFolder) {
   if (!group) return api.revealFile(image.path || '')
   try {
@@ -145,11 +180,23 @@ export async function revealWork(image: ReviewMark & { path?: string }, group?: 
   }
 }
 
+// 画廊筛选和两处作品详情共用当前预设，切图不重复请求整套预设。
+let presetsRequest = 0
+export async function loadLoraPresets() {
+  const revision = ++presetsRequest
+  try {
+    const { items } = await api.loraPresets()
+    if (revision === presetsRequest) S.loraPresets = items || []
+  } catch { /* 保留上一次成功读取的预设 */ }
+}
+
 export async function boot() {
   S.bootError = ''
   try {
     const d = await api.boot()
     S.batches = d.batches; S.settings = d.settings; S.notes = d.notes; S.lib = d.lib
+    S.projects = d.projects || []
+    S.loraPresets = d.settings.loraPresets || []
     S.models = d.models; S.combos = d.combos || []; S.comfy = d.comfy
     const savedBatch = Number(localStorage.getItem('ks_batch') || 0)
     const keep = d.batches.some(b => b.id === savedBatch) ? savedBatch : 0
