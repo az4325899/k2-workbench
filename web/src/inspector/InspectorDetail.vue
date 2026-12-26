@@ -312,6 +312,10 @@ ${neg.value}`)
                 aria-label="重命名原图文件" @click="editName">
           <span>{{ filename }}</span><Icon n="edit" :s="14" />
         </button>
+        <div v-if="d.stripMetadata === true" class="privacy-note"
+             title="工作台输出的 PNG 不含工作流、LoRA 和提示词。详情来自本机画廊，不要分享 ComfyUI 缓存。">
+          配方已混淆 · 本机画廊可复用
+        </div>
       </div>
       <!-- 星级 -->
       <div class="stars">
@@ -484,6 +488,7 @@ ${neg.value}`)
 .file-edit button{white-space:nowrap;flex:none;height:24px}
 .file-edit .primary{color:var(--accent);border-color:var(--accent)}
 .file-error{color:var(--warning);overflow-wrap:anywhere}
+.privacy-note{color:var(--success);line-height:1.6}
 .stars{display:flex;align-items:center;gap:var(--sp1);padding:var(--sp2) var(--studio-gutter);
   border-bottom:1px solid var(--border-subtle);min-width:0}
 .stars .tiny{flex:none;white-space:nowrap}

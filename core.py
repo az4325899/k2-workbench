@@ -107,6 +107,7 @@ DEFAULTS = {
     "loraSeed": 0,              # 0=跟随任务 seed
     "injectTrigger": False,
     "sharpen": 30,
+    "stripMetadata": False,     # 配方混淆：仅保留本地画廊快照，不把配方写入成图
     "outDir": os.path.join(OUT_ROOT, "studio"),
     "maxRetry": 2,
     "skipExisting": False,      # 断点续跑：仅在证据链确认「同任务同参数已出图」时跳过
@@ -134,6 +135,8 @@ SETTING_KEYS = DEFAULTS.keys() | {"upCfg", "upSampler", "upScheduler"}
 
 
 def valid_stage_setting(key, value):
+    if key == "stripMetadata":
+        return isinstance(value, bool)
     if key == "upCfg":
         return type(value) in (int, float) and 0 <= value <= 100
     if key in ("upSampler", "upScheduler"):
@@ -203,6 +206,11 @@ def safe_name(s: str, n=40) -> str:
 
 def sha(s: str) -> str:
     return hashlib.sha1(s.encode("utf-8")).hexdigest()[:12]
+
+
+def output_identity(cfg_hash: str, snap: dict) -> str:
+    """已出图/去重不得把可分享图与普通图混用，关闭时兼容已有记录。"""
+    return sha("private-png:" + cfg_hash) if snap.get("stripMetadata") else cfg_hash
 
 
 # ------------------------------------------------------------------ 数据库
@@ -1318,6 +1326,8 @@ def freeze_plan(row: dict, eff: dict, lib: list, nt: dict) -> tuple[dict, str]:
     抽卡预览 / 入队 / 批量冻结共用同一实现，保证「预览看到的参数」与
     「真正提交给 ComfyUI 的工作流」逐字段一致。
     """
+    if not valid_stage_setting("stripMetadata", eff.get("stripMetadata", False)):
+        raise ValueError("配方混淆必须为开或关")
     verr = validate_upscale(eff)
     if verr:
         raise ValueError("；".join(verr))
@@ -1400,7 +1410,7 @@ def freeze_plan(row: dict, eff: dict, lib: list, nt: dict) -> tuple[dict, str]:
     if canvas and (canvas["width"], canvas["height"]) != (bw, bh):
         hash_parts.append(canvas)
     cfg_hash = sha(json.dumps(hash_parts, sort_keys=True))
-    return snap, cfg_hash
+    return snap, output_identity(cfg_hash, snap)
 
 
 def freeze_batch(batch_id: int, task_ids=None, force: bool = False) -> dict:

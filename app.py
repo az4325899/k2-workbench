@@ -1108,7 +1108,8 @@ def matrix_run(r: MatrixReq):
             raise HTTPException(400, "作品的 LoRA 快照不完整")
         if source.get("initImage") or source.get("refine") or source.get("inpaint") or source.get("hires"):
             raise HTTPException(400, "请选择由文生图生成的作品作为实验基础")
-        base = {**core.DEFAULTS, **source, "outDir": base.get("outDir") or ""}
+        base = {**core.DEFAULTS, **source, "outDir": base.get("outDir") or "",
+                "stripMetadata": base.get("stripMetadata", False)}
         for key in ("workflow", "loras", "frozen_at"):
             base.pop(key, None)
         base.update(pre=source.get("prefix", source.get("pre", "")), post=source.get("suffix", source.get("post", "")))
@@ -1232,7 +1233,7 @@ def matrix_run(r: MatrixReq):
             idx0 = c.execute("SELECT COALESCE(MAX(idx),-1) FROM tasks WHERE batch_id=?", (r.batch,)).fetchone()[0] + 1
             for offset, ((name, snap), cell) in enumerate(zip(plan_snapshots, cells)):
                 idx = idx0 + offset
-                cfg_hash = core.sha(json.dumps(snap["workflow"], sort_keys=True))
+                cfg_hash = core.output_identity(core.sha(json.dumps(snap["workflow"], sort_keys=True)), snap)
                 cur = c.execute(
                     "INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,seed,status,snapshot,cfg_hash,created_at)"
                     " VALUES(?,?,?,?,?,?,?,'pending',?,?,?)",
@@ -2084,6 +2085,7 @@ def image_detail(id: int):
         "hires": snap.get("hires"), "inpaint": snap.get("inpaint"), "refine": snap.get("refine"),
         "created_from": created_from,
         "disableNeg": bool(snap.get("disableNeg")),
+        "stripMetadata": snap.get("stripMetadata") is True,
         "meta_ok": im.get("meta_ok"),
         "file_meta": _fm,
         "snapshot_source": snap_src,
@@ -2603,6 +2605,8 @@ def set_param(p: dict):
         if k not in core.SETTING_KEYS:
             raise HTTPException(400, f"未知参数「{k}」：当前进程可能尚未加载该设置，重启 Studio 后生效")
         if not core.valid_stage_setting(k, p.get("value")):
+            if k == "stripMetadata":
+                raise HTTPException(400, "配方混淆必须为开或关")
             raise HTTPException(400, f"二采参数「{k}」无效")
         patch = {k: p.get("value")}
 
@@ -3237,7 +3241,8 @@ def import_prompts(r: ImportReq):
                 except ValueError as e:
                     raise HTTPException(422, f"{task_name}：{e}") from e
                 graph = snap["workflow"]
-                digest.update(json.dumps([graph, snap["finalNegative"]], ensure_ascii=False, sort_keys=True).encode())
+                digest.update(json.dumps([graph, snap["finalNegative"], snap.get("stripMetadata", False)],
+                                         ensure_ascii=False, sort_keys=True).encode())
                 if len(preview) < 20:
                     stages = sampling_stages(graph)
                     warnings = list(snap["syntaxWarnings"])
@@ -3586,7 +3591,7 @@ def _refreeze_tasks(rows: list[dict]):
         if isinstance(previous, dict) and previous.get("hires"):
             raise HTTPException(409, f"任务 #{row['id']} 是后置二采任务，请从「二采放大」重新创建")
         if isinstance(previous, dict) and previous.get("matrix"):
-            eff.update(previous)
+            eff.update({k: v for k, v in previous.items() if k != "stripMetadata"})
             eff.update(json.loads(row.get("overrides") or "{}"))
         try:
             snap, cfg_hash = core.freeze_plan(row, eff, lib, nt)
@@ -3719,10 +3724,17 @@ def scope(batch: int = 0, ids: str = ""):
             "effective": base}
 
 
+def _check_privacy(patch: dict, *, inherit=False):
+    if "stripMetadata" in patch and not (inherit and patch["stripMetadata"] is None):
+        if not core.valid_stage_setting("stripMetadata", patch["stripMetadata"]):
+            raise HTTPException(400, "配方混淆必须为开或关")
+
+
 @app.post("/api/batch/overrides")
 def batch_overrides(p: dict):
     bid = int(p.get("id") or 0)
     patch = p.get("patch") or {}
+    _check_privacy(patch, inherit=True)
     cur = DB.q("SELECT overrides FROM batches WHERE id=?", (bid,), one=True)
     if not cur:
         raise HTTPException(404, "批次不存在")
@@ -3740,6 +3752,7 @@ def batch_overrides(p: dict):
 def task_overrides(p: dict):
     ids = [int(x) for x in (p.get("ids") or [])]
     patch = p.get("patch") or {}
+    _check_privacy(patch, inherit=True)
     if not ids:
         raise HTTPException(400, "未选择任务")
     qs = ",".join("?" * len(ids))
@@ -3778,6 +3791,7 @@ def task_unlock(p: dict):
 
 @app.post("/api/settings")
 def set_settings(p: SettingsPatch):
+    _check_privacy(dict(p))
     if any(not core.valid_stage_setting(k, v) for k, v in p):
         raise HTTPException(400, "二采参数无效")
     DB.set_settings(dict(p))
@@ -3797,6 +3811,7 @@ class ComposeReq(BaseModel):
     front: bool = False           # Shift+生成：插队到队列最前（当前这张跑完就生成它）
     seed: Optional[int] = Field(None, ge=0)            # 固定 Seed；留空=每张随机
     negDisabled: bool = False     # 主动禁用负面提示词（区别于留空继承默认）
+    stripMetadata: bool | None = Field(None, strict=True)  # 未传时按目标批次继承
 
 
 @app.post("/api/compose")
@@ -3809,6 +3824,10 @@ def compose(r: ComposeReq):
     ratio = (r.ratio or "").strip() or (DB.get_settings().get("ratio") or "2:3")
     title = text[:40].replace("\n", " ")
     created_at = now()
+    overrides = {"disableNeg": True} if r.negDisabled else {}
+    if r.stripMetadata is not None and r.stripMetadata != core.effective_settings(r.batch).get("stripMetadata", False):
+        overrides["stripMetadata"] = r.stripMetadata
+    task_override = json.dumps(overrides) if overrides else None
     with DB.lock, DB.conn() as c:
         c.execute("BEGIN IMMEDIATE")
         if not c.execute("SELECT 1 FROM batches WHERE id=?", (r.batch,)).fetchone():
@@ -3827,7 +3846,6 @@ def compose(r: ComposeReq):
         if r.front:
             prio = c.execute("SELECT COALESCE(MAX(priority),0)+1 FROM tasks WHERE batch_id=?",
                              (r.batch,)).fetchone()[0]
-        task_override = json.dumps({"disableNeg": True}, ensure_ascii=False) if r.negDisabled else None
         for i in range(n):
             seed = r.seed if r.seed is not None else core.random_seed(used_seeds)
             ids.append(c.execute(
@@ -4065,6 +4083,13 @@ def _verify_replay_inputs(graph: dict, operation: str, meta: dict):
             raise ValueError(f"{label}哈希不符，请恢复原文件 ComfyUI/input/{name}")
 
 
+def _derived_output(snap: dict, settings: dict, key: str) -> str:
+    """新派生任务沿用源图采样参数，但按目标批次的输出策略冻结；历史任务补存不经过此处。"""
+    _check_privacy(settings)
+    snap["stripMetadata"] = settings.get("stripMetadata", False)
+    return core.output_identity(key, snap)
+
+
 def _add_regen_task(img: dict, batch: int, seed: Optional[int], loras: Optional[list[dict]] = None,
                     *, reserved: set[int] | None = None) -> int:
     """派生作品保留实际冻结工作流。明确换种时只移动各采样 Seed。"""
@@ -4134,6 +4159,7 @@ def _add_regen_task(img: dict, batch: int, seed: Optional[int], loras: Optional[
     source_info = {"origin": origin, "sourceImageId": img.get("id"), "replay": True}
     nm = ((img.get("name") or "regen") + "_v")[:60]
     identity = core.sha(json.dumps([wf, pos, neg, new_seed, use_loras], sort_keys=True))
+    identity = _derived_output(snap, core.effective_settings(batch), identity)
     with DB.lock, DB.conn() as c:
         c.execute("BEGIN IMMEDIATE")
         if not c.execute("SELECT 1 FROM batches WHERE id=? AND COALESCE(archived,0)=0", (batch,)).fetchone():
@@ -4458,6 +4484,7 @@ def inpaint_image(image_id: int, r: InpaintReq):
     snap = effective_snapshot(snap)
     meta = snap["inpaint"]
     cfg_hash = core.sha(json.dumps([im["id"], graph, mask_digest], sort_keys=True))
+    cfg_hash = _derived_output(snap, core.effective_settings(target_batch), cfg_hash)
     name = f"局部重绘 · 作品{im['id']} · {prompt_text}"[:100]
     source_info = {"origin": "inpaint", **meta}
     created, existing = [], []
@@ -4611,6 +4638,7 @@ def hires_image(image_id: int, r: HiresReq):
     snap = effective_snapshot(snap)
     meta = snap["hires"]
     cfg_hash = core.sha(json.dumps([im["id"], graph, digest], sort_keys=True))
+    cfg_hash = _derived_output(snap, core.effective_settings(target_batch), cfg_hash)
     name = f"后置二采 · 作品{im['id']} · ×{plan['scale']}"[:100]
     source_info = {"origin": "hires", **meta}
     created, existing = [], []
@@ -4653,6 +4681,7 @@ def refine_favorites(r: RefineFavoritesReq):
     comfy_input = os.path.realpath(os.path.join(core.COMFY_ROOT, "input"))
     # 步数：显式传入 > 目标批次覆盖 > 全局设置 > 16；强度固定默认 0.25（低强度重绘）
     steps, denoise = _refine_params(target_batch, r.steps, r.denoise)
+    output_settings = core.effective_settings(target_batch)
     candidates, skipped, created, existing = [], [], [], []
     for iid in ids:
         im = images.get(iid)
@@ -4662,6 +4691,7 @@ def refine_favorites(r: RefineFavoritesReq):
         try:
             snap, key, name, source, stage, digest = _favorite_refine_plan(
                 im, r.edge, roots, steps, denoise, r.mode)
+            key = _derived_output(snap, output_settings, key)
             if stage:                      # 从零重绘不需要把原图送进 ComfyUI input
                 folder = _review_dir(comfy_input, "studio_refine")
                 os.makedirs(folder, exist_ok=True)

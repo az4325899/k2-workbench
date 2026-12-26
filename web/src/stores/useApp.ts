@@ -212,6 +212,8 @@ export async function boot() {
 }
 
 export async function onSelectionChanged() {
+  // 任务切换和离开任务中心时，不能把上次选择的配方隐私状态带进下一次提交。
+  if (S.scope === 'task') S.scopeData = null
   if (S.scope === 'task' && !S.selTasks.size) S.scope = 'batch'
   await loadScope()
 }

@@ -140,6 +140,32 @@ async function put(k: string, v: any, success?: string) {
   await saveParam(k, v, success)
 }
 
+const privacyHelp = '工作台 PNG 无损移除工作流、LoRA 和提示词，本机画廊仍可复用。已入队快照不变。请分享工作台原图，不要分享 ComfyUI 缓存。'
+const privacyMixed = computed(() => S.scopeData?.mixed?.includes('stripMetadata'))
+// 前端静态文件可先于常驻 Python 服务更新。旧后端不能执行混淆，不能让旧接口误显示为已开启。
+const privacySupported = computed(() => typeof S.scopeData?.global?.stripMetadata === 'boolean')
+const privacyOn = computed(() => privacySupported.value && !privacyMixed.value && eff('stripMetadata') === true)
+const privacyCovered = computed(() => S.scope === 'global' && layerOf('stripMetadata') === 'batch')
+const privacyOverride = computed(() => S.scope === 'task'
+  ? S.scopeData?.tasks.some(t => t.overrides.stripMetadata !== undefined)
+  : S.scope === 'batch' && layerOf('stripMetadata') === 'batch')
+const privacyBusy = computed(() => D.busy || !S.batch || !privacySupported.value || paramWrite.saving === 'stripMetadata')
+const privacyHint = computed(() => {
+  if (!S.scopeData) return '读取参数中…'
+  if (!privacySupported.value) return '请重启工作台后刷新'
+  if (paramWrite.saving === 'stripMetadata') return '保存中…'
+  if (privacyMixed.value) return '混合 · 点击统一开启'
+  if (privacyCovered.value) return '本批次已覆盖'
+  if (S.scope === 'task') return '重新冻结后生效'
+  return privacyOn.value ? '已开启 · 无损去参数' : '已关闭 · 保留生成参数'
+})
+function togglePrivacy() {
+  const next = !privacyOn.value
+  void put('stripMetadata', next, S.scope === 'task'
+    ? '请点击「重新冻结选中」应用配方混淆设置'
+    : next ? '配方混淆已开启。' + privacyHelp : '混淆已关闭，新生成的 PNG 将保留生成参数')
+}
+
 async function openLoraPicker() {
   // 快选会从服务端重新取整组，不能让它读到刚删除之前的版本。
   const { batch, scope } = S
@@ -1013,6 +1039,19 @@ const passFlow = computed(() => {
     </div>
     <WorkflowPanel v-if="wfOpen" @close="wfOpen = false" />
 
+    <div class="privacy-row" :title="privacyHelp">
+      <button type="button" class="ghost privacy-toggle" :role="privacyMixed ? 'checkbox' : 'switch'"
+              aria-label="配方混淆" :aria-checked="privacyMixed ? 'mixed' : privacyOn"
+              :aria-description="privacyHelp" :disabled="privacyBusy || privacyCovered" @click="togglePrivacy">
+        <i aria-hidden="true"></i>配方混淆
+      </button>
+      <span class="privacy-hint">{{ privacyHint }}</span>
+      <button v-if="privacyCovered" class="ghost tiny" @click="setScope('batch')">改批次</button>
+      <button v-else-if="privacyOverride" class="ghost tiny" :disabled="privacyBusy"
+              title="清除配方混淆覆盖，恢复跟随上级"
+              @click="put('stripMetadata', null, '配方混淆已恢复继承')">恢复继承</button>
+    </div>
+
     <div v-if="!taskRepair" class="genbar">
       <div class="genstate" :class="queueMode" role="status">{{ draftBlockReason || (presetSaving || paramWrite.saving ? '正在保存生成参数…' : showSizeProgress ? '正在调整输出尺寸…' : primaryAction.hint) }}
         <button v-if="S.batch && !S.scopeData" class="ghost tiny" @click="loadScope()">重新读取</button>
@@ -1115,6 +1154,18 @@ section .grp{padding:var(--sp3) var(--studio-gutter) var(--sp1);border-top:0;min
   border-top:1px solid var(--border-subtle);margin-top:auto;flex:none;z-index:3}
 .genstate{font-size:var(--fs-hint);color:var(--text-group);line-height:1.45}
 .genstate.paused{color:var(--warning)}
+.privacy-row{display:flex;align-items:center;gap:var(--sp2);flex:none;padding:3px var(--studio-gutter);
+  border-top:1px solid var(--border-subtle);font-size:var(--fs-hint);color:var(--text-group)}
+.privacy-row button{height:calc(26px * var(--ui-scale));min-height:0;padding:0;white-space:nowrap;font-size:inherit}
+.privacy-row .privacy-toggle{flex:none;font-size:var(--fs-label);color:var(--text-primary)}
+.privacy-toggle i{display:flex;align-items:center;width:28px;height:16px;border-radius:9px;
+  background:var(--bg-selected);box-shadow:inset 0 0 0 1px var(--border-selected)}
+.privacy-toggle i::before{content:'';height:10px;width:10px;border-radius:50%;background:var(--text-secondary);margin-left:3px}
+.privacy-toggle[aria-checked=true] i{background:var(--success);box-shadow:none}
+.privacy-toggle[aria-checked=true] i::before{margin-left:15px;background:var(--accent-fg)}
+.privacy-toggle[aria-checked=mixed] i::before{margin-left:9px;border-radius:1px;height:3px}
+.privacy-hint{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.privacy-toggle[aria-checked=true]+.privacy-hint{color:var(--success)}
 .genrow{display:flex;align-items:center;gap:var(--sp2)}
 .genrow .num{flex:none}
 .countin{width:60px;height:calc(36px * var(--ui-scale));padding:0 8px;text-align:right;font-size:var(--fs-value)}

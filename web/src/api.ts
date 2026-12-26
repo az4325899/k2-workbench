@@ -193,11 +193,12 @@ export const api = {
     j<{ items: any[] }>('/api/combo/save', { name, loras, params, kind }),
   compose: (batch: number, prompt: string, neg: string, count: number, ratio = '', scope = 'batch',
             source: any = null, taskIds: number[] = [], front = false,
-            opts: { start?: boolean; seed?: number | null; negDisabled?: boolean } = {}) =>
+            opts: { start?: boolean; seed?: number | null; negDisabled?: boolean; stripMetadata?: boolean } = {}) =>
     afterOutputSize(() => j<{ ok: boolean; tasks: number[]; count: number; frozen?: number; appended?: number; front?: boolean; error?: string; warn?: string }>(
       '/api/compose', {
         batch, prompt, neg, count, ratio, scope, source: source || {}, taskIds, front,
         start: opts.start !== false,
+        stripMetadata: opts.stripMetadata,
         ...(opts.seed != null ? { seed: opts.seed } : {}),
         ...(opts.negDisabled ? { negDisabled: true } : {}),
       })),

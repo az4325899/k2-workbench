@@ -14,6 +14,17 @@ import urllib.request
 from PIL import Image
 
 import core
+from png_privacy import save_private_png, strip_png
+from workflow_builder import effective_snapshot
+
+
+def _private_workflow(graph: dict) -> dict:
+    """只改变本次提交的输出节点。完整分辨率 PNG 走 Comfy 临时缓存而不是永久输出目录。"""
+    return {
+        key: ({"class_type": "PreviewImage", "inputs": {"images": node["inputs"]["images"]}}
+              if node.get("class_type") == "SaveImage" else node)
+        for key, node in graph.items()
+    }
 
 
 class Scheduler:
@@ -552,6 +563,9 @@ class Scheduler:
                                                    int(snap.get("stage2h") or fh),
                                                    loras, f"studio/{core.safe_name(row['name'])}")
 
+        if snap.get("stripMetadata"):
+            wf = _private_workflow(wf)  # 不改本机快照中的 SaveImage，支持重放和导出
+
         # P0-3：提交前先落库（submitting + attempt + 工作流），再发 HTTP
         self.current_task = tid
         core.DB.x("UPDATE tasks SET status='submitting', attempts=attempts+1, attempt_id=?, client_id=?, "
@@ -792,55 +806,9 @@ class Scheduler:
             pass
         return ""
 
-    def _save_inner(self, row, s, tid, img, loras, seed, fw, fh, pos, neg, snap, seconds=0.0,
-                    attempt_id: str | None = None) -> bool:
-        """落盘：以 (task, attempt, cfg_hash) 为作品身份，重复补存幂等；原图元数据不被破坏。"""
-        outdir = s.get("outDir") or os.path.join(core.OUT_ROOT, "studio")
-        os.makedirs(outdir, exist_ok=True)
-        try:
-            cur = core.DB.q("SELECT attempt_id, cfg_hash FROM tasks WHERE id=?", (tid,), one=True) or {}
-        except Exception:
-            cur = {}
-        att = attempt_id or cur.get("attempt_id") or row.get("attempt_id") or ""
-        cfg_hash = cur.get("cfg_hash") or row.get("cfg_hash") or ""
-        base = f"{int(row['idx'] or 0) + 1:03d}_{core.safe_name(row['name'])}_{tid}"
-
-        # ---------- 幂等：同身份且文件有效 → 什么都不做
-        prev = None
-        try:
-            prev = core.DB.q("SELECT * FROM images WHERE task_id=? AND COALESCE(attempt_id,'')=? "
-                        "AND COALESCE(cfg_hash,'')=? ORDER BY id DESC LIMIT 1",
-                        (tid, att, cfg_hash), one=True)
-        except Exception:
-            prev = None
-        if prev and prev.get("path") and os.path.isfile(prev["path"]):
-            try:
-                with Image.open(prev["path"]) as im:
-                    im.verify()
-                core.DB.x("UPDATE tasks SET out_path=? WHERE id=?", (prev["path"], tid))
-                return True
-            except Exception:
-                pass
-
-        # ---------- 目标文件名：按 attempt 编号确定性命名
-        m = re.search(r"-a(\d+)-", att or "")
-        an = m.group(1) if m else "0"
-        stem = base + (f"_a{an}" if att else "")
-        dst = os.path.join(outdir, stem + ".png")
-        k = 1
-        while os.path.exists(dst) and self._png_attempt(dst) != att:
-            dst = os.path.join(outdir, f"{stem}_{k}.png")
-            k += 1
-
-        q = ("/view?filename=" + urllib.parse.quote(img["filename"]) +
-             "&subfolder=" + urllib.parse.quote(img.get("subfolder", "")) + "&type=output")
-        try:
-            data = core.OP.open(core.COMFY + q, timeout=120).read()
-        except Exception as e:
-            print("[save]", e, flush=True)
-            return False
-
-        # ---------- 先写 .part，再补元数据，最后原子替换（原始文件只出现完整态）
+    @staticmethod
+    def _write_regular_png(dst, data, row, tid, att, cfg_hash, loras, seed, fw, fh, pos, neg, snap):
+        """普通模式保留 ComfyUI 工作流和 Studio 快照；仅该模式可回落至原文件。"""
         raw_tmp = dst + ".raw"
         final_tmp = dst + ".part"
         try:
@@ -852,8 +820,7 @@ class Scheduler:
             from PIL.PngImagePlugin import PngInfo
             info = PngInfo()
             size_mismatch = bool(fw and fh and (rw, rh) != (fw, fh))
-            from workflow_builder import effective_snapshot, sampling_stages
-            snap = effective_snapshot(snap)
+            from workflow_builder import sampling_stages
             payload = {
                 "krea_studio": {
                     "version": 4,
@@ -900,10 +867,7 @@ class Scheduler:
             os.replace(final_tmp, dst)
         except Exception as e:
             print("[itxt]", e, flush=True)
-            try:
-                os.replace(raw_tmp, dst)      # 至少保住成图
-            except Exception:
-                return False
+            os.replace(raw_tmp, dst)      # 至少保住成图
         finally:
             for p in (raw_tmp, final_tmp):
                 try:
@@ -911,6 +875,73 @@ class Scheduler:
                         os.remove(p)
                 except Exception:
                     pass
+        return rw, rh
+
+    def _save_inner(self, row, s, tid, img, loras, seed, fw, fh, pos, neg, snap, seconds=0.0,
+                    attempt_id: str | None = None) -> bool:
+        """落盘：以 (task, attempt, cfg_hash) 为作品身份，重复补存幂等；原图元数据不被破坏。"""
+        outdir = s.get("outDir") or os.path.join(core.OUT_ROOT, "studio")
+        os.makedirs(outdir, exist_ok=True)
+        try:
+            cur = core.DB.q("SELECT attempt_id, cfg_hash FROM tasks WHERE id=?", (tid,), one=True) or {}
+        except Exception:
+            cur = {}
+        att = attempt_id or cur.get("attempt_id") or row.get("attempt_id") or ""
+        cfg_hash = cur.get("cfg_hash") or row.get("cfg_hash") or ""
+        snap = effective_snapshot(snap)
+        private = snap.get("stripMetadata", False)
+        if not isinstance(private, bool) or (img.get("type") == "temp" and not private):
+            raise ValueError("快照中的配方混淆开关无效，未写入原图")
+        # 任务名通常取自提示词前 40 个字，不能放进分享文件名。
+        label = "Krea" if private else core.safe_name(row["name"])
+        base = f"{int(row['idx'] or 0) + 1:03d}_{label}_{tid}"
+
+        # ---------- 幂等：同身份且文件有效 → 什么都不做
+        prev = None
+        try:
+            prev = core.DB.q("SELECT * FROM images WHERE task_id=? AND COALESCE(attempt_id,'')=? "
+                        "AND COALESCE(cfg_hash,'')=? ORDER BY id DESC LIMIT 1",
+                        (tid, att, cfg_hash), one=True)
+        except Exception:
+            prev = None
+        if prev and prev.get("path") and os.path.isfile(prev["path"]):
+            try:
+                with Image.open(prev["path"]) as im:
+                    im.verify()
+                if private:
+                    with open(prev["path"], "rb") as f:
+                        existing = f.read()
+                    if strip_png(existing) != existing:
+                        raise ValueError("已有文件带有额外元数据，需另存")
+                core.DB.x("UPDATE tasks SET out_path=? WHERE id=?", (prev["path"], tid))
+                return True
+            except Exception:
+                pass
+
+        # ---------- 目标文件名：按 attempt 编号确定性命名
+        m = re.search(r"-a(\d+)-", att or "")
+        an = m.group(1) if m else "0"
+        stem = base + (f"_a{an}" if att else "")
+        dst = os.path.join(outdir, stem + ".png")
+        k = 1
+        while os.path.lexists(dst) and (private or not att or self._png_attempt(dst) != att):
+            dst = os.path.join(outdir, f"{stem}_{k}.png")
+            k += 1
+
+        source = "temp" if img.get("type") == "temp" else "output"
+        q = ("/view?filename=" + urllib.parse.quote(img["filename"]) +
+             "&subfolder=" + urllib.parse.quote(img.get("subfolder", "")) + "&type=" + source)
+        try:
+            data = core.OP.open(core.COMFY + q, timeout=120).read()
+        except Exception as e:
+            print("[save]", e, flush=True)
+            return False
+
+        if private:
+            # 严格隔离：脱敏失败走 save_failed，不得写出带工作流的 .raw 或回退到原图。
+            rw, rh = save_private_png(dst, data)
+        else:
+            rw, rh = self._write_regular_png(dst, data, row, tid, att, cfg_hash, loras, seed, fw, fh, pos, neg, snap)
 
         # ---------- 缩略图（同一对象完成转换→缩放）
         thumb_dir = os.path.join(outdir, "_thumbs")
@@ -969,6 +1000,8 @@ class Scheduler:
         except Exception as exc:                     # 复制失败不影响出图与入库
             print("[regen-copy]", tid, exc, flush=True)
 
+        if private:
+            return True  # 明文日志与成图同目录；配方仅保留在本机数据库
         try:
             with open(os.path.join(outdir, "_studio_log.jsonl"), "a", encoding="utf-8") as f:
                 f.write(json.dumps({

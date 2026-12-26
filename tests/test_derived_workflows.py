@@ -103,6 +103,23 @@ def test_hires_actual_settings_and_png(env):
     assert png["hires"]["scaleMode"] == "latent"
 
 
+def test_private_derived_uses_target_setting_and_separate_identity(env):
+    client, batch, original, save = env
+    route = f"/api/images/{original['id']}/hires"
+    first = client.post(route, json={}).json()["tasks"][0]
+    assert not _snapshot(first).get("stripMetadata")
+    client.post("/api/batch/overrides", json={"id": batch, "patch": {"stripMetadata": True}}).raise_for_status()
+    protected = client.post(route, json={}).json()["tasks"][0]
+    assert first != protected and _snapshot(protected)["stripMetadata"]
+    im = save(protected)
+    assert not Image.open(im["path"]).text
+    details = client.get(f"/api/image/detail?id={im['id']}").json()
+    assert details["stripMetadata"] and details["loras"][0]["name"] == "style"
+    client.post("/api/batch/overrides", json={"id": batch, "patch": {"stripMetadata": False}}).raise_for_status()
+    replay = client.post("/api/image/regen", json={"id": im["id"], "seedMode": "same"}).json()["task"]
+    assert not _snapshot(replay)["stripMetadata"]
+
+
 def test_hires_preview_uses_backend_rounding(env):
     client, *_ = env
     response = client.post("/api/images/hires-plan", json={

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { S, say, refresh, pullState, onSelectionChanged } from '../stores/useApp'
+import { settleParams } from '../stores/useDraft'
 import { api, type RunResult, type Task } from '../api'
 import { useDialogFocus } from '../stores/useDialog'
 
@@ -350,6 +351,7 @@ function confirmRecovery(t: Task) {
 
 function refreeze(ids: number[]) {
   void action('重新冻结', async () => {
+    if (!await settleParams()) throw new Error('参数未保存，请重试后再重新冻结')
     const r = await api.refreeze(ids, batchFilter.value || undefined)
     if (!r.ok || !r.frozen) throw new Error('没有重建任何任务快照')
     return `已重新冻结 ${r.frozen} 个任务，可在等待列表生成`
@@ -366,6 +368,7 @@ async function editPrompt(task: Task) {
   const prompt = window.prompt('修改提示词并重新冻结任务', current)?.trim()
   if (!prompt || prompt === current) return
   void action('更新提示词', async () => {
+    if (!await settleParams()) throw new Error('参数未保存，请重试后再重新冻结')
     await api.updateTask(task.id, { prompt, refreeze: true })
     return `已修改任务 #${task.id} 的提示词并重新冻结`
   })

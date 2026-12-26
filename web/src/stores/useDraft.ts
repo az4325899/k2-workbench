@@ -261,7 +261,16 @@ export async function saveParam(key: string, value: any, success?: string) {
   // 批次覆盖按整份 JSON 保存。串行写入，避免快速改两项时旧请求覆盖新值。
   const job = Promise.allSettled([...inflight]).then(async () => {
     try {
-      await api.setParam(key, payload.value, target)
+      // 恢复继承也必须排进同一队列；不能在清除覆盖尚未返回时按旧隐私状态生成。
+      if (key === 'stripMetadata' && target.scope === 'task') {
+        const result = await api.taskOverrides(target.ids, { [key]: payload.value })
+        if (result.count !== target.ids.length) throw new Error('任务选择已变更，请重新选择')
+      } else if (key === 'stripMetadata' && target.scope === 'batch' && payload.value === null) {
+        await api.batchOverrides(target.batch, { [key]: null })
+      } else {
+        const result = await api.setParam(key, payload.value, target)
+        if (key === 'stripMetadata' && result.layer === 'global') S.settings[key] = result.effective
+      }
       if (!current()) return
       paramWrite.failed = paramWrite.failed.filter(item => item !== key)
       if (!paramWrite.failed.length) paramWrite.error = ''
@@ -343,9 +352,14 @@ export async function submit(front = false, start = true) {
       say('配置或目标批次已变化，未提交任务')
       return false
     }
+    if (S.scopeData?.mixed?.includes('stripMetadata')) {
+      D.error = '所选任务的配方混淆设置不同，请统一后再生成'
+      return false
+    }
     const result = await api.compose(batch, draft.prompt, draft.neg, draft.count, ratioNow.value, scope,
       draft.source, ids, front, {
         start,
+        stripMetadata: S.scopeData?.effective.stripMetadata,
         seed: draft.seed,
         negDisabled: draft.negDisabled,
       })
