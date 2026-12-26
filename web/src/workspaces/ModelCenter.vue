@@ -3,17 +3,18 @@
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import Icon from '../components/Icon.vue'
 import LoraGroupManager from '../components/LoraGroupManager.vue'
+import RecipeStats from '../components/RecipeStats.vue'
 import { S, say, loadScope, mountLoras } from '../stores/useApp'
 import { api } from '../api'
 import { useDialogFocus } from '../stores/useDialog'
 
-type Tab = 'online' | 'local' | 'downloads' | 'fav' | 'groups'
+type Tab = 'online' | 'local' | 'downloads' | 'fav' | 'groups' | 'stats'
 const savedTab = localStorage.getItem('ks_mc_tab')
-const tab = ref<Tab>(savedTab === 'online' || savedTab === 'groups' ? savedTab : 'local')
+const tab = ref<Tab>(savedTab === 'online' || savedTab === 'groups' || savedTab === 'stats' ? savedTab : 'local')
 const refineOnline = ref(false)
 let onlineStarted = false
 watch(tab, value => {
-  if (value === 'local' || value === 'online' || value === 'groups') localStorage.setItem('ks_mc_tab', value)
+  if (value === 'local' || value === 'online' || value === 'groups' || value === 'stats') localStorage.setItem('ks_mc_tab', value)
   if (value === 'online' && !onlineStarted) void search()
 })
 /* 切页记住在线列表的滚动位置：来回切不会把人甩回顶部 */
@@ -703,6 +704,7 @@ onUnmounted(() => {
       <button :class="{ on: tab === 'local' }" @click="switchTab('local')">本地资产</button>
       <button :class="{ on: tab === 'online' }" @click="switchTab('online')">在线探索</button>
       <button :class="{ on: tab === 'groups' }" title="查看并修改保存的 LoRA 组预设" @click="switchTab('groups')">LoRA 组</button>
+      <button :class="{ on: tab === 'stats' }" @click="switchTab('stats')">配方分析</button>
       <button :class="{ on: tab === 'downloads' }" title="后台下载进度" @click="switchTab('downloads')">
         下载管理 <b v-if="activeDls">{{ activeDls }}</b>
       </button>
@@ -1045,6 +1047,8 @@ onUnmounted(() => {
         </div>
       </div>
     </div>
+
+    <RecipeStats v-else-if="tab === 'stats'" />
 
     <!-- ================= LoRA 组 ================= -->
     <div v-else-if="tab === 'groups'" class="body groups-body">

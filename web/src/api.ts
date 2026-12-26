@@ -1,8 +1,8 @@
 // 统一 API 客户端：所有请求走同源（Python 托管时自带，开发时由 vite proxy 转发）
-export type Batch = { id: number; name: string; project_id?: number; n_tasks: number; n_done: number; n_images?: number; archived?: number }
-export type BatchGroup = { id: number; name: string }
+export type Batch = { id: number; name: string; project_id?: number; created_at?: number; n_tasks: number; n_done: number; n_images?: number; archived?: number }
+export type BatchGroup = { id: number; name: string; parent_id?: number; label?: string }
 export type BatchCatalog = { batches: Batch[]; projects: BatchGroup[] }
-export type BatchGroupChange = { action: 'create' | 'move' | 'rename' | 'dissolve'; project?: number; name?: string; ids?: number[] }
+export type BatchGroupChange = { action: 'create' | 'move' | 'rename' | 'dissolve'; parent?: number; project?: number; name?: string; ids?: number[] }
 export type BatchDeletePreview = {
   items: { id: number; name: string; tasks: number; images: number; active: number; error: string }[]
   totals: { tasks: number; images: number; active: number; blocked: number }
@@ -76,6 +76,7 @@ export type ReviewFolder = 'rating' | 'fav'
 export type ReviewArchive = { root: string; copied: number; removed: number; failed: number; errors: string[] }
 export type ScopeView = { global: Settings; batch: Settings; tasks: ScopeTask[]; mixed: string[]; effective: Settings; plan?: OutputPlan }
 export type Stat = {
+  eta_samples?: number; eta_seconds_per_image?: number; eta_remaining?: number
   mode: 'idle' | 'running' | 'paused' | 'stopping' | 'draining'; total: number; done: number; fail: number
   pending: number; running: number; elapsed: number; eta: number
   counts?: Record<string, number>
@@ -99,7 +100,7 @@ export class ApiError extends Error {
   }
 }
 
-async function j<T>(p: string, body?: any, signal?: AbortSignal): Promise<T> {
+export async function j<T>(p: string, body?: any, signal?: AbortSignal): Promise<T> {
   const opt: RequestInit = body === undefined ? { signal } : {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal,
   }
@@ -146,13 +147,13 @@ export const api = {
     return j<{ items: Task[]; total: number }>(`/api/tasks?${params}`, undefined, signal)
   },
   taskDetail: (id: number) => j<{ task: Task }>(`/api/task/detail?id=${id}`),
-  images: async (batch: number, f: { project?: number; rating?: number; exact_rating?: number; fav?: number; lora?: string; lora_group?: number; ratio?: string; q?: string; scope?: string; sort?: string; limit?: number; offset?: number; unrated?: number; name?: string; unet?: string; source?: string; tag?: string; date_from?: number; date_to?: number; compact?: number; after_id?: number } = {}, signal?: AbortSignal) => {
+  images: async (batch: number, f: { project?: number; rating?: number; exact_rating?: number; fav?: number; lora?: string; lora_group?: number; ratio?: string; q?: string; scope?: string; sort?: string; limit?: number; offset?: number; unrated?: number; name?: string; unet?: string; source?: string; tag?: string; date_from?: number; date_to?: number; compact?: number; after_id?: number; anchor_id?: number; w?: number; h?: number } = {}, signal?: AbortSignal) => {
     if (f.project && !batchGroupsReady) await readBatchCatalog()
     const { exact_rating: exact, ...filters } = f
     const get = (params: typeof f) => {
       const qs = Object.entries(params).filter(([, v]) => v !== '' && v !== undefined && v !== null)
         .map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join('&')
-      return j<{ items: ImageRow[]; total: number; limit: number; offset: number; has_more: number; exact_rating?: number }>(
+      return j<{ items: ImageRow[]; total: number; limit: number; offset: number; has_more: number; exact_rating?: number; anchor_offset?: number }>(
         `/api/images?batch=${batch}` + (qs ? '&' + qs : ''), undefined, signal)
     }
     const result = await get(exact ? { ...filters, rating: exact, exact_rating: exact } : filters)
@@ -318,7 +319,7 @@ export const api = {
     `/api/images/${imageId}/inpaint`, payload),
   refineFavorites: (ids: number[], batch: number, edge: number, steps?: number, denoise?: number,
                     mode: 'refine' | 'regen' = 'refine') =>
-    j<{ tasks: number[]; existing: number[]; skipped: { id: number; reason: string }[] }>(
+    j<{ tasks: number[]; existing: number[]; skipped: { id: number; reason: string }[]; batch: number; stripMetadata: boolean }>(
       '/api/images/refine-favorites',
       { ids, batch, edge, mode, ...(steps ? { steps } : {}), ...(denoise ? { denoise } : {}) }),
   regenBatch: (ids: number[], batch: number, variants: number, seedMode: 'same' | 'new', loraJitter: boolean) =>
@@ -326,7 +327,7 @@ export const api = {
       '/api/regen_batch', { ids, batch, variants, seedMode, loraJitter }),
   sheetGen: (ids: number[], batch: number, cols = 5) =>
     j<{ ok: boolean; path: string; count: number }>('/api/sheet', { ids, batch, cols }),
-  exportImgs: (ids: number[], dest = '') => j<{ exported: number; dest: string }>('/api/export', { ids, dest }),
+  exportImgs: (ids: number[], dest = '') => j<{ exported: number; dest: string; failed?: {id:number;error:string}[] }>('/api/export', { ids, dest }),
   state: (batch: number) => j<Stat>(`/api/state?batch=${batch}`),
   importText: (batch: number, text: string, opt: Record<string, any> = {}) =>
     j<{ added: number; duplicate: number; total: number; segments: number; mismatch: boolean }>(

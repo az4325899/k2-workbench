@@ -240,13 +240,13 @@ def test_sharpen_writes_variant_and_keeps_original(env, monkeypatch):
     info.add_itxt("prompt", '{"1":{"class_type":"KSampler"}}')
     im.save(p, pnginfo=info)
     orig_bytes = p.read_bytes()
-    orig_pixels = list(Image.open(p).convert("RGB").getdata())
+    orig_pixels = Image.open(p).convert("RGB").tobytes()
 
     variant = core.sharpen_image(str(p), 60)
     assert variant and Path(variant).exists(), "应生成独立变体"
     assert p.read_bytes() == orig_bytes, "原图字节必须不变"
-    assert list(Image.open(p).convert("RGB").getdata()) == orig_pixels, "原图像素必须不变"
-    assert list(Image.open(variant).convert("RGB").getdata()) != orig_pixels, "变体应被锐化"
+    assert Image.open(p).convert("RGB").tobytes() == orig_pixels, "原图像素必须不变"
+    assert Image.open(variant).convert("RGB").tobytes() != orig_pixels, "变体应被锐化"
     # 变体保留原始元数据
     with Image.open(variant) as im2:
         txt = dict(getattr(im2, "text", {}) or {})

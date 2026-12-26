@@ -8,6 +8,7 @@ import os
 import re
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import urllib.request
 
@@ -34,6 +35,8 @@ class Scheduler:
         self.running_batch = 0
         self.mode = "idle"          # idle | running | paused | draining
         self.cancel_pid = ""        # 用户要求取消的当前 prompt
+        self._interrupting = ""
+        self._interrupt_done = threading.Condition(self.lock)
         self._saver = None              # 单个保存线程：落盘与下一张 GPU 任务重叠
         self.scope_ids = None       # None 表示按批次派发，空列表表示不派发
         self.appended_ids = set()   # 整批派发期间额外纳入的任务
@@ -43,6 +46,9 @@ class Scheduler:
         self.claimed_task = 0
         self.current_prompt = ""
         self.t0 = 0
+        self._ended_at = 0
+        self._durations = deque(maxlen=12)
+        self._current_at = 0
         self.paused_at = 0
         self.paused_total = 0
         self.last_error = ""
@@ -74,6 +80,30 @@ class Scheduler:
                 self.subs.remove(q)
 
     # ---- 状态
+    def _elapsed(self):
+        if not self.t0:
+            return 0
+        end = self.paused_at if self.mode == "paused" else self._ended_at or time.time()
+        return max(0, end - self.t0 - self.paused_total)
+
+    def _timing(self):
+        """只按本轮实际出图的速度预测。保存与 GPU 重叠，不重复计入；无样本不猜测。"""
+        with self.lock:
+            elapsed = self._elapsed()
+            count = len(self._durations)
+            avg = sum(self._durations) / count if count else 0
+            waiting = 0
+            if self.mode in ("running", "paused"):
+                limit = max(1, int(core.DB.get_settings().get("maxRetry", 2)))
+                where, args = self._dispatch_filter(self.running_batch, limit)
+                waiting = core.DB.q(f"SELECT COUNT(*) n FROM tasks WHERE {where}", args, one=True)["n"]
+            active = bool(self.current_task and self.mode in ("running", "paused", "draining"))
+            eta = avg * waiting
+            if active:
+                eta += max(0, avg - (elapsed - self._current_at))
+            return {"elapsed": round(elapsed), "eta": round(eta), "eta_remaining": waiting + int(active),
+                    "eta_samples": count, "eta_seconds_per_image": round(avg, 2)}
+
     def stats(self, batch_id=None) -> dict:
         where = "WHERE batch_id=?" if batch_id else ""
         args = (batch_id,) if batch_id else ()
@@ -82,9 +112,6 @@ class Scheduler:
         total = sum(cnt.values())
         done = cnt.get("completed", 0)
         fail = cnt.get("failed", 0) + cnt.get("interrupted", 0)
-        elapsed = (time.time() - self.t0) - (self.paused_total + ((time.time() - self.paused_at) if self.mode == "paused" else 0)) if self.t0 else 0
-        fin = done + fail
-        eta = (elapsed / fin * (total - fin)) if fin and total > fin else 0
         vram = {}
         online = False
         try:
@@ -96,7 +123,10 @@ class Scheduler:
                 break
         except Exception:
             pass
-        current = self.current_task
+        with self.lock:
+            timing = self._timing()
+            current = self.current_task
+            scope = sorted(set(self.scope_ids or []) | self.appended_ids)
         row = None
         try:
             if current:
@@ -116,12 +146,12 @@ class Scheduler:
         return {"mode": self.mode, "batch": self.running_batch, "counts": cnt, "total": total,
                 "current_batch": run_batch, "run_batch": run_batch, "run_counts": run_counts,
                 "switch_pending": bool(self.switch_to), "switch_ids": list(self.switch_to or []),
-                "scope_ids": sorted(set(self.scope_ids or []) | self.appended_ids),
+                "scope_ids": scope,
                 "prompt_id": (row or {}).get("prompt_id") or "",
                 "client_id": core.CLIENT_ID,
                 "done": done, "fail": fail, "pending": cnt.get("pending", 0) + cnt.get("draft", 0),
                 "running": cnt.get("running", 0) + cnt.get("submitted", 0) + cnt.get("saving", 0),
-                "elapsed": round(max(0, elapsed)), "eta": round(eta), "vram": vram,
+                **timing, "vram": vram,
                 "current": current, "error": self.last_error,
                 "comfy": online}
 
@@ -146,6 +176,12 @@ class Scheduler:
         with self.lock:
             if self.mode == "stopping":
                 return {"ok": False, "error": "队列正在完成保存，请在收尾结束后重试"}
+            if self._interrupting:
+                return {"ok": False, "error": "正在核验中断结果，请稍后再启动"}
+            if task_ids and core.DB.q("SELECT 1 FROM tasks WHERE status='save_failed' "
+                                      "AND id IN (SELECT value FROM json_each(?)) LIMIT 1",
+                                      (json.dumps(list(task_ids)),), one=True):
+                return {"ok": False, "error": "已生成的任务请使用「补存」，无需重新生成"}
             alive = bool(self.thread and self.thread.is_alive()
                          and self.mode in ("running", "paused", "draining"))
             if alive:
@@ -178,9 +214,9 @@ class Scheduler:
             if task_ids:
                 qs = ",".join("?" * len(task_ids))
                 core.DB.x("UPDATE tasks SET status='pending', error=NULL, save_error=NULL, "
-                     "attempts=CASE WHEN status='failed' THEN 0 ELSE attempts END, "
+                     "attempts=0, "
                      f"recovery_reason=NULL WHERE id IN ({qs}) "
-                     f"AND status IN ('draft','failed','interrupted','cancelled','save_failed')", tuple(task_ids))
+                     "AND status IN ('draft','failed','interrupted','cancelled')", tuple(task_ids))
             try:
                 frozen = core.freeze_batch(batch_id, task_ids)
             except ValueError as e:
@@ -219,6 +255,9 @@ class Scheduler:
             self.mode = "running"
             self.cancel_pid = ""
             self.t0 = time.time()
+            self._ended_at = 0
+            self._durations.clear()
+            self.last_error = ""
             self.paused_total = 0
             self.paused_at = 0
             self.thread = threading.Thread(target=self._loop, args=(batch_id, scope_ids), daemon=True)
@@ -246,46 +285,60 @@ class Scheduler:
     def stop_dispatch(self):
         """停止派发：当前这张继续跑完并正常保存，之后不再派发。"""
         with self.lock:
+            if self.mode == "paused":
+                self.paused_total += time.time() - self.paused_at
+                self.paused_at = 0
             if self.mode in ("running", "paused"):
                 self.mode = "draining"
         self.broadcast({"type": "state"})
         return {"ok": True, "note": "已停止派发，当前任务会跑完并保存"}
 
     def cancel_current(self):
-        """取消当前 GPU 任务：只定向中断自己的 prompt，并校验 ComfyUI 实际状态。"""
-        pid = self.current_prompt
-        tid = self.current_task          # 固定当前任务，避免中断后误标下一张
-        if not pid:
-            self.stop_dispatch()
-            return {"ok": True, "note": "当前没有运行中的任务，仅停止派发"}
-        try:
-            core.comfy("/interrupt", {"prompt_id": pid}, timeout=6)
-        except Exception as e:
-            return {"ok": False, "error": f"中断请求失败：{e}"}
-        # 校验：队列里不再有该 prompt 才算取消成功
-        ok = False
-        for _ in range(8):
-            time.sleep(1)
-            try:
-                q = core.comfy("/queue", timeout=5)
-                ids = {it[1] for it in (q.get("queue_running") or []) + (q.get("queue_pending") or [])}
-                if pid not in ids:
-                    ok = True
-                    break
-            except Exception:
-                pass
-        self.cancel_pid = pid          # 先立标记，执行线程看到后不会再把状态改成失败
-        if ok and tid:
-            # 中断不丢任务：放回 pending，保留快照与种子，重新开始即按原参数重跑
-            core.DB.x("UPDATE tasks SET status='pending', error=NULL, save_error=NULL, "
-                      "prompt_id=NULL, attempt_id=NULL, client_id=NULL, started_at=NULL "
-                      "WHERE id=? AND status IN ('submitting','submitted','running','saving')", (tid,))
-            self.broadcast({"type": "task", "id": tid, "status": "pending"})
+        """确认中断后退回本次尝试预算。核验期间禁止派下一张，迟到的历史不能改回失败。"""
         with self.lock:
-            self.mode = "draining" if self.mode == "running" else self.mode
-        return {"ok": ok, "requeued": bool(ok and tid),
-                "note": "已中断，这张已放回队列（重新开始后继续）" if ok else
-                        "中断已发出，但 ComfyUI 仍在执行（请稍后确认）"}
+            if self._interrupting:
+                return {"ok": False, "error": "正在核验中断结果"}
+            pid, tid = self.current_prompt, self.current_task
+            self.stop_dispatch()
+            if not pid or not tid:
+                return {"ok": True, "note": "当前没有运行中的任务，仅停止派发"}
+            self._interrupting = pid
+        try:
+            try:
+                core.comfy("/interrupt", {"prompt_id": pid}, timeout=6)
+            except Exception as e:
+                return {"ok": False, "error": f"中断请求失败：{e}"}
+            for _ in range(8):
+                time.sleep(1)
+                try:
+                    q = core.comfy("/queue", timeout=5)
+                    ids = {it[1] for it in (q.get("queue_running") or []) + (q.get("queue_pending") or [])}
+                    if pid not in ids:
+                        break
+                except Exception:
+                    continue
+            else:
+                return {"ok": False, "requeued": False, "note": "中断尚未确认，已停止继续派发"}
+            with self.lock, core.DB.lock, core.DB.conn() as c:
+                c.execute("BEGIN IMMEDIATE")
+                task = c.execute("SELECT attempt_id FROM tasks WHERE id=? AND status IN ('submitted','running') "
+                                 "AND (prompt_id=? OR prompt_id IS NULL)", (tid, pid)).fetchone()
+                if not task:
+                    return {"ok": False, "requeued": False, "error": "任务状态已变化，未重复放回队列"}
+                c.execute("UPDATE tasks SET status='pending', error=NULL, save_error=NULL, recovery_reason=NULL, "
+                          "attempts=MAX(0,COALESCE(attempts,0)-1), prompt_id=NULL, attempt_id=NULL, "
+                          "client_id=NULL, started_at=NULL WHERE id=?", (tid,))
+                c.execute("UPDATE attempts SET status='cancelled', finished_at=?, seconds=MAX(0,?-started_at) "
+                          "WHERE task_id=? AND attempt_id=?", (core.now(), core.now(), tid, task["attempt_id"]))
+            with self.lock:
+                self.cancel_pid = pid
+                self.current_prompt, self.current_task = "", 0
+            self.broadcast({"type": "task", "id": tid, "status": "pending"})
+            return {"ok": True, "requeued": True, "note": "已中断，这张已放回队列（重新开始后继续）"}
+        finally:
+            with self._interrupt_done:
+                self._interrupting = ""
+                self._interrupt_done.notify_all()
 
     def cancel_pending(self):
         """取消本台排队未开始的任务。
@@ -346,8 +399,14 @@ class Scheduler:
                 continue
             st = row["status"]
             if st in ("pending", "draft"):
-                self.remove_from_scope([tid])
-                core.DB.x("UPDATE tasks SET status='cancelled', error='用户取消' WHERE id=? AND status IN ('pending','draft')", (tid,))
+                with self.lock:
+                    with core.DB.lock, core.DB.conn() as c:
+                        changed = c.execute("UPDATE tasks SET status='cancelled', error='用户取消' "
+                                            "WHERE id=? AND status IN ('pending','draft')", (tid,)).rowcount
+                    if not changed:
+                        failed.append({"id": tid, "error": "任务状态已变化，请刷新后重试"})
+                        continue
+                    self.remove_from_scope([tid])
                 self.broadcast({"type": "task", "id": tid, "status": "cancelled"})
                 cancelled.append(tid)
             elif st in ("running", "submitted"):
@@ -357,8 +416,12 @@ class Scheduler:
                     failed.append({"id": tid, "error": "任务归属其他客户端，禁止越权取消"})
                     continue
                 if tid == self.current_task or (pid and pid == self.current_prompt):
-                    res = self.cancel_current()
-                    if res.get("ok"):
+                    with self.lock:
+                        if (tid, pid) != (self.current_task, self.current_prompt):
+                            failed.append({"id": tid, "error": "任务状态已变化，未中断其他任务"})
+                            continue
+                        res = self.cancel_current()
+                    if res.get("requeued"):
                         stop_after_current = True
                         cancelled.append(tid)
                     else:
@@ -409,10 +472,8 @@ class Scheduler:
         return {"ok": True, "updated": len(updated), "skipped": len(ids) - len(updated), "inScope": in_scope}
 
     # ---- 主循环
-    def _next_task(self, batch_id: int, max_retry: int):
-        if self.switch_to is not None:
-            self.scope_ids = self.switch_to
-            self.switch_to = None
+    def _dispatch_filter(self, batch_id: int, max_retry: int):
+        """取下一张与 ETA 使用相同范围，包括整批运行时跨批追加的任务。"""
         ids = self.scope_ids if self.scope_ids is not None else sorted(self.appended_ids)
         clauses = []
         args = []
@@ -422,13 +483,17 @@ class Scheduler:
         if ids:
             clauses.append(f"id IN ({','.join('?' for _ in ids)})")
             args.extend(ids)
-        if not clauses:
-            return None
-        where = " OR ".join(clauses)
+        where = " OR ".join(clauses) or "0"
+        return (f"({where}) AND status IN ('pending','failed','interrupted') "
+                "AND COALESCE(attempts, 0) < ?", (*args, max_retry))
+
+    def _next_task(self, batch_id: int, max_retry: int):
+        if self.switch_to is not None:
+            self.scope_ids = self.switch_to
+            self.switch_to = None
+        where, args = self._dispatch_filter(batch_id, max_retry)
         return core.DB.q(
-            f"SELECT * FROM tasks WHERE ({where}) AND status IN ('pending','failed','interrupted') "
-            "AND COALESCE(attempts, 0) < ? ORDER BY priority DESC,idx,id LIMIT 1",
-            (*args, max_retry), one=True)
+            f"SELECT * FROM tasks WHERE {where} ORDER BY priority DESC,idx,id LIMIT 1", args, one=True)
 
     def _loop(self, batch_id: int, scope_ids=None):
         empty_rounds = 0
@@ -460,14 +525,18 @@ class Scheduler:
                         outdir = st.get("outDir") or os.path.join(core.OUT_ROOT, "studio")
                         ev = core.rendered_evidence(row, outdir)
                         if ev.get("ok"):
-                            core.DB.x("UPDATE tasks SET status='completed', error=? WHERE id=?",
-                                 ("已有同参数作品（%s），跳过" % ev.get("source"), row["id"]))
+                            self._preflight_update(row, "status='completed', error=?",
+                                                   ("已有同参数作品（%s），跳过" % ev.get("source"),))
                             continue
                         if ev.get("path") and not ev.get("ok"):
-                            core.DB.x("UPDATE tasks SET error=? WHERE id=?", (ev.get("reason"), row["id"]))
+                            self._preflight_update(row, "error=?", (ev.get("reason"),))
                 except Exception:
                     pass
-                self._run_task(row, lib, nt)
+                try:
+                    self._run_task(row, lib, nt)
+                finally:
+                    with self.lock:
+                        self.current_task, self.current_prompt = 0, ""
         except Exception as e:
             self.last_error = f"{type(e).__name__}: {e}"
         finally:
@@ -482,6 +551,7 @@ class Scheduler:
             except Exception:
                 pass
             with self.lock:
+                self._ended_at = time.time()
                 self.mode = "idle"
                 self.run_kind = ""
                 self.current_task = 0
@@ -502,7 +572,60 @@ class Scheduler:
                 pass
         core.freeze_batch(int(row["batch_id"]), [row["id"]], force=True)
         row2 = core.DB.q("SELECT * FROM tasks WHERE id=?", (row["id"],), one=True)
+        if not row2 or row2["status"] != row["status"]:
+            raise ValueError("任务已取消或删除")
+        row.update(row2)
         return json.loads(row2["snapshot"])
+
+    def _preflight_update(self, row, fields, args, *, claim=None):
+        """模型检查可耗时数秒，不持锁；回来时只允许提交同一份仍有效的任务。"""
+        with self.lock:
+            tid = row["id"]
+            if (self.mode in ("paused", "draining", "stopping")
+                    or (self.scope_ids is not None and tid not in self.scope_ids)):
+                return False
+            with core.DB.lock, core.DB.conn() as c:
+                changed = c.execute(
+                    f"UPDATE tasks SET {fields} WHERE id=? AND status=? AND status IN ('pending','failed','interrupted') "
+                    "AND attempts IS ? AND cfg_hash IS ? AND snapshot IS ?",
+                    (*args, tid, row["status"], row["attempts"], row.get("cfg_hash"), row.get("snapshot"))).rowcount
+                if not changed:
+                    return False
+                if claim:
+                    attempt_id, workflow = claim
+                    c.execute("INSERT INTO attempts(task_id,attempt_id,started_at,status,workflow,client_id) "
+                              "VALUES(?,?,?,'submitting',?,?)", (tid, attempt_id, core.now(), workflow, core.CLIENT_ID))
+            if claim:
+                self.current_task = tid
+                self.current_prompt = self.cancel_pid = ""
+                self._current_at = self._elapsed()
+            return True
+
+    @staticmethod
+    def _transition(row, status, *, img=None, seconds=None, error=None, reason=None, save_error=None):
+        """任务与对应尝试一次提交；迟到的轮询、取消或旧 watcher 不得改写新尝试。"""
+        fields = {"status": status, "error": error, "recovery_reason": reason, "save_error": save_error}
+        if img is not None:
+            fields["out_meta"] = json.dumps({"filename": img["filename"], "subfolder": img.get("subfolder") or "",
+                                             "type": img.get("type") or "output"}, ensure_ascii=False)
+        if status == "completed":
+            fields["finished_at"] = core.now()
+        tid, aid = row["id"], row.get("attempt_id")
+        names = ", ".join(f"{key}=?" for key in fields)
+        with core.DB.lock, core.DB.conn() as c:
+            changed = c.execute(f"UPDATE tasks SET {names} WHERE id=? AND status=? "
+                                "AND attempt_id IS ? AND prompt_id IS ?",
+                                (*fields.values(), tid, row["status"], aid, row.get("prompt_id"))).rowcount
+            if not changed:
+                return False
+            if aid:
+                attempt_status = "unknown" if status == "recovery_required" else status
+                finished = None if status in ("saving", "submitted", "running") else core.now()
+                c.execute("UPDATE attempts SET status=?, error=?, finished_at=?, seconds=COALESCE(?,seconds) "
+                          "WHERE task_id=? AND attempt_id=?",
+                          (attempt_status, error or save_error, finished, seconds, tid, aid))
+        row.update(fields)
+        return True
 
     def _run_task(self, row: dict, lib: list[str], nt: dict):
         tid = row["id"]
@@ -532,13 +655,13 @@ class Scheduler:
                 label = ("局部重绘" if snap0.get("inpaint") else "后置二采" if snap0.get("hires")
                          else "精修" if snap0.get("refine") else "模型缺失，")
                 error = f"待修复 · {label}未提交：{detail}。请补齐模型或恢复连接后重试"
-                core.DB.x("UPDATE tasks SET status='failed', attempts=?, error=?, recovery_reason=NULL WHERE id=?",
-                          (limit, error, tid))
-                self.broadcast({"type": "task", "id": tid, "status": "failed", "error": error})
+                if self._preflight_update(row, "status='failed', attempts=?, error=?, recovery_reason=NULL",
+                                          (limit, error)):
+                    self.broadcast({"type": "task", "id": tid, "status": "failed", "error": error})
                 return
             if unknown:
-                core.DB.x("UPDATE tasks SET recovery_reason=? WHERE id=?",
-                     ("模型列表不可用，已按未验证执行：" + "、".join(sorted(set(unknown))), tid))
+                self._preflight_update(row, "recovery_reason=?",
+                                       ("模型列表不可用，已按未验证执行：" + "、".join(sorted(set(unknown))),))
         except Exception:
             pass
         import uuid
@@ -548,9 +671,9 @@ class Scheduler:
         except Exception as e:
             maxr = int(core.DB.get_settings().get("maxRetry", 2))
             n = int(row.get("attempts") or 0) + 1
-            core.DB.x("UPDATE tasks SET attempts=?, status=?, error=? WHERE id=?",
-                 (n, "failed" if n >= maxr else "pending", f"冻结失败：{e}"[:200], tid))
-            self._backoff(n)
+            if self._preflight_update(row, "attempts=?, status=?, error=?",
+                                      (n, "failed" if n >= maxr else "pending", f"冻结失败：{e}"[:200])):
+                self._backoff(n)
             return
 
         seed = int(snap.get("seed") or 0)
@@ -567,12 +690,14 @@ class Scheduler:
             wf = _private_workflow(wf)  # 不改本机快照中的 SaveImage，支持重放和导出
 
         # P0-3：提交前先落库（submitting + attempt + 工作流），再发 HTTP
-        self.current_task = tid
-        core.DB.x("UPDATE tasks SET status='submitting', attempts=attempts+1, attempt_id=?, client_id=?, "
-             "w=?, h=?, error=NULL WHERE id=?", (attempt_id, core.CLIENT_ID, fw, fh, tid))
-        core.DB.x("INSERT INTO attempts(task_id,attempt_id,started_at,status,workflow,client_id) "
-             "VALUES(?,?,?,?,?,?)",
-             (tid, attempt_id, core.now(), "submitting", json.dumps(wf, ensure_ascii=False), core.CLIENT_ID))
+        t0 = time.time()
+        if not self._preflight_update(
+                row, "status='submitting', attempts=COALESCE(attempts,0)+1, attempt_id=?, client_id=?, "
+                     "w=?, h=?, started_at=?, finished_at=NULL, error=NULL, save_error=NULL, "
+                     "out_meta=NULL, out_path=NULL, prompt_id=NULL",
+                (attempt_id, core.CLIENT_ID, fw, fh, core.now()), claim=(attempt_id, json.dumps(wf, ensure_ascii=False))):
+            return
+        row.update(status="submitting", attempt_id=attempt_id, prompt_id=None)
         self.broadcast({"type": "task", "id": tid, "status": "submitting"})
 
         try:
@@ -581,99 +706,88 @@ class Scheduler:
         except Exception as e:
             msg = str(e)[:200]
             # 提交结果未知 → 对账；无法确认就 recovery_required，绝不盲目重试
-            found = self._find_in_queue_by_attempt(tid)
+            found = self._find_in_queue_by_attempt(tid, attempt_id)
             if found:
                 pid = found
             else:
-                core.DB.x("UPDATE tasks SET status='recovery_required', error=? WHERE id=?",
-                     (f"提交结果未知：{msg}", tid))
-                core.DB.x("UPDATE attempts SET status='unknown', error=?, finished_at=? WHERE attempt_id=?",
-                     (msg, core.now(), attempt_id))
+                self._transition(row, "recovery_required", error=f"提交结果未知：{msg}")
                 self.broadcast({"type": "task", "id": tid, "status": "recovery_required", "error": msg})
                 return
         else:
             pid = res.get("prompt_id", "")
 
-        self.current_prompt = pid
-        core.DB.x("UPDATE tasks SET status='running', prompt_id=? WHERE id=?", (pid, tid))
-        core.DB.x("UPDATE attempts SET prompt_id=?, status='running' WHERE attempt_id=?", (pid, attempt_id))
+        if not pid:
+            self._transition(row, "recovery_required", error="提交结果未知：未返回 prompt_id")
+            return
+        with self.lock:
+            with core.DB.lock, core.DB.conn() as c:
+                if not c.execute("UPDATE tasks SET status='running', prompt_id=? WHERE id=? "
+                                 "AND status='submitting' AND attempt_id=?", (pid, tid, attempt_id)).rowcount:
+                    return
+                c.execute("UPDATE attempts SET prompt_id=?, status='running' WHERE attempt_id=?", (pid, attempt_id))
+            self.current_prompt = pid
+            row.update(status="running", prompt_id=pid)
         self.broadcast({"type": "task", "id": tid, "status": "running"})
 
-        t0 = time.time()
-        img = None
-        while time.time() - t0 < core.EXEC_TIMEOUT:
-            # 取消：由 cancel_current 校验后才标记 cancelled，这里只结束等待
-            if self.cancel_pid and self.cancel_pid == pid:
-                row2 = core.DB.q("SELECT status FROM tasks WHERE id=?", (tid,), one=True)
-                if row2 and row2["status"] in ("cancelled", "pending"):
-                    core.DB.x("UPDATE attempts SET status='cancelled', finished_at=?, seconds=? WHERE attempt_id=?",
-                         (core.now(), round(time.time() - t0, 1), attempt_id))
+        entry, reason = self._wait_for_history(pid)
+        duration = max(0, time.time() - t0)
+        secs = round(duration, 1)
+        img = self._history_image(entry)
+        with self._interrupt_done:
+            self._interrupt_done.wait_for(lambda: self._interrupting != pid)
+            if self.cancel_pid == pid:
+                return
+            self.current_prompt, self.current_task = "", 0
+            if entry is None:
+                if self._transition(row, "recovery_required", error=reason, seconds=secs):
+                    self.broadcast({"type": "task", "id": tid, "status": "recovery_required", "error": reason})
+                return
+            if img:
+                if not self._transition(row, "saving", img=img, seconds=secs):
                     return
-            time.sleep(2)
-            try:
-                h = core.comfy(f"/history/{pid}", timeout=10)
-            except Exception:
-                continue
-            if pid in h:
-                ent = h[pid]
-                imgs = [im for o in (ent.get("outputs") or {}).values() for im in (o.get("images") or [])]
-                if imgs:
-                    img = imgs[0]
-                    break
-                em = ""
-                for m in ent.get("status", {}).get("messages", []):
-                    if m[0] == "execution_error":
-                        em = f"{m[1].get('node_type')}: {str(m[1].get('exception_message', ''))[:200]}"
-                core.DB.x("UPDATE tasks SET status='failed', error=? WHERE id=?", (em or "无输出", tid))
-                core.DB.x("UPDATE attempts SET status='failed', error=?, finished_at=?, seconds=? WHERE attempt_id=?",
-                     (em or "无输出", core.now(), round(time.time() - t0, 1), attempt_id))
-                self.broadcast({"type": "task", "id": tid, "status": "failed", "error": em})
-                if "out of memory" in (em or "").lower() or "alloc" in (em or "").lower():
-                    core.free_vram(unload_models=True)      # 统一走安全入口
-                self._backoff(row["attempts"])
+                if duration > 0:
+                    self._durations.append(duration)
+                self.broadcast({"type": "task", "id": tid, "status": "saving"})
+                self._queue_save(row, snap, tid, img, loras, seed, fw, fh, pos, neg, secs, attempt_id)
                 return
+            em = "无输出"
+            for msg in (entry.get("status") or {}).get("messages", []):
+                if msg[0] == "execution_error":
+                    em = f"{msg[1].get('node_type')}: {str(msg[1].get('exception_message', ''))[:200]}"
+            if not self._transition(row, "failed", error=em, seconds=secs):
+                return
+            self.broadcast({"type": "task", "id": tid, "status": "failed", "error": em})
+        if "out of memory" in em.lower() or "alloc" in em.lower():
+            core.free_vram(unload_models=True)
+        self._backoff(row["attempts"] or 0)
 
-        if not img:
-            # 超时 ≠ 失败：先对账，仍在执行就继续等；无法确认则 recovery_required
-            state = self._poll_state(pid)
-            if state in ("running", "pending"):
-                core.DB.x("UPDATE tasks SET recovery_reason=? WHERE id=?", ("执行超时但仍在 ComfyUI 队列", tid))
-                t1 = time.time()
-                while time.time() - t1 < 900:
-                    time.sleep(3)
-                    try:
-                        h = core.comfy(f"/history/{pid}", timeout=10)
-                    except Exception:
-                        continue
-                    if pid in h:
-                        imgs = [im for o in (h[pid].get("outputs") or {}).values() for im in (o.get("images") or [])]
-                        if imgs:
-                            img = imgs[0]
-                            break
-                if not img:
-                    core.DB.x("UPDATE tasks SET status='recovery_required', error='超时且结果未知' WHERE id=?", (tid,))
-                    core.DB.x("UPDATE attempts SET status='unknown', error='超时结果未知', finished_at=? WHERE attempt_id=?",
-                         (core.now(), attempt_id))
-                    return
-            elif state == "done":
-                core.DB.x("UPDATE tasks SET status='failed', error='执行失败（无输出）' WHERE id=?", (tid,))
-                core.DB.x("UPDATE attempts SET status='failed', error='无输出', finished_at=? WHERE attempt_id=?",
-                     (core.now(), attempt_id))
-                return
-            else:
-                core.DB.x("UPDATE tasks SET status='recovery_required', error='超时且不在队列/历史' WHERE id=?", (tid,))
-                core.DB.x("UPDATE attempts SET status='unknown', error='超时结果未知', finished_at=? WHERE attempt_id=?",
-                     (core.now(), attempt_id))
-                return
+    @staticmethod
+    def _history_image(entry):
+        return next((im for node in ((entry or {}).get("outputs") or {}).values()
+                     for im in (node.get("images") or []) if im.get("filename")), None)
 
-        # 先生成「保存中」状态，再把落盘丢给保存线程；主循环立刻去提交下一张
-        core.DB.x("UPDATE tasks SET status='saving', out_meta=? WHERE id=?",
-             (json.dumps({"filename": img.get("filename"), "subfolder": img.get("subfolder", ""),
-                          "type": img.get("type", "output")}, ensure_ascii=False), tid))
-        self.broadcast({"type": "task", "id": tid, "status": "saving"})
-        secs = round(time.time() - t0, 1)
-        self.current_prompt = ""
-        self._queue_save(row, snap, tid, img, loras, seed, fw, fh, pos, neg, secs, attempt_id)
+    def _wait_for_history(self, pid):
+        """正常轮询与超时复核都交回完整历史；只有历史明确无图才算执行失败。"""
+        for interval, limit in ((2, core.EXEC_TIMEOUT), (3, 900)):
+            deadline = time.time() + limit
+            while time.time() < deadline:
+                if self.cancel_pid == pid:
+                    return None, "用户中断"
+                time.sleep(interval)
+                if self.cancel_pid == pid:
+                    return None, "用户中断"
+                try:
+                    history = core.comfy(f"/history/{pid}", timeout=10)
+                except Exception:
+                    continue
+                if pid in history:
+                    return history[pid], ""
+            state, entry = self._poll_result(pid)
+            if state == "done":
+                return entry, ""
+            if state == "unknown":
+                return None, "超时且不在队列/历史"
+        return None, "执行超时且仍在 ComfyUI 队列，结果未知"
 
     def _queue_save(self, row, snap, tid, img, loras, seed, fw, fh, pos, neg, secs, attempt_id):
         """保存线程串行落盘；GPU 侧不等它，下一张可以立刻开始。"""
@@ -683,24 +797,20 @@ class Scheduler:
             saver = self._saver
         saver.submit(self._complete_save, row, snap, tid, img, loras, seed, fw, fh, pos, neg, secs, attempt_id)
 
-    def _complete_save(self, row, snap, tid, img, loras, seed, fw, fh, pos, neg, secs, attempt_id):
+    def _complete_save(self, row, snap, tid, img, loras, seed, fw, fh, pos, neg, secs, attempt_id, *, restoring=False):
         try:
             okd = self._save(row, snap, tid, img, loras, seed, fw, fh, pos, neg, snap, secs, attempt_id)
         except Exception as e:
             print("[save]", e, flush=True)
             okd = False
-        if not okd:
-            core.DB.x("UPDATE tasks SET status='save_failed', save_error='落盘失败（成图已生成，可补存）' WHERE id=?", (tid,))
-            core.DB.x("UPDATE attempts SET status='save_failed', finished_at=?, seconds=? WHERE attempt_id=?",
-                 (core.now(), secs, attempt_id))
-            self.broadcast({"type": "task", "id": tid, "status": "save_failed"})
-            return
-        core.DB.x("UPDATE tasks SET status='completed', finished_at=?, error=NULL WHERE id=?", (core.now(), tid))
-        core.DB.x("UPDATE attempts SET status='completed', finished_at=?, seconds=? WHERE attempt_id=?",
-             (core.now(), secs, attempt_id))
-        self.broadcast({"type": "task", "id": tid, "status": "completed"})
-        if (snap.get("vramPolicy") or "auto") == "lowvram":
-            core.free_vram(unload_models=False)             # 统一走安全入口
+        status = "completed" if okd else "save_failed"
+        detail = None if okd else "落盘失败（成图已生成，可补存）"
+        if not self._transition(row, status, seconds=secs, save_error=detail):
+            return False
+        self.broadcast({"type": "task", "id": tid, "status": status})
+        if okd and not restoring and snap.get("vramPolicy") == "lowvram":
+            core.free_vram(unload_models=False)
+        return bool(okd)
 
     def _drain_saves(self):
         with self.lock:
@@ -709,77 +819,86 @@ class Scheduler:
             saver.shutdown(wait=True)
 
     def _poll_state(self, pid: str) -> str:
-        """返回 running / pending / done / unknown。"""
+        return self._poll_result(pid)[0]
+
+    def _poll_result(self, pid: str):
         try:
             q = core.comfy("/queue", timeout=5)
-            ids_run = {it[1] for it in (q.get("queue_running") or [])}
-            ids_pen = {it[1] for it in (q.get("queue_pending") or [])}
-            if pid in ids_run:
-                return "running"
-            if pid in ids_pen:
-                return "pending"
+            if any(it[1] == pid for it in (q.get("queue_running") or [])):
+                return "running", None
+            if any(it[1] == pid for it in (q.get("queue_pending") or [])):
+                return "pending", None
         except Exception:
-            return "unknown"
+            pass  # 队列接口不可用时，历史仍可能有成图
         try:
             h = core.comfy(f"/history/{pid}", timeout=8)
             if pid in h:
-                return "done"
+                return "done", h[pid]
         except Exception:
-            return "unknown"
-        return "unknown"
+            pass
+        return "unknown", None
 
-    def _find_in_queue_by_attempt(self, tid: int) -> str:
-        """提交异常后对账：在 ComfyUI 队列里找本任务（同 client_id + 名称前缀）。"""
+    def _find_in_queue_by_attempt(self, tid: int, attempt_id: str) -> str:
+        """提交异常后只能接管本次尝试，不能把同任务先前的 prompt 当作这一次。"""
         try:
             q = core.comfy("/queue", timeout=5)
         except Exception:
             return ""
         for it in (q.get("queue_running") or []) + (q.get("queue_pending") or []):
             extra = it[3] if len(it) > 3 and isinstance(it[3], dict) else {}
-            if extra.get("client_id") != core.CLIENT_ID:
-                continue
-            pid = it[1]
-            if extra.get("attempt_id"):
-                hit = core.DB.q("SELECT task_id FROM attempts WHERE attempt_id=?", (extra["attempt_id"],), one=True)
-                if hit and int(hit["task_id"]) == int(tid):
-                    return pid
-            h = core.DB.q("SELECT id FROM tasks WHERE prompt_id=?", (pid,), one=True)
-            if h and int(h["id"]) == int(tid):
-                return pid
+            if extra.get("client_id") == core.CLIENT_ID and extra.get("attempt_id") == attempt_id:
+                return it[1]
         return ""
 
     def _backoff(self, attempts: int):
         time.sleep(min(30, 2 ** max(0, attempts - 1)))
 
+    @staticmethod
+    def _stored_image(row):
+        try:
+            meta = json.loads(row.get("out_meta") or "{}")
+            if isinstance(meta, dict) and meta.get("filename"):
+                return meta
+        except (TypeError, ValueError):
+            pass
+        return None
+
     def resave(self, tid: int) -> bool:
-        """补存：用已记录的输出位置重新下载落盘，不重新跑 GPU。"""
+        """仅重新下载；兼容旧版恢复时遗漏 out_meta 的待补存任务。"""
         row = core.DB.q("SELECT * FROM tasks WHERE id=?", (tid,), one=True)
         if not row:
             return False
+        img = self._stored_image(row)
+        pid = row.get("prompt_id")
+        if not img and row["status"] == "save_failed" and pid:
+            try:
+                img = self._history_image(core.comfy_probe(f"/history/{pid}", timeout=5).get(pid))
+            except Exception:
+                return False
+        return self._restore_output(row, img, manual=True) if img else False
+
+    def _restore_output(self, row, img, *, manual=False):
+        """重启恢复、后台等待和手动补存共用；先持久化输出位置，再尝试下载。"""
+        if not self._transition(row, "saving", img=img):
+            return False
         try:
-            meta = json.loads(row.get("out_meta") or "{}")
             snap = json.loads(row.get("snapshot") or "{}")
-        except Exception:
+            if not isinstance(snap, dict):
+                raise ValueError("快照无效")
+            if manual:
+                snap["outDir"] = core.DB.get_settings().get("outDir") or snap.get("outDir")
+            attempt = core.DB.q("SELECT seconds FROM attempts WHERE task_id=? AND attempt_id=?",
+                                (row["id"], row.get("attempt_id")), one=True)
+            secs = (attempt or {}).get("seconds") or 0
+            return self._complete_save(
+                row, snap, row["id"], img, snap.get("loras") or [], int(row.get("seed") or 0),
+                int(row.get("w") or snap.get("fw") or 0), int(row.get("h") or snap.get("fh") or 0),
+                snap.get("finalPrompt") or row.get("prompt") or "",
+                snap.get("finalNegative", snap.get("negative", row.get("neg") or "")),
+                secs, row.get("attempt_id"), restoring=True)
+        except Exception as exc:
+            self._transition(row, "save_failed", save_error=f"补存失败：{exc}"[:200])
             return False
-        if not meta.get("filename"):
-            return False
-        loras = snap.get("loras") or []
-        try:
-            snap["outDir"] = core.DB.get_settings().get("outDir") or snap.get("outDir")
-        except Exception:
-            pass
-        ok_saved = self._save(row, snap, tid, meta, loras, int(row.get("seed") or 0),
-                              int(row.get("w") or snap.get("fw") or 0),
-                              int(row.get("h") or snap.get("fh") or 0),
-                              row.get("prompt") or "", row.get("neg") or "", snap, 0,
-                              row.get("attempt_id"))
-        if ok_saved:
-            core.DB.x("UPDATE tasks SET status='completed', finished_at=?, error=NULL, save_error=NULL WHERE id=?",
-                 (core.now(), tid))
-            self.broadcast({"type": "task", "id": tid, "status": "completed"})
-        else:
-            core.DB.x("UPDATE tasks SET save_error='补存仍失败' WHERE id=?", (tid,))
-        return ok_saved
 
     def _save(self, row, s, tid, img, loras, seed, fw, fh, pos, neg, snap, seconds=0.0,
               attempt_id: str | None = None) -> bool:
@@ -1018,75 +1137,60 @@ class Scheduler:
 
     # ---- 重启对账
     def reconcile(self):
-        """重启对账：同时考虑运行队列、等待队列与历史；能补存的直接补存，不重跑 GPU。"""
+        """先用已持久化的输出位置。仍在生成的仅接管等待，绝不重新提交。"""
         rows = core.DB.q("SELECT * FROM tasks WHERE status IN ('submitting','submitted','running','saving')")
+        result = {"tasks": len(rows), "resaved": 0, "recovered": 0}
         if not rows:
-            return {"tasks": 0, "resaved": 0, "recovered": 0}
+            return result
         try:
             q = core.comfy_probe("/queue", timeout=4)
-            running = {it[1] for it in (q.get("queue_running") or [])}
-            pending = {it[1] for it in (q.get("queue_pending") or [])}
+            queued = {it[1] for it in (q.get("queue_running") or []) + (q.get("queue_pending") or [])}
+            result["comfy"] = True
         except Exception:
-            # ComfyUI 不可达：一律不进可执行队列，交人工确认
-            for r in rows:
-                core.DB.x("UPDATE tasks SET status='recovery_required', recovery_reason=? WHERE id=?",
-                     ("服务重启且 ComfyUI 不可达，结果未知", r["id"]))
-            return {"tasks": len(rows), "resaved": 0, "recovered": 0, "comfy": False}
+            queued = set()
+            result["comfy"] = False
 
-        resaved = recovered = 0
-        for r in rows:
-            pid = r.get("prompt_id")
-            if not pid:
-                core.DB.x("UPDATE tasks SET status='recovery_required', recovery_reason=? WHERE id=?",
-                     ("提交结果未知（无 prompt_id）", r["id"]))
+        for row in rows:
+            pid = row.get("prompt_id")
+            img = self._stored_image(row) if row["status"] == "saving" else None
+            if img:
+                if not result["comfy"]:
+                    self._transition(row, "save_failed", save_error="输出位置已记录，ComfyUI 恢复后可补存")
+                elif self._restore_output(row, img):
+                    result["resaved"] += 1
                 continue
-            if pid in running or pid in pending:
-                # 仍在 ComfyUI 队列里：交给后台 watcher 继续等待，不重复提交
-                core.DB.x("UPDATE tasks SET status='submitted', recovery_reason='重启后仍在 ComfyUI 队列' WHERE id=?",
-                     (r["id"],))
-                threading.Thread(target=self._watch_recovered, args=(r["id"], pid), daemon=True).start()
-                recovered += 1
+            if not result["comfy"] or not pid:
+                reason = "服务重启且 ComfyUI 不可达，结果未知" if not result["comfy"] else "提交结果未知（无 prompt_id）"
+                self._transition(row, "recovery_required", reason=reason)
+                continue
+            if pid in queued:
+                if self._transition(row, "submitted", reason="重启后仍在 ComfyUI 队列"):
+                    threading.Thread(target=self._watch_recovered, args=(row["id"], pid), daemon=True).start()
+                    result["recovered"] += 1
                 continue
             try:
-                h = core.comfy_probe(f"/history/{pid}", timeout=4)
+                history = core.comfy_probe(f"/history/{pid}", timeout=4)
             except Exception:
-                core.DB.x("UPDATE tasks SET status='recovery_required', recovery_reason=? WHERE id=?",
-                     ("查历史失败", r["id"]))
+                self._transition(row, "recovery_required", reason="查历史失败")
                 continue
-            if pid not in h:
-                core.DB.x("UPDATE tasks SET status='recovery_required', recovery_reason=? WHERE id=?",
-                     ("不在队列也查不到历史", r["id"]))
+            if pid not in history:
+                self._transition(row, "recovery_required", reason="不在队列也查不到历史")
                 continue
-            ent = h[pid]
-            imgs = [im for o in (ent.get("outputs") or {}).values() for im in (o.get("images") or [])]
-            if not imgs:
-                core.DB.x("UPDATE tasks SET status='failed', error='重启前执行失败' WHERE id=?", (r["id"],))
-                continue
-            # 已有成图：先看是否已经落过盘（幂等）
-            if r.get("out_path") and os.path.isfile(r["out_path"]):
-                core.DB.x("UPDATE tasks SET status='completed', error=NULL WHERE id=?", (r["id"],))
-                continue
-            snap = {}
-            try:
-                snap = json.loads(r.get("snapshot") or "{}")
-            except Exception:
-                pass
-            okd = self._save(r, snap, r["id"], imgs[0], snap.get("loras") or [],
-                             int(r.get("seed") or 0), int(r.get("w") or 0), int(r.get("h") or 0),
-                             snap.get("finalPrompt") or r.get("prompt") or "",
-                             snap.get("negative") or r.get("neg") or "", snap, 0)
-            if okd:
-                core.DB.x("UPDATE tasks SET status='completed', error=NULL, recovery_reason='重启后补存' WHERE id=?",
-                     (r["id"],))
-                resaved += 1
-            else:
-                core.DB.x("UPDATE tasks SET status='save_failed', save_error='重启后补存失败' WHERE id=?", (r["id"],))
-        return {"tasks": len(rows), "resaved": resaved, "recovered": recovered, "comfy": True}
+            img = self._history_image(history[pid])
+            if not img:
+                self._transition(row, "failed", error="重启前执行失败")
+            elif self._restore_output(row, img):
+                result["resaved"] += 1
+        return result
 
     def _watch_recovered(self, tid: int, pid: str):
-        """重启后仍在队列的任务：等它跑完并落盘。"""
-        t0 = time.time()
-        while time.time() - t0 < 1800:
+        """只接管启动时的尝试；若中途取消或换了尝试，条件更新自动放弃。"""
+        row = core.DB.q("SELECT * FROM tasks WHERE id=? AND prompt_id=? AND status IN ('submitted','running')",
+                        (tid, pid), one=True)
+        if not row:
+            return
+        deadline = time.time() + 1800
+        while time.time() < deadline:
             time.sleep(3)
             try:
                 h = core.comfy(f"/history/{pid}", timeout=8)
@@ -1094,22 +1198,10 @@ class Scheduler:
                 continue
             if pid not in h:
                 continue
-            ent = h[pid]
-            imgs = [im for o in (ent.get("outputs") or {}).values() for im in (o.get("images") or [])]
-            if not imgs:
-                core.DB.x("UPDATE tasks SET status='failed', error='恢复等待后无输出' WHERE id=?", (tid,))
-                return
-            row = core.DB.q("SELECT * FROM tasks WHERE id=?", (tid,), one=True)
-            snap = {}
-            try:
-                snap = json.loads(row.get("snapshot") or "{}")
-            except Exception:
-                pass
-            okd = self._save(row, snap, tid, imgs[0], snap.get("loras") or [],
-                             int(row.get("seed") or 0), int(row.get("w") or 0), int(row.get("h") or 0),
-                             snap.get("finalPrompt") or row.get("prompt") or "",
-                             snap.get("negative") or row.get("neg") or "", snap, 0)
-            core.DB.x("UPDATE tasks SET status=?, error=? WHERE id=?",
-                 ("completed" if okd else "save_failed", None if okd else "恢复补存失败", tid))
+            img = self._history_image(h[pid])
+            if img:
+                self._restore_output(row, img)
+            else:
+                self._transition(row, "failed", error="恢复等待后无输出")
             return
-        core.DB.x("UPDATE tasks SET status='recovery_required', recovery_reason='恢复等待超时' WHERE id=?", (tid,))
+        self._transition(row, "recovery_required", reason="恢复等待超时")

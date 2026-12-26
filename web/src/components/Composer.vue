@@ -154,12 +154,17 @@ function insertPicked() {
 }
 
 /** 中文片段 → 英文标签：按逗号切分，只替换纯中文段 */
+let conversionVersion = 0
+watch(() => [S.batch, S.scope, D.prompt], () => { conversionVersion++ }, { flush: 'sync' })
+onUnmounted(() => { conversionVersion++ })
 async function convertChinese() {
+  const revision = ++conversionVersion
   const segs = D.prompt.split(/[,，]/).map(x => x.trim()).filter(Boolean)
   const terms = [...new Set(segs.filter(x => /[\u4e00-\u9fa5]/.test(x) && !/[A-Za-z]/.test(x)))]
   if (!terms.length) { say('提示词里没有可转换的中文片段'); return }
   try {
     const { map } = await api.inspirationLookup(terms)
+    if (revision !== conversionVersion) return say('草稿或批次已变化，已保留新内容')
     let hits = 0
     const next = segs.map(x => {
       const hit = map[x]

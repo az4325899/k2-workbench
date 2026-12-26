@@ -14,6 +14,14 @@ const lastUpdate = computed(() => S.stateUpdatedAt ? new Date(S.stateUpdatedAt).
 const syncing = ref(false)
 const busy = ref(false)
 const live = computed(() => ['running', 'paused', 'stopping', 'draining'].includes(mode.value))
+const etaHint = computed(() => {
+  if (!live.value) return '当前没有运行中的队列'
+  const n = S.stat.eta_samples
+  if (!n) return '本轮首张出图后开始估算，不计历史批次及取消任务'
+  const remaining = S.stat.eta_remaining || 0
+  return '本轮最近 ' + n + ' 张平均 ' + S.stat.eta_seconds_per_image + ' 秒/张，剩余 ' + remaining
+    + ' 张（含当前生成）。不计暂停等待和已取消任务，保存与生成并行。'
+})
 const fmt = (s: number) => s >= 60 ? `${Math.floor(s / 60)}m${String(Math.round(s % 60)).padStart(2, '0')}s` : `${Math.round(s || 0)}s`
 const currentTask = computed(() => {
   const id = S.stat.current
@@ -70,7 +78,11 @@ async function control(kind: 'pause' | 'resume' | 'stop' | 'interrupt') {
     if (kind === 'pause') { await api.pause(); say('已暂停派发：当前这张会跑完并保存') }
     if (kind === 'resume') { await api.resume(); say('已继续派发') }
     if (kind === 'stop') { const r = await api.stop(false); say(r.note || '已停止派发：当前这张会跑完并保存') }
-    if (kind === 'interrupt') { const r = await api.stop(true, 'current'); say(r.note || '已中断当前任务') }
+    if (kind === 'interrupt') {
+      const r = await api.stop(true, 'current')
+      if (!r.ok) throw new Error(r.error || r.note || '未能确认中断')
+      say(r.note || '已中断当前任务')
+    }
     await pullState()
   } catch (e: any) { say('操作失败：' + e.message) } finally { busy.value = false }
 }
@@ -92,8 +104,8 @@ async function control(kind: 'pause' | 'resume' | 'stop' | 'interrupt') {
     <span class="k">运行 <b>{{ scope.running }}</b></span>
     <span class="k">失败 <b>{{ scope.fail }}</b></span>
     <button v-if="scope.issues" class="ghost tiny" @click="openBatchTasks(scope.id, 'issues')">待处理 {{ scope.issues }}</button>
-    <span class="k mono dim">用时 {{ cross ? '—' : fmt(S.stat.elapsed) }}</span>
-    <span class="k mono dim">剩余 {{ !cross && S.stat.eta ? fmt(S.stat.eta) : '—' }}</span>
+    <span class="k mono dim" title="本轮派发用时，扣除暂停">用时 {{ fmt(S.stat.elapsed) }}</span>
+    <span class="k mono dim" :title="etaHint">预计剩余 {{ live && S.stat.eta ? fmt(S.stat.eta) : '—' }}</span>
     <div class="grow"></div>
     <div v-if="live" class="ctl" role="group" aria-label="队列控制">
       <button v-if="mode === 'running'" class="ghost" :disabled="busy || !!S.stateError"

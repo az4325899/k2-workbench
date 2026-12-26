@@ -889,21 +889,24 @@ class Downloads:
 
     def _install(self, part: str, d: dict) -> str:
         name = os.path.basename(d["filename"])
-        dst = os.path.join(d["dest_dir"], name)
-        if os.path.isfile(dst):
-            same = False
+        stem, ext = os.path.splitext(name)
+        digest = (d.get("sha256") or sha256_file(part)).upper()
+        size = os.path.getsize(part)
+        for i in range(1000):
+            suffix = "" if not i else f"_v{d['version_id']}" + (f"_{i}" if i > 1 else "")
+            dst = os.path.join(d["dest_dir"], stem + suffix + ext)
             try:
-                same = os.path.getsize(dst) == os.path.getsize(part) and (
-                    not d.get("sha256") or sha256_file(dst) == d["sha256"].upper())
-            except Exception:
-                same = False
-            if same:
-                os.remove(part)
-                return dst
-            stem, ext = os.path.splitext(name)
-            dst = os.path.join(d["dest_dir"], f"{stem}_v{d['version_id']}{ext}")
-        os.replace(part, dst)
-        return dst
+                # 同目录无覆盖发布：Windows rename / POSIX link 都会拒绝已存在的目标。
+                if os.name == "nt":
+                    os.rename(part, dst)
+                    return dst
+                os.link(part, dst)
+            except FileExistsError:
+                if not os.path.isfile(dst) or os.path.getsize(dst) != size or sha256_file(dst) != digest:
+                    continue
+            os.remove(part)
+            return dst
+        raise ValueError("同名模型过多，请选择其他安装目录")
 
     def _register(self, d: dict, dst: str, sha: str):
         st = os.stat(dst)

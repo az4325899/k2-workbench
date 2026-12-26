@@ -7,6 +7,7 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { useDialogFocus } from '../stores/useDialog'
 import { S, say, refresh } from '../stores/useApp'
+import { D } from '../stores/useDraft'
 import Icon from './Icon.vue'
 
 type State = 'sel' | 'lock' | 'exc'
@@ -42,6 +43,7 @@ const aiCount = ref(5)
 const freedom = ref(0.6)
 const aiLength = ref('normal')
 const aiSystem = ref('')
+const upgradePrompt = ref('')
 const aiItems = ref<AiItem[]>([])
 const aiBatch = ref(0)
 const aiWarn = ref<string[]>([])
@@ -54,6 +56,8 @@ const recipeName = ref('')
 const prompts = ref<any[]>([])
 const promptQ = ref('')
 const preview = ref<any>(null)
+const queueBusy = ref(false)
+watch(() => S.batch, () => { preview.value = null })
 
 function req(path: string, body?: any, method = 'POST') {
   return fetch('/api/inspiration/' + path, body === undefined ? { method } : {
@@ -258,12 +262,14 @@ async function activateProfile(id: number) {
   catch (e: any) { say(e.message) }
 }
 async function aiGenerate() {
+  if (aiMode.value === 'upgrade' && !upgradePrompt.value.trim()) return say('请填写待升级的提示词')
   if (!activeProfile.value) { showProfile.value = true; return say('先在右侧配置一个 AI 服务（也可直接用标签拼提示词）') }
   busy.value = 'ai'
   aiErr.value = ''
   try {
     const d = await aiReq('generate', {
       profile_id: activeProfile.value, mode: aiMode.value, count: aiCount.value,
+      source_prompt: aiMode.value === 'upgrade' ? upgradePrompt.value.trim() : undefined,
       draws: [{ tags: picks.value.map(p => ({ name_cn: p.name_cn, fragment: p.fragment })), locked: picks.value.filter(p => p.locked).map(p => p.name_cn), excluded: [] }],
       freedom: freedom.value, length: aiLength.value, system_prompt: aiSystem.value || undefined,
       save: true,
@@ -297,9 +303,11 @@ function useItem(it: AiItem) {
 
 // ---------------------------------------------------------------- 入队
 async function queueSelected() {
+  if (queueBusy.value) return
   const chosen = aiItems.value.filter(x => x.picked && x.status === 'ok' && x.prompt)
   if (!chosen.length) return say('先勾选要生成的条目')
-  busy.value = 'preview'
+  queueBusy.value = true
+  preview.value = null
   try {
     const d = await fetch('/api/inspiration/queue/preview', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -308,25 +316,31 @@ async function queueSelected() {
         items: chosen.map((x, i) => ({ prompt: x.prompt, negative: x.negative || '', ratio: '', name: x.title || `AI ${i + 1}` })),
       }),
     }).then(r => r.json())
-    if (!d.ok) throw new Error(d.error || '预览失败')
+    if (!d.ok) throw new Error(d.detail || d.error || '预览失败')
+    if (d.batch_id !== S.batch) throw new Error('当前批次已切换，请重新预览')
     preview.value = { ...d, chosen, source: { origin: 'ai', ai_mode: aiMode.value, profile_id: activeProfile.value, tags: chosen.flatMap(x => x.tags || []), locked_tags: chosen.flatMap(x => x.locked_tags || []), ai_prompts: chosen.map(x => x.prompt) } }
     tab.value = 'draw'
-  } catch (e: any) { say('预览失败：' + e.message) } finally { busy.value = '' }
+  } catch (e: any) { say('预览失败：' + e.message) } finally { queueBusy.value = false }
 }
 async function confirmQueue(run: boolean) {
-  if (!preview.value) return
-  busy.value = 'enqueue'
+  if (!preview.value || queueBusy.value) return
+  if (preview.value.batch_id !== S.batch) return say('当前批次已切换，请重新预览')
+  queueBusy.value = true
   try {
     const r = await fetch('/api/inspiration/queue/enqueue', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token: preview.value.token, batch_id: S.batch, run, source: preview.value.source }),
-    }).then(x => x.json())
-    if (!r.ok) throw new Error(r.error || '入队失败')
-    say(`已加入批次 ${r.added} 条${r.started ? '，开始生成' : '（未启动，可在批次里开始）'}`)
+      body: JSON.stringify({ token: preview.value.token, batch_id: preview.value.batch_id, run, source: preview.value.source }),
+    }).then(x => {
+      if ([404, 409].includes(x.status)) preview.value = null
+      return x.json()
+    })
+    if (!r.ok) throw new Error(r.detail || r.error || '入队失败')
+    say(r.replayed ? '这份预览已经入队，请在批次中查看' :
+      `已加入批次 ${r.added} 条${r.started ? '，开始生成' : r.error || '（未启动，可在批次里开始）'}`)
     preview.value = null
     open.value = false
     await refresh()
-  } catch (e: any) { say('入队失败：' + e.message) } finally { busy.value = '' }
+  } catch (e: any) { say('入队失败：' + e.message) } finally { queueBusy.value = false }
 }
 
 // ---------------------------------------------------------------- 配方 / 资产
@@ -590,6 +604,13 @@ watch(tab, v => {
             </div>
           </div>
 
+          <div v-if="aiMode === 'upgrade'" class="field">
+            <div class="row">
+              <label class="lbl" for="upgrade-source">待升级的提示词</label>
+              <button class="ghost tiny" :disabled="!D.prompt.trim()" @click="upgradePrompt = D.prompt">带入当前草稿</button>
+            </div>
+            <textarea id="upgrade-source" v-model="upgradePrompt" rows="4" placeholder="粘贴原文，或从工作台带入正向提示词"></textarea>
+          </div>
           <div v-if="showProfile" class="pform">
             <div class="field"><label class="lbl">名称</label><input v-model="pf.name" /></div>
             <div class="field"><label class="lbl">服务地址（OpenAI 兼容）</label><input v-model="pf.base_url" placeholder="https://api.deepseek.com" /></div>
@@ -611,8 +632,8 @@ watch(tab, v => {
             <span class="hint">使用当前抽到的 {{ picks.length }} 个标签（锁定会强制保留）</span>
             <div class="grow"></div>
             <button class="ghost tiny" @click="composeFromPicks">不用 AI，直接拼提示词</button>
-            <button :disabled="!aiItems.length" @click="queueSelected">预览入队</button>
-            <button class="primary" :disabled="busy === 'ai'" @click="aiGenerate">{{ busy === 'ai' ? '生成中…' : 'AI 生成' }}</button>
+            <button :disabled="!aiItems.length || queueBusy" @click="queueSelected">预览入队</button>
+            <button class="primary" :disabled="busy === 'ai' || (aiMode === 'upgrade' && !upgradePrompt.trim())" @click="aiGenerate">{{ busy === 'ai' ? '生成中…' : 'AI 生成' }}</button>
           </div>
           <div v-if="aiErr" class="warn">{{ aiErr }}</div>
           <div v-if="aiWarn.length" class="warn">{{ aiWarn.join('；') }}</div>
@@ -701,6 +722,7 @@ watch(tab, v => {
 
         <div class="side-block" v-if="preview">
           <div class="sh">入队预览 <span class="mono">{{ preview.count }} 条</span></div>
+          <div class="hint">批次 #{{ preview.batch_id }} · 配方混淆{{ preview.stripMetadata ? '已开启' : '已关闭' }}</div>
           <div class="pv" v-for="(it, i) in preview.items" :key="i">
             <b>{{ it.name }}</b>
             <div class="mono">seed {{ it.seed }} · {{ it.bw }}×{{ it.bh }} → {{ it.fw }}×{{ it.fh }}</div>
@@ -709,10 +731,10 @@ watch(tab, v => {
           <div v-if="preview.errors?.length" class="warn">{{ preview.errors.map((e: any) => e.error).join('；') }}</div>
           <div v-if="preview.warnings?.length" class="warn">{{ preview.warnings.join('；') }}</div>
           <div class="row">
-            <button class="ghost" @click="preview = null">取消</button>
+            <button class="ghost" :disabled="queueBusy" @click="preview = null">取消</button>
             <div class="grow"></div>
-            <button @click="confirmQueue(false)">加入批次</button>
-            <button class="primary" :disabled="busy === 'enqueue'" @click="confirmQueue(true)">加入并开始</button>
+            <button :disabled="queueBusy" @click="confirmQueue(false)">加入批次</button>
+            <button class="primary" :disabled="queueBusy" @click="confirmQueue(true)">加入并开始</button>
           </div>
         </div>
 

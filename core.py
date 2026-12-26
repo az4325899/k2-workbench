@@ -43,7 +43,7 @@ from paths import HERE, WS, COMFY_ROOT, LORA_DIR  # noqa: E402
 DATA = os.path.join(HERE, "data")
 STATIC = os.path.join(HERE, "static")
 DB = os.environ.get("STUDIO_DB") or os.path.join(DATA, "studio.db")
-SCHEMA_VERSION = 4      # 每次改表结构就 +1；迁移按版本号判断，避免重复 ALTER
+SCHEMA_VERSION = 5      # 每次改表结构就 +1；迁移按版本号判断，避免重复 ALTER
 COMFY = os.environ.get("COMFY_URL", "http://127.0.0.1:8188")
 
 
@@ -234,7 +234,7 @@ class DBH:
         """迁移前留一份可回滚的整库副本（WAL 已合并），同一版本只备份一次。"""
         target = f"{self.path}.v{version}.bak"
         if os.path.exists(target):
-            return target
+            target += "." + str(time.time_ns())
         tmp = target + ".tmp"
         try:
             src = sqlite3.connect(self.path, timeout=20)
@@ -242,6 +242,8 @@ class DBH:
             try:
                 src.execute("PRAGMA wal_checkpoint(FULL)")
                 src.backup(dst)
+                if dst.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                    raise RuntimeError("备份完整性检查失败")
             finally:
                 dst.close()
                 src.close()
@@ -262,7 +264,8 @@ class DBH:
             except Exception:
                 previous = 0
         if existed and previous < SCHEMA_VERSION:
-            self._backup(previous)
+            if not self._backup(previous):
+                raise RuntimeError("迁移前备份失败，数据库未升级。请检查可用空间和目录权限。")
         with self.conn() as c:
             c.executescript("""
             CREATE TABLE IF NOT EXISTS projects(
@@ -348,12 +351,7 @@ class DBH:
                     c.execute(sql)
                 except Exception as e:
                     print(f"[db] 索引未建立：{e}", flush=True)
-            # 记录结构版本：老库第一次打开会补到当前版本；后续迁移以它为准
-            try:
-                if c.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
-                    c.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
-            except Exception:
-                pass
+            # 回填前先保证版本号只在所有迁移成功后写入。
             # 回填：老作品补 ratio / aspect（否则比例筛选查不到历史数据）
             try:
                 old_rows = c.execute("SELECT id, w, h, snapshot FROM images "
@@ -369,6 +367,11 @@ class DBH:
                               (ratio, round(r["w"] / r["h"], 5), r["id"]))
             except Exception:
                 pass
+
+            import gallery_index
+            gallery_index.install(c, rebuild=previous < SCHEMA_VERSION)
+            if previous < SCHEMA_VERSION:
+                c.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     def q(self, sql, args=(), one=False):
         with self.lock, self.conn() as c:
@@ -675,9 +678,15 @@ def sharpen_image(path: str, percent: int = 60, dest: str | None = None) -> str:
                     info.add_itxt(k, str(v))
                 except Exception:
                     pass
-            tmp = dst + ".part"
-            out.save(tmp, "PNG", pnginfo=info)
-            os.replace(tmp, dst)
+            # A leftover sidecar may belong to a previous file with the same name.
+            with open(dst, "xb") as target:
+                try:
+                    out.save(target, "PNG", pnginfo=info)
+                    target.flush()
+                except Exception:
+                    target.close()
+                    os.unlink(dst)
+                    raise
         return dst
     except Exception as e:
         print("[sharpen]", e, flush=True)
@@ -1389,7 +1398,10 @@ def freeze_plan(row: dict, eff: dict, lib: list, nt: dict) -> tuple[dict, str]:
     pos = ", ".join([x for x in [prefix_s, injected, suffix_s] if x])
     syn_warn = syn_warn + [w for w in neg_warn if w not in syn_warn]
 
-    snap = dict(eff)
+    # Keep the resolved recipe and graph, not the unrelated catalog or machine/network settings.
+    excluded = {"loraPresets", "loraPicks", "loraGroups", "loraCore", "loraAux", "loraExclude", "loraCombos",
+                "loraFixed", "loraInstallDir", "comfyDir", "comfyArgs", "loraDir", "autoPullSamples"}
+    snap = {k: v for k, v in eff.items() if k not in excluded and not k.startswith(("civitai", "download"))}
     snap.update({
         "loras": loras, "seed": seed,
         "bw": bw, "bh": bh, "stage2w": sw, "stage2h": sh, "fw": fw, "fh": fh,
@@ -1398,7 +1410,7 @@ def freeze_plan(row: dict, eff: dict, lib: list, nt: dict) -> tuple[dict, str]:
         "prefix": prefix_s, "suffix": suffix_s, "injectedTriggers": triggers,
         "syntaxWarnings": syn_warn,
         "finalPrompt": pos, "finalNegative": neg, "negative": neg,
-        "frozen_at": now(), "snapshot_version": 3,
+        "frozen_at": now(), "snapshot_version": 4,
     })
     wf = build_workflow(snap, pos, neg, seed, bw, bh, sw, sh, loras,
                         f"studio/{safe_name(row.get('name') or 'task')}")

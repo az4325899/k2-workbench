@@ -73,10 +73,14 @@ def preview(req: PreviewReq):
     lib, nt = _lib_notes()
     rows, snaps, errors = [], [], []
     base = core.effective_settings(req.batch_id)
+    base.pop("loraPresets", None)
+    privacy = base.get("stripMetadata", False)
     used = {item.seed for item in req.items if item.seed is not None}
     for i, it in enumerate(req.items):
         # 三层继承：全局 → 批次 → 本次预览（任务的临时覆盖）
         eff = {**base, **req.overrides, **it.overrides}
+        if eff.get("stripMetadata") is not privacy:
+            raise HTTPException(409, "配方混淆必须沿用目标批次的设置，请重新预览")
         row = {"idx": i, "prompt": it.prompt.strip(), "neg": it.negative.strip(),
                "ratio": it.ratio or eff.get("ratio") or "2:3",
                "seed": it.seed if it.seed is not None else core.random_seed(used),
@@ -118,47 +122,64 @@ def preview(req: PreviewReq):
     token = core.sha(json.dumps([time.time(), len(snaps), snaps[0]["hash"]]) + str(time.time_ns()))
     payload = [{"row": s["row"], "snapshot": s["snap"], "cfg_hash": s["hash"]} for s in snaps]
     core.DB.x("INSERT OR REPLACE INTO draw_previews(token,batch_id,title,snapshot,cfg_hash,created_at)"
-              " VALUES(?,?,?,?,?,?)",
+              " VALUES(?,?,?,?,?,CAST(strftime('%s','now') AS INTEGER))",
               (token, req.batch_id, f"创作预览 {time.strftime('%m-%d %H:%M')}",
-               json.dumps(payload, ensure_ascii=False), snaps[0]["hash"], core.now()))
+               json.dumps(payload, ensure_ascii=False), snaps[0]["hash"]))
     # 顺手清理过期预览（只删预览缓存，不动任何作品/任务）
     try:
-        core.DB.x("DELETE FROM draw_previews WHERE created_at < ? AND task_id IS NULL",
-                  (core.now() - PREVIEW_TTL,))
+        core.DB.x("DELETE FROM draw_previews WHERE created_at < CAST(strftime('%s','now') AS INTEGER)-?",
+                  (PREVIEW_TTL,))
     except Exception:
         pass
     warn_all = [r["warning"] for r in rows if r.get("warning")]
-    return {"ok": True, "token": token, "batch_id": req.batch_id,
+    return {"ok": True, "token": token, "batch_id": req.batch_id, "stripMetadata": privacy,
             "items": rows, "errors": errors, "count": len(rows),
             "warnings": sorted(set(warn_all))}
 
 
-@router.post("/enqueue")
-def enqueue(req: EnqueueReq):
-    """把已预览的冻结结果写成正式任务；不重新抽 LoRA、不重新取 Seed。"""
-    ensure()
-    pv = core.DB.q("SELECT * FROM draw_previews WHERE token=?", (req.token,), one=True)
+def _consume(c, req: EnqueueReq) -> tuple[int, list[int], bool]:
+    """在同一事务内核对批次、分配序号并消费 token；已消费的预览只存 ID 回执。"""
+    pv = c.execute("SELECT * FROM draw_previews WHERE token=? AND created_at >= CAST(strftime('%s','now') AS INTEGER)-?",
+                   (req.token,PREVIEW_TTL)).fetchone()
     if not pv:
         raise HTTPException(404, "预览已过期，请重新生成预览")
-    batch_id = int(req.batch_id or pv["batch_id"])
-    if not core.DB.q("SELECT id FROM batches WHERE id=?", (batch_id,), one=True):
+    batch_id = pv["batch_id"]
+    if req.batch_id and req.batch_id != batch_id:
+        raise HTTPException(409, "目标批次已变化，请重新生成预览")
+    batch = c.execute("SELECT overrides FROM batches WHERE id=?", (batch_id,)).fetchone()
+    if not batch:
         raise HTTPException(404, "批次不存在")
     try:
         items = json.loads(pv["snapshot"])
-    except Exception:
-        raise HTTPException(500, "预览数据损坏，请重新生成")
+    except ValueError:
+        raise HTTPException(409, "预览数据损坏，请重新生成")
+    if pv["task_id"] is not None:
+        if not isinstance(items, dict) or not items.get("task_ids"):
+            raise HTTPException(409, "旧版预览已入队，请在批次中查看")
+        return batch_id, items["task_ids"], True
+    if not isinstance(items, list) or not items:
+        raise HTTPException(409, "预览不可用，请重新生成")
+
+    # 不在 DB.lock 内重复打开 DB 连接，保证读取到与下方写入同一时刻的隐私设置。
+    global_row = c.execute("SELECT value FROM settings WHERE key='stripMetadata'").fetchone()
+    try:
+        default = json.loads(global_row["value"]) if global_row else core.DEFAULTS["stripMetadata"]
+        privacy = json.loads(batch["overrides"] or "{}").get("stripMetadata", default)
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(409, "请检查批次的配方混淆设置后重新预览")
+    if not isinstance(privacy, bool) or any(it["snapshot"].get("stripMetadata", False) is not privacy for it in items):
+        raise HTTPException(409, "配方混淆设置已变化，请重新生成预览")
 
     src = dict(req.source or {})
     src.setdefault("origin", "manual")
-    src.setdefault("preview_token", req.token)
-    idx0 = core.DB.q("SELECT COALESCE(MAX(idx),-1)+1 m FROM tasks WHERE batch_id=?",
-                     (batch_id,), one=True)["m"]
+    src["preview_token"] = req.token
+    idx0 = c.execute("SELECT COALESCE(MAX(idx),-1)+1 FROM tasks WHERE batch_id=?", (batch_id,)).fetchone()[0]
     ids = []
     for i, it in enumerate(items):
         row, snap = it["row"], it["snapshot"]
         src_one = dict(src)
         src_one["item_index"] = i
-        task_id = core.DB.x(
+        cur = c.execute(
             "INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,seed,status,snapshot,cfg_hash,"
             "w,h,created_at,creation_source) VALUES(?,?,?,?,?,?,?,'pending',?,?,?,?,?,?)",
             (batch_id, idx0 + i, row.get("name") or f"创作 {i + 1}", row.get("prompt"),
@@ -166,13 +187,24 @@ def enqueue(req: EnqueueReq):
              json.dumps(snap, ensure_ascii=False), it["cfg_hash"],
              int(snap.get("fw") or 0), int(snap.get("fh") or 0), core.now(),
              json.dumps(src_one, ensure_ascii=False)))
-        ids.append(task_id)
-    core.DB.x("UPDATE draw_previews SET task_id=? WHERE token=?", (ids[0] if ids else None, req.token))
-    core.DB.x("UPDATE batches SET updated_at=? WHERE id=?", (core.now(), batch_id))
+        ids.append(cur.lastrowid)
+    c.execute("UPDATE draw_previews SET task_id=?,snapshot=? WHERE token=?",
+              (ids[0], json.dumps({"task_ids": ids}), req.token))
+    c.execute("UPDATE batches SET updated_at=? WHERE id=?", (core.now(), batch_id))
+    return batch_id, ids, False
+
+
+@router.post("/enqueue")
+def enqueue(req: EnqueueReq):
+    """只派发本次新建的任务；重放同一请求时返回完整 ID，不再重复派发。"""
+    ensure()
+    with core.DB.lock, core.DB.conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        batch_id, ids, replayed = _consume(c, req)
 
     started = False
     error = ""
-    if req.run:
+    if req.run and not replayed:
         try:
             r = core.SCH.run_batch(batch_id, ids)
             started = bool(r.get("ok"))
@@ -180,4 +212,4 @@ def enqueue(req: EnqueueReq):
         except Exception as e:
             error = str(e)
     return {"ok": True, "task_ids": ids, "batch_id": batch_id, "started": started,
-            "error": error, "added": len(ids)}
+            "error": error, "added": 0 if replayed else len(ids), "replayed": replayed}

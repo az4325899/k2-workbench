@@ -35,13 +35,22 @@ from PIL import Image, ImageChops, ImageFilter
 
 import core
 import meta_reader
+import studio_files
 from workflow_builder import (build_hires_workflow, build_inpaint_workflow,
                               build_refine_workflow, effective_snapshot, hires_plan, hires_safe_size,
                               inpaint_plan, replay_workflow, sampling_stages)
 from core import DB, SCH, notes, lora_lib, parse_prompts, now, jload, LORA_NOTES, SAMPLES
 
-APP_VERSION = "2.10.0"
-app = FastAPI(title="Krea Studio", version=APP_VERSION)
+APP_VERSION = "2.11.0"
+
+from contextlib import asynccontextmanager
+
+@asynccontextmanager
+async def _lifespan(_app):
+    await asyncio.to_thread(_startup)
+    yield
+
+app = FastAPI(title="Krea Studio", version=APP_VERSION, lifespan=_lifespan)
 UPDATE_REPO = "az4325899/k2-workbench"
 # 标签库、作品列表等 JSON 体积变大后压缩返回，局域网/本机都能少传一半以上
 from fastapi.middleware.gzip import GZipMiddleware  # noqa: E402
@@ -49,7 +58,7 @@ app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 # RC1.6 创作链路（标签 / AI / 抽卡入队）。模块缺失时服务仍可启动，
 # 保证 ComfyUI 生图主链路不被新功能拖垮。
-for _mod in ("creative_queue", "inspiration", "creative_ai"):
+for _mod in ("creative_queue", "inspiration", "creative_ai", "recipe_stats", "studio_maintenance", "task_pages"):
     try:
         _m = __import__(_mod)
         app.include_router(_m.router)
@@ -165,6 +174,7 @@ class HiresReq(BaseModel):
 class ExportReq(BaseModel):
     ids: list[int] = Field(default_factory=list)
     dest: str = ""
+    private: bool = False
 
 
 class PresetReq(BaseModel):
@@ -294,10 +304,16 @@ def task_detail(id: int):
     return {"task": row}
 
 
+@app.get("/api/gallery/revision")
+def gallery_revision():
+    return DB.q("SELECT revision FROM gallery_epoch WHERE id=1", one=True)
+
+
 def _gallery_project(where, args, project):
     if project:
         # 整组筛选必须先于分页和统计。已删除批次留下的作品仍只在「全部批次」中。
-        where.append("i.batch_id IN (SELECT id FROM batches WHERE COALESCE(project_id,1)=?)")
+        where.append("i.batch_id IN (SELECT id FROM batches WHERE COALESCE(project_id,1) IN "
+                     "(WITH RECURSIVE sub(id) AS (SELECT ? UNION SELECT p.id FROM projects p JOIN sub s ON p.parent_id=s.id) SELECT id FROM sub))")
         args.append(project)
 
 
@@ -311,27 +327,14 @@ def gallery_facets(batch: int = 0, scope: str = "batch", project: int = 0):
     _gallery_project(where, args, project)
     base = (" WHERE " + " AND ".join(where)) if where else ""
 
-    def facet(expr: str, table: str = "images i", join: str = "", extra: str = ""):
-        sql = ("SELECT " + expr + " AS v FROM " + table + join + base +
-               (" AND " if base else " WHERE ") + "1=1" + extra)
-        rows = DB.q("SELECT v, COUNT(*) n FROM (" + sql + ") GROUP BY v ORDER BY n DESC LIMIT 60", tuple(args))
-        return [{"v": r["v"], "n": r["n"]} for r in rows if r["v"] not in (None, "")]
+    def facet(col):
+        rows = DB.q(f"SELECT i.{col} v, COUNT(*) n FROM gallery_facts i{base} GROUP BY i.{col} "
+                    f"HAVING i.{col} IS NOT NULL AND i.{col}<>'' ORDER BY n DESC,v LIMIT 60", tuple(args))
+        return rows
 
-    models = facet("json_extract(i.snapshot,'$.unet')", extra=" AND json_valid(i.snapshot)")
-    sources = facet("json_extract(t.creation_source,'$.origin')", table="tasks t JOIN images i ON i.task_id=t.id",
-                    extra=" AND json_valid(t.creation_source)")
-    ratios = facet("i.ratio")
-    # 标签：把创作来源里的 JSON 数组展开（json_each），统计真实出现次数
-    tags = []
-    try:
-        sql = ("SELECT j.value AS v FROM images i JOIN tasks t ON t.id=i.task_id, json_each("
-               "CASE WHEN json_valid(t.creation_source) THEN json_extract(t.creation_source,'$.tags') ELSE '[]' END) j" +
-               base + " GROUP BY v ORDER BY COUNT(*) DESC LIMIT 40")
-        tags = [{"v": r["v"], "n": r["n"]} for r in DB.q(
-            "SELECT v, COUNT(*) n FROM (" + sql + ") GROUP BY v ORDER BY n DESC", tuple(args)) if r["v"]]
-        tags = sorted(tags, key=lambda x: -x["n"])[:40]
-    except Exception:
-        tags = []
+    models, sources, ratios = facet("model"), facet("origin"), facet("ratio")
+    tags = DB.q("SELECT j.value v,COUNT(DISTINCT i.id) n FROM gallery_facts i, json_each(i.tags) j"
+                + base + " GROUP BY j.value HAVING j.value<>'' ORDER BY n DESC,v LIMIT 40", tuple(args))
     return ok(models=models, sources=sources, ratios=ratios, tags=tags)
 
 
@@ -347,14 +350,8 @@ def _lora_members_clause(entry):
                     if str(it.get("name") or "").strip()})
     if not names:
         return "0", []
-    marks = ",".join("?" * len(names))
-    sql = (f"(json_valid(i.loras) AND json_array_length(i.loras) = ? "
-           f"AND NOT EXISTS (SELECT 1 FROM json_each(i.loras) je "
-           f"WHERE json_extract(je.value, '$.name') IS NULL "
-           f"OR json_extract(je.value, '$.name') NOT IN ({marks})) "
-           f"AND (SELECT COUNT(DISTINCT json_extract(je.value, '$.name')) FROM json_each(i.loras) je "
-           f"WHERE json_extract(je.value, '$.name') IN ({marks})) = ?)")
-    return sql, [len(names), *names, *names, len(names)]
+    from gallery_index import member_key
+    return "i.id IN (SELECT id FROM gallery_facts WHERE members=?)", [member_key(names)]
 
 
 def _gallery_search(q: str):
@@ -405,7 +402,7 @@ def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", rati
            unrated: int = 0, has_more: int = 0, name: str = "", unet: str = "",
            source: str = "", tag: str = "", date_from: int = 0, date_to: int = 0,
            compact: int = 0, after_id: int = 0, exact_rating: int = 0, lora_group: int = 0,
-           project: int = 0):
+           project: int = 0, anchor_id: int = 0, w: int = 0, h: int = 0):
     """作品查询：筛选/排序在数据库完成，支持分页及按作品 ID 读取新增页。"""
     where, args = [], []
     if scope == "all":
@@ -416,6 +413,10 @@ def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", rati
         where.append("i.batch_id=?")
         args.append(batch)
     _gallery_project(where, args, project)
+    for col, val in (("w", w), ("h", h)):
+        if val > 0:
+            where.append(f"i.{col}=?")
+            args.append(val)
     if exact_rating > 0:
         where.append("COALESCE(i.rating,0) = ?")
         args.append(exact_rating)
@@ -435,17 +436,15 @@ def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", rati
         args.extend(extra)
     # 模型：按作品快照里真实使用的 UNET 精确匹配（不是当前工作台配置）
     if unet:
-        where.append("(json_valid(i.snapshot) AND json_extract(i.snapshot,'$.unet') = ?)")
+        where.append("i.id IN (SELECT id FROM gallery_facts WHERE model=?)")
         args.append(unet)
     # 生成来源：manual / tags / ai ...
     if source:
-        where.append("(json_valid(t.creation_source) AND json_extract(t.creation_source,'$.origin') = ?)")
+        where.append("i.id IN (SELECT id FROM gallery_facts WHERE origin=?)")
         args.append(source)
-    # 标签：创作来源里记录的标签名（数组文本包含即可）
     if tag:
-        where.append("(json_valid(t.creation_source) AND LOWER(COALESCE(json_extract("
-                     "t.creation_source,'$.tags'),'')) LIKE ?)")
-        args.append("%" + tag.strip().lower() + "%")
+        where.append("i.id IN (SELECT g.id FROM gallery_facts g, json_each(g.tags) j WHERE instr(lower(j.value),?)>0)")
+        args.append(tag.strip().lower())
     if date_from:
         where.append("i.created_at >= ?")
         args.append(int(date_from))
@@ -483,6 +482,13 @@ def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", rati
     off = max(0, int(offset or 0))
     join = " LEFT JOIN tasks t ON t.id=i.task_id" if (q or name or source or tag) else ""
     total = DB.q(f"SELECT COUNT(*) n FROM images i{join}{w}", tuple(args), one=True)["n"]
+    extra = {"exact_rating": exact_rating} if exact_rating > 0 else {}
+    if anchor_id:
+        found = DB.q(f"SELECT n FROM (SELECT i.id,row_number() OVER (ORDER BY {order})-1 n "
+                     f"FROM images i{join}{w}) WHERE id=?", (*args, anchor_id), one=True) if total else None
+        extra["anchor_offset"] = found["n"] if found else -1
+    if not total:
+        return {"items": [], "total": 0, "limit": lim, "offset": off, "has_more": 0, **extra}
     if compact == 2:
         rows = DB.q(f"SELECT i.id,i.task_id,i.batch_id,i.path,i.thumb,i.w,i.h,i.seed,i.loras,"
                     f"i.seconds,i.rating,i.fav,i.meta_ok,i.created_at,i.ratio,t.name,"
@@ -530,7 +536,7 @@ def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", rati
     if has_more:
         more = 1 if more else 0
     return {"items": rows, "total": total, "limit": lim, "offset": off, "has_more": more,
-            **({"exact_rating": exact_rating} if exact_rating > 0 else {})}
+            **extra}
 
 
 
@@ -1777,6 +1783,7 @@ TRASH_DIR = os.path.join(core.OUT_ROOT, "_trash")
 
 def _work_references(c, rows):
     paths = {r.get(k) for r in rows for k in ("path", "thumb")} - {None, ""}
+    paths.update(filter(None, (studio_files.variant(r) for r in rows)))
     # 原图和缩略图共用同一文件时，每条作品只算一次引用。
     return dict(c.execute(
         "WITH affected(path) AS (SELECT value FROM json_each(?))"
@@ -1839,6 +1846,10 @@ def image_delete(p: dict):
                     continue
                 if mode == "purge":
                     paths = {r.get("path"), r.get("thumb")} - {None, ""}
+                    sharp = studio_files.variant(r)
+                    if sharp and refs.get(r.get("path")) == 1 and not refs.get(sharp) and not os.path.islink(sharp):
+                        paths.add(sharp)
+                        refs[sharp] = 1
                     try:
                         for src in paths:
                             if refs[src] == 1 and os.path.isfile(src):
@@ -1913,6 +1924,7 @@ def _restore_work(c, tid, roots, created, restored_paths):
     # 某些旧记录原图和缩略图指向同一文件，另有多条作品共用一个文件。
     sources = {payload[k]: moved[k] for k in ("path", "thumb") if moved.get(k)}
     paths = dict.fromkeys(payload[k] for k in ("path", "thumb") if payload.get(k))
+    rebuild = False
     for original in paths:
         dst = _safe(original, must_exist=False, roots=roots)
         if original in sources:
@@ -1924,6 +1936,9 @@ def _restore_work(c, tid, roots, created, restored_paths):
         else:
             paths[original] = restored_paths.get(original, dst)
             if not os.path.isfile(paths[original]):
+                if original == payload.get("thumb") and original != payload["path"]:
+                    rebuild = True
+                    continue
                 raise FileNotFoundError(f"共享文件不存在：{original}")
     for original, source in sources.items():
         paths[original] = _restore_file(source, paths[original])
@@ -1931,6 +1946,25 @@ def _restore_work(c, tid, roots, created, restored_paths):
     for key in ("path", "thumb"):
         if payload.get(key):
             payload[key] = paths[payload[key]]
+    if rebuild:
+        try:
+            payload["thumb"] = studio_files.make_thumb(payload["path"])
+            created.append(payload["thumb"])
+        except (ValueError, OSError):
+            payload["thumb"] = ""
+    if moved.get("sharp"):
+        source = _safe(moved["sharp"], roots=[os.path.realpath(TRASH_DIR)])
+        target = _safe(os.path.splitext(payload["path"])[0] + "_sharp.png", must_exist=False, roots=roots)
+        if os.path.lexists(target):
+            raise FileExistsError("锐化副本名称冲突，已保留回收站条目")
+        saved = _restore_file(source, target)
+        created.append(saved)
+        if saved != target:
+            raise FileExistsError("锐化副本还原期间发生重名")
+        sources["sharp"] = source
+        snap = json.loads(payload["snapshot"])
+        snap["sharpenVariant"] = os.path.basename(saved)
+        payload["snapshot"] = json.dumps(snap, ensure_ascii=False)
     cols = [r["name"] for r in c.execute("PRAGMA table_info(images)") if r["name"] in payload]
     c.execute(f"INSERT INTO images({','.join(cols)}) VALUES({','.join('?' * len(cols))})",
               tuple(payload[k] for k in cols))
@@ -2224,6 +2258,9 @@ def _image_rename_plan(row, stem, roots, review_root):
     old_stem, ext = os.path.splitext(os.path.basename(path))
     new_path = os.path.join(os.path.dirname(path), stem + ext)
     changes = [(path, new_path)]
+    sharp = studio_files.variant(row)
+    if sharp and os.path.lexists(sharp):
+        changes.append((sharp, os.path.splitext(new_path)[0] + "_sharp.png"))
     if thumb and os.path.normcase(thumb) == os.path.normcase(path):
         thumb = new_path
     elif thumb and os.path.splitext(os.path.basename(thumb))[0] == old_stem:
@@ -2273,7 +2310,7 @@ def image_rename(r: ImageRenameReq):
             try:
                 with DB.conn() as c:
                     c.execute("BEGIN IMMEDIATE")
-                    row = c.execute("SELECT i.id,i.task_id,i.path,i.thumb,t.status,t.out_path "
+                    row = c.execute("SELECT i.id,i.task_id,i.path,i.thumb,i.snapshot,t.status,t.out_path "
                                     "FROM images i LEFT JOIN tasks t ON t.id=i.task_id WHERE i.id=?", (r.id,)).fetchone()
                     if not row or not row["path"]:
                         raise HTTPException(404, "作品没有可用的原图")
@@ -2307,6 +2344,10 @@ def image_rename(r: ImageRenameReq):
                         _move_image_part(src, dst)
                         moved.append((src, dst))
                     c.execute("UPDATE images SET path=?,thumb=? WHERE id=?", (path, thumb, r.id))
+                    sharp = studio_files.variant(row)
+                    if sharp and any(src == sharp for src, _ in changes):
+                        c.execute("UPDATE images SET snapshot=json_set(snapshot,'$.sharpenVariant',?) WHERE id=?",
+                                  (stem + "_sharp.png", r.id))
                     if row["out_path"] and os.path.normcase(row["out_path"]) == os.path.normcase(old):
                         c.execute("UPDATE tasks SET out_path=? WHERE id=?", (path, row["task_id"]))
             except Exception as exc:
@@ -3296,7 +3337,38 @@ def new_batch(p: dict):
                       (name, now(), now())))
 
 
+class AutoGroupItem(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+    ids: list[int] = Field(min_length=1)
+
+
+@app.post("/api/batch/organize")
+def organize_batches(groups: list[AutoGroupItem]):
+    """Apply an explicit reviewed plan; never infer extra rows or touch any task/file."""
+    if not groups or len(groups) > 500:
+        raise HTTPException(422, "请一次整理 1 至 500 个分组")
+    with DB.lock, DB.conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        existing = {r["name"].casefold(): r["id"] for r in c.execute("SELECT * FROM projects")}
+        picked = set()
+        for group in groups:
+            title = group.name.strip()
+            if not title or title in ('未分组','全部批次') or existing.get(title.casefold()) == 1:
+                raise HTTPException(422, "分组名为空或为保留名称")
+            if len(set(group.ids)) != len(group.ids) or picked.intersection(group.ids):
+                raise HTTPException(409, "同一批次不能同时归入多个组")
+            picked.update(group.ids)
+            if title.casefold() not in existing:
+                existing[title.casefold()] = c.execute("INSERT INTO projects(name,created_at) VALUES(?,?)", (title, now())).lastrowid
+            changed = c.execute("UPDATE batches SET project_id=? WHERE id IN (SELECT value FROM json_each(?))",
+                                (existing[title.casefold()],json.dumps(group.ids))).rowcount
+            if changed != len(group.ids):
+                raise HTTPException(409, "批次已变化，请刷新后重新预览")
+    return ok(count=len(picked))
+
+
 class BatchGroupReq(BaseModel):
+    parent: int = Field(default=0, ge=0)
     action: Literal["create", "move", "rename", "dissolve"]
     project: int = Field(default=0, ge=0)
     name: str = Field(default="", max_length=60)
@@ -3329,10 +3401,13 @@ def change_batch_group(p: BatchGroupReq):
             return ok(project=project, count=0)
         if p.action == "dissolve":
             moved = c.execute("UPDATE batches SET project_id=1 WHERE project_id=?", (project,)).rowcount
+            c.execute("UPDATE projects SET parent_id=0 WHERE parent_id=?", (project,))
             c.execute("DELETE FROM projects WHERE id=?", (project,))
             return ok(project=1, count=moved)
         if p.action == "create":
-            project = c.execute("INSERT INTO projects(name,created_at) VALUES(?,?)", (name, now())).lastrowid
+            if p.parent and (p.parent == 1 or not c.execute("SELECT 1 FROM projects WHERE id=? AND parent_id=0", (p.parent,)).fetchone()):
+                raise HTTPException(409, "请选择有效的一级分组")
+            project = c.execute("INSERT INTO projects(name,created_at,parent_id) VALUES(?,?,?)", (name, now(), p.parent)).lastrowid
         moved = c.execute("UPDATE batches SET project_id=? WHERE id IN (SELECT value FROM json_each(?))",
                           (project, json.dumps(ids))).rowcount
         if moved != len(ids):
@@ -3484,6 +3559,11 @@ def _trash_work(c, work, roots, references, transaction_moves, group_id, trash_i
             dst = _move_work_file_to_trash(work["id"], key, src, roots)
             moved[key] = dst
             changes.append((fp, dst))
+        sharp = studio_files.variant(work)
+        if "path" in moved and sharp and not references.get(sharp) and not os.path.islink(sharp) and os.path.isfile(sharp):
+            src = sharp
+            moved["sharp"] = _move_work_file_to_trash(work["id"], "sharp", sharp, roots)
+            changes.append((sharp, moved["sharp"]))
         src = ""
         trash_id = c.execute(_INSERT_WORK_TRASH, _work_trash_record(work, moved, group_id)).lastrowid
         c.execute("DELETE FROM images WHERE id=?", (work["id"],))
@@ -4668,6 +4748,14 @@ def hires_image(image_id: int, r: HiresReq):
               safe=bool(safe), sample=meta["sample"])
 
 
+@app.get("/api/gallery/regen-policy")
+def regen_policy():
+    row = DB.q("SELECT id FROM batches WHERE name=? AND COALESCE(archived,0)=0 ORDER BY id LIMIT 1",
+               (REGEN_BATCH_NAME,), one=True)
+    batch = row["id"] if row else 0
+    return ok(batch=batch, stripMetadata=bool(core.effective_settings(batch).get("stripMetadata")))
+
+
 @app.post("/api/images/refine-favorites")
 def refine_favorites(r: RefineFavoritesReq):
     target_batch = _regen_batch() if r.mode == "regen" else r.batch
@@ -4724,7 +4812,7 @@ def refine_favorites(r: RefineFavoritesReq):
                  json.dumps(snap, ensure_ascii=False), key, json.dumps(source_info), now())).lastrowid)
     if created:
         SCH.broadcast({"type": "state"})
-    return ok(tasks=created, existing=existing, skipped=skipped, batch=target_batch)
+    return ok(tasks=created, existing=existing, skipped=skipped, batch=target_batch, stripMetadata=bool(output_settings.get("stripMetadata")))
 
 
 def _safe_roots():
@@ -4757,21 +4845,100 @@ def _safe(p: str, must_exist=True, *, roots=None) -> str:
     return fp
 
 
+def _file_rows(ids):
+    return DB.q("SELECT id,path,thumb FROM images WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id",
+                (json.dumps(ids),))
+
+
 @app.post("/api/export")
 def export(r: ExportReq):
-    if not r.ids:
+    ids = list(dict.fromkeys(r.ids))
+    if not ids:
         raise HTTPException(400, "未选择作品")
-    dest = (r.dest or "").strip() or os.path.join(OUT_ROOT, "export_" + time.strftime("%Y%m%d_%H%M%S"))
-    dest = _safe(dest, must_exist=False)
-    os.makedirs(dest, exist_ok=True)
-    rows = DB.q(f"SELECT path FROM images WHERE id IN ({','.join('?'*len(r.ids))})", tuple(r.ids))
-    n = 0
-    for x in rows:
-        if x["path"] and os.path.isfile(x["path"]):
-            import shutil
-            shutil.copy2(x["path"], os.path.join(dest, os.path.basename(x["path"])))
-            n += 1
-    return ok(exported=n, dest=dest)
+    roots = _allowed_file_roots()
+    if r.dest.strip():
+        dest = _safe(r.dest.strip(), must_exist=False, roots=roots)
+        os.makedirs(dest, exist_ok=True)
+    else:
+        os.makedirs(OUT_ROOT, exist_ok=True)
+        dest = tempfile.mkdtemp(prefix=time.strftime("export_%Y%m%d_%H%M%S_"), dir=OUT_ROOT)
+    by_id = {x['id']: x for x in _file_rows(ids)}
+    files, failed = [], []
+    for iid in ids:
+        try:
+            if iid not in by_id:
+                raise ValueError('记录不存在')
+            src = _safe(by_id[iid]['path'], roots=roots)
+            name = studio_files.export_one(src, dest, iid, r.private)
+            files.append(dict(id=iid, name=name))
+        except Exception as e:
+            failed.append(dict(id=iid,error=str(getattr(e,'detail',e))))
+    return ok(exported=len(files), dest=dest, private=r.private, files=files, failed=failed)
+
+
+@app.post("/api/share/export")
+def export_private(r: ExportReq):
+    return export(ExportReq(ids=r.ids, private=True))
+
+
+@app.get("/api/share/png")
+def share_png(id: int):
+    from fastapi.responses import Response
+    row = DB.q("SELECT path FROM images WHERE id=?", (id,), one=True)
+    if not row:
+        raise HTTPException(404, "作品不存在")
+    try:
+        data = studio_files.as_private(_safe(row["path"]))
+    except (OSError, ValueError) as e:
+        raise HTTPException(422, str(e))
+    return Response(data, media_type='image/png', headers={"Cache-Control":"no-store"})
+
+
+@app.post("/api/share/inspect")
+def inspect_png(r: ExportReq):
+    from pathlib import Path
+    roots = _allowed_file_roots()
+    rows = {x['id']: x for x in _file_rows(r.ids)}
+    items = []
+    for iid in dict.fromkeys(r.ids):
+        try:
+            path = _safe(rows.get(iid,{}).get('path'), roots=roots)
+            raw = Path(path).read_bytes()
+            from png_privacy import strip_png
+            clean = strip_png(raw)
+            with Image.open(io.BytesIO(clean)) as im:
+                im.load()
+            with Image.open(io.BytesIO(raw)) as im:
+                fields = set(getattr(im,'text',{}))
+            known = fields.intersection({'prompt','workflow','parameters','krea_studio','krea_workflow',
+                                         'prompt_positive','prompt_negative','Comment','Description'})
+            items.append(dict(id=iid,status='clean' if clean==raw else 'recipe' if known else 'extra'))
+        except Exception as e:
+            items.append(dict(id=iid,status='error',error=str(getattr(e,'detail',e))))
+    return ok(items=items)
+
+
+@app.get("/api/gallery/same-prompt")
+def same_prompt(id: int):
+    """Match the source text before per-recipe trigger injection, never return prompt text in this list."""
+    row = DB.q("SELECT i.prompt, t.prompt raw FROM images i LEFT JOIN tasks t ON i.task_id=t.id WHERE i.id=?",
+               (id,),one=True)
+    if not row:
+        raise HTTPException(404, "作品不存在")
+    raw = (row['raw'] or '').strip()
+    prompt = raw or (row['prompt'] or '').strip()
+    if not prompt:
+        return ok(items=[],more=False)
+    field = "t.prompt" if raw else "i.prompt"
+    items = DB.q("SELECT i.id,i.rating,i.fav,i.seed FROM images i LEFT JOIN tasks t ON i.task_id=t.id "
+                 f"WHERE i.id<>? AND trim({field})=? ORDER BY i.rating DESC,i.fav DESC,i.id DESC LIMIT 81", (id,prompt))
+    return ok(items=items[:80],more=len(items)>80)
+
+
+@app.post("/api/gallery/similar")
+def similar_images(r: ExportReq):
+    rows = _file_rows(r.ids) if r.ids else DB.q("SELECT id,path,thumb FROM images ORDER BY id DESC")
+    return ok(**studio_files.similar(rows, _safe, _allowed_file_roots()))
 
 
 @app.post("/api/sheet")
@@ -4981,7 +5148,6 @@ os.makedirs(STATIC, exist_ok=True)      # 交付包里可能没带空目录，�
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
 
-@app.on_event("startup")
 def _startup():
     SCH.reconcile()
     # 后台先探一次 ComfyUI：离线时尽早进入熔断，首屏不用逐项等超时

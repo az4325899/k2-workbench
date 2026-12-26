@@ -100,6 +100,9 @@ async def _verify():
         batch = boot["batches"][0]["id"]
         for url in ("/api/trash", "/api/inspiration/categories", "/api/creative/ai/profiles"):
             (await request(url)).json()
+        for url in ("/api/gallery/revision", "/api/tasks/page", "/api/gallery/facets?scope=all",
+                    "/api/lora/recipe-stats", "/api/maintenance/backups"):
+            (await request(url)).json()
         plan = (await request("/api/images/hires-plan", {"width": 1920, "height": 1080, "scale": 2})).json()
         _check(plan["size"] == [3840, 2160] and plan["safe"] and max(plan["sample"]) <= 2880, "安全二采规划异常")
 

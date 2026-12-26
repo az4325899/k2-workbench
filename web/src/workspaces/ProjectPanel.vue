@@ -1,6 +1,8 @@
 <script setup lang="ts">
 // 批次列表：右键菜单 / 多选 / 重命名·复制·归档·删除·导出参数·打开目录
 import { computed, ref, watch } from 'vue'
+import AutoGroups from '../components/AutoGroups.vue'
+const organize = ref(false)
 import Icon from '../components/Icon.vue'
 import { S, refresh, say, selectBatch } from '../stores/useApp'
 import { api, type Batch, type BatchGroup, type BatchDeletePreview, type BatchDeleteResult } from '../api'
@@ -15,7 +17,7 @@ const search = ref('')
 const folded = ref(new Set<number>())
 let anchor = 0
 type GroupRow = BatchGroup & { rows: Batch[]; count: number; images: number }
-const editor = ref<{ mode: 'assign' | 'rename' | 'dissolve'; ids: number[]; project: number; name: string; error: string }>()
+const editor = ref<{ mode: 'assign' | 'rename' | 'dissolve'; ids: number[]; project: number; parent: number; name: string; error: string }>()
 const groupBusy = ref(false)
 const groupPanel = ref<HTMLElement>()
 useDialogFocus(computed(() => !!editor.value), groupPanel, () => {
@@ -29,8 +31,9 @@ useDialogFocus(computed(() => !!confirmBox.value), deletePanel, () => {
 })
 const showArchived = ref(false)
 
-const groups = computed(() => [
-  ...S.projects.filter(p => p.id !== 1).reverse(),
+const roots = computed(() => S.projects.filter(p => p.id !== 1 && !p.parent_id).reverse())
+const groups = computed<BatchGroup[]>(() => [
+  ...roots.value.flatMap(p=>[p,...S.projects.filter(c=>c.parent_id===p.id).map(c=>({...c,label:p.name+' / '+c.name}))]),
   { id: 1, name: '未分组' },
 ])
 const sections = computed<GroupRow[]>(() => {
@@ -43,7 +46,12 @@ const sections = computed<GroupRow[]>(() => {
     if (b.archived && !showArchived.value) continue
     if (!q || g.name.toLowerCase().includes(q) || b.name.toLowerCase().includes(q)) g.rows.push(b)
   }
-  return [...byId.values()].filter(g => !q || g.rows.length || g.name.toLowerCase().includes(q))
+  for (const child of byId.values()) {
+    const parent = byId.get(child.parent_id || 0)
+    if(parent) { parent.count+=child.count; parent.images+=child.images }
+  }
+  return [...byId.values()].filter(g => q ? g.rows.length || g.name.toLowerCase().includes(q) :
+    !g.parent_id || !folded.value.has(g.parent_id))
 })
 const isOpen = (id: number) => !!search.value.trim() || !folded.value.has(id)
 const shown = computed(() => sections.value.flatMap(g => isOpen(g.id) ? g.rows : []))
@@ -61,7 +69,8 @@ watch([search, showArchived], clearSelection, { flush: 'sync' })
 function fold(g: GroupRow) {
   if (folded.value.delete(g.id)) return
   folded.value.add(g.id)
-  for (const b of g.rows) sel.value.delete(b.id)
+  const children = new Set(S.projects.filter(p=>p.parent_id===g.id).map(p=>p.id))
+  for (const b of S.batches) if ((b.project_id||1)===g.id || children.has(b.project_id||1)) sel.value.delete(b.id)
 }
 function selectRows(rows: Batch[]) {
   multi.value = true
@@ -132,7 +141,7 @@ function manageGroup(mode: 'assign' | 'rename' | 'dissolve', ids: number[] = [],
   closeMenu()
   const q = search.value.trim()
   const match = groups.value.find(g => g.name.toLowerCase() === q.toLowerCase())
-  editor.value = { mode, ids, project: group?.id ?? (ids.length ? match?.id ?? 0 : 0),
+  editor.value = { mode, ids, parent: 0, project: group?.id ?? (ids.length ? match?.id ?? 0 : 0),
     name: group?.name ?? (match ? '' : q), error: '' }
 }
 async function saveGroup() {
@@ -143,7 +152,7 @@ async function saveGroup() {
   if ((action === 'create' || action === 'rename') && !name) { edit.error = '请填写分组名称'; return }
   groupBusy.value = true
   try {
-    const result = await api.changeBatchGroup({ action, project: edit.project, name, ids: edit.ids })
+    const result = await api.changeBatchGroup({ action, project: edit.project, parent: edit.parent, name, ids: edit.ids })
     editor.value = undefined
     exitMulti()
     search.value = ''
@@ -256,6 +265,8 @@ async function add() {
 </script>
 
 <template>
+  <AutoGroups v-if="organize" :batches="shown.filter(b=>sel.has(b.id))" @close="organize=false"
+              @done="organize=false; exitMulti(); refreshBatches()" />
   <aside class="proj scroll" aria-label="批次管理" @keydown.stop="panelKey">
     <div class="hd">
       <span class="grp">批次</span>
@@ -283,6 +294,7 @@ async function add() {
       </label>
       <div class="commands">
         <button class="tiny group-action" :disabled="!selected.length" @click="manageGroup('assign', selected)">移入分组</button>
+        <button class="tiny" :disabled="!selected.length" @click="organize = true">智能整理</button>
         <button class="tiny" :disabled="!selected.length" @click="setArchive(selected, true)">归档</button>
         <button class="tiny danger" :disabled="deleteBusy || !selected.length" @click="askDelete()">批量删除</button>
         <button v-if="showArchived && shown.some(b => b.archived && sel.has(b.id))" class="tiny"
@@ -291,7 +303,7 @@ async function add() {
     </div>
 
     <div class="list scroll">
-      <div v-for="g in sections" :key="g.id" class="group">
+      <div v-for="g in sections" :key="g.id" class="group" :style="g.parent_id ? {marginLeft:'12px',borderLeft:'1px solid var(--border-default)'} : {}">
         <div class="ghead" :class="{ viewing: props.activeProject === g.id }" @contextmenu="ctx($event, undefined, g)">
           <button type="button" class="fold" :aria-expanded="isOpen(g.id)" :disabled="!!search.trim()"
                   :aria-label="(isOpen(g.id) ? '收起' : '展开') + g.name" @click="fold(g)">
@@ -353,12 +365,18 @@ async function add() {
             @submit.prevent="saveGroup">
         <h4 id="batch-group-title">{{ editor.mode === 'dissolve' ? '解散分组' : editor.mode === 'rename' ? '重命名分组' :
           editor.ids.length ? `移动 ${editor.ids.length} 个批次` : '新建分组' }}</h4>
-        <p v-if="editor.mode === 'dissolve'">解散「{{ editor.name }}」后，组内所有批次将回到「未分组」。不会删除批次、任务或原图。</p>
+        <p v-if="editor.mode === 'dissolve'">解散「{{ editor.name }}」后，直接归属的批次将回到「未分组」，子组保留并升为一级。不会删除批次、任务或原图。</p>
         <template v-else>
           <label v-if="editor.ids.length">目标分组
             <select v-model.number="editor.project" :disabled="groupBusy">
               <option :value="0">＋ 新建分组</option>
-              <option v-for="g in groups" :key="g.id" :value="g.id">{{ g.name }}</option>
+              <option v-for="g in groups" :key="g.id" :value="g.id">{{ g.label || g.name }}</option>
+            </select>
+          </label>
+          <label v-if="!editor.project && roots.length">上级分组
+            <select v-model.number="editor.parent" :disabled="groupBusy">
+              <option :value="0">无 · 一级分组</option>
+              <option v-for="g in roots" :key="g.id" :value="g.id">{{g.name}}</option>
             </select>
           </label>
           <label v-if="!editor.project || editor.mode === 'rename'">分组名称

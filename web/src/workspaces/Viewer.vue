@@ -3,19 +3,22 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, useTemplateRef, watch } from 'vue'
 import Icon from '../components/Icon.vue'
 import { api, type ImageRow, type LoraPresetItem } from '../api'
-import { copyOriginal } from '../stores/useApp'
+import { copyOriginal, say } from '../stores/useApp'
+import { useDialogFocus } from '../stores/useDialog'
 
 const props = defineProps<{
   images: ImageRow[]; start: number; total?: number; hasMore?: boolean
   loadingMore?: boolean; moreError?: string; loadNextPage?: () => Promise<void>
   initialCompare?: boolean; readOnly?: boolean
+  reviewRating?: (image: ImageRow, stars: number) => Promise<boolean>
+  reviewFavorite?: (image: ImageRow) => Promise<boolean>
 }>()
 const emit = defineEmits<{
-  close: []; deleted: [id: number, trashIds: number[]]
-  rate: [image: ImageRow, stars: number]; fav: [image: ImageRow]
+  close: [id?: number]; deleted: [id: number, trashIds: number[]]
 }>()
 const currentId = ref(props.images[props.start]?.id)
-const idx = computed(() => Math.max(0, props.images.findIndex(im => im.id === currentId.value)))
+const index = computed(() => new Map(props.images.map((im, i) => [im.id, i])))
+const idx = computed(() => index.value.get(currentId.value ?? -1) ?? 0)
 const cur = computed(() => props.images[idx.value])
 const imageCount = computed(() => props.hasMore ? Math.max(props.images.length, props.total ?? 0) : props.images.length)
 const bg = ref<'black' | 'gray' | 'mid'>('black')
@@ -43,9 +46,16 @@ const otherId = computed(() => {
   if (sourceId.value && !sourceFailed.value) return sourceId.value
   if (props.images.length > 1) return (props.images[idx.value + 1] || (props.hasMore ? undefined : props.images[0]))?.id
 })
-const otherIdx = computed(() => props.images.findIndex(im => im.id === otherId.value))
+const otherIdx = computed(() => index.value.get(otherId.value ?? -1) ?? -1)
 const activeIdx = computed(() => choosingB.value && otherIdx.value >= 0 ? otherIdx.value : idx.value)
 const strip = ref<HTMLElement>()
+// Horizontal strip: 68px card plus 6px gap; keep the scroll extent even for very large selections.
+const pitch = 74
+const stripLeft = ref(0)
+const stripStart = computed(() => Math.max(0, Math.floor(stripLeft.value / pitch) - 8))
+const stripItems = computed(() => props.images.slice(stripStart.value, stripStart.value + 80)
+  .map((im, i) => ({ im, i: i + stripStart.value })))
+function updateStrip() { stripLeft.value = strip.value?.scrollLeft || 0 }
 
 type Stage = {
   seed?: number; steps?: number; cfg?: number; sampler?: string; scheduler?: string
@@ -208,17 +218,46 @@ async function go(d: number) {
   selectImage(next)
 }
 watch([strip, activeIdx, compare], () => {
-  strip.value?.querySelector('[aria-current="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  const el = strip.value
+  if (!el) return
+  const left = activeIdx.value * pitch
+  const right = left + pitch + 18
+  if (left < el.scrollLeft) el.scrollLeft = left
+  else if (right > el.scrollLeft + el.clientWidth) el.scrollLeft = right - el.clientWidth
+  updateStrip()
 }, { flush: 'post' })
 watch(() => props.start, selectPrimary)
 
 const deleting = ref(false)
+const confirmTrash = ref(false)
+const trashPanel = ref<HTMLElement>()
+useDialogFocus(confirmTrash, trashPanel, () => { confirmTrash.value = false })
+const advance = ref(localStorage.getItem('ks_g_advance') === '1')
+watch(advance, enabled => localStorage.setItem('ks_g_advance', enabled ? '1' : '0'))
+let reviewRevision = 0
+watch([currentId, compare, advance], () => { reviewRevision++ }, { flush: 'sync' })
+const saving = ref(false)
+async function mark(stars?: number) {
+  const image = cur.value
+  if (saving.value || !image || !primaryReady.value || deleting.value || props.readOnly) return
+  const request = ++reviewRevision
+  const auto = advance.value && !compare.value
+  saving.value = true
+  try {
+    const ok = stars === undefined ? await props.reviewFavorite?.(image) : await props.reviewRating?.(image, stars)
+    if (!ok || !auto || request !== reviewRevision || cur.value?.id !== image.id) return
+    if (idx.value + 1 === props.images.length && !props.hasMore) say('选片已到最后一张')
+    else await go(1)
+  } finally { saving.value = false }
+}
 async function delCur() {
   const im = cur.value
-  if (!im || !primaryReady.value || props.readOnly || deleting.value) return
+  if (!im || !primaryReady.value || props.readOnly || deleting.value || saving.value) return
+  confirmTrash.value = false
   deleting.value = true
   try {
     if (idx.value === props.images.length - 1 && props.hasMore) await props.loadNextPage?.()
+    if (cur.value?.id !== im.id) return
     const result = await api.deleteImages([im.id], 'trash', im.batch_id)
     if (result.trashed !== 1 || result.failed.length) {
       throw new Error(result.failed[0]?.error || '作品未移入回收站，请刷新后重试')
@@ -232,7 +271,7 @@ async function delCur() {
     emit('deleted', im.id, result.trashIds || [])
     if (!next) emit('close')
   } catch (error) {
-    alert('移入回收站失败：' + (error as Error).message)
+    say('移入回收站失败：' + (error as Error).message)
   } finally { deleting.value = false }
 }
 
@@ -361,10 +400,11 @@ function key(e: KeyboardEvent) {
     return
   }
   if (!props.readOnly && primaryReady.value && cur.value && !deleting.value && !e.repeat) {
-    if (/^[0-5]$/.test(e.key)) { e.preventDefault(); emit('rate', cur.value, Number(e.key)); return }
-    if (e.key.toLowerCase() === 'f') { e.preventDefault(); emit('fav', cur.value); return }
+    if (/^[0-5]$/.test(e.key)) { e.preventDefault(); void mark(Number(e.key)); return }
+    if (e.key.toLowerCase() === 'f') { e.preventDefault(); void mark(); return }
+    if (e.key === 'Delete' && !saving.value) { e.preventDefault(); confirmTrash.value = true; return }
   }
-  if (e.key === 'Escape') { compare.value ? toggleCompare() : emit('close') }
+  if (e.key === 'Escape') { compare.value ? toggleCompare() : emit('close', displayed.value?.id) }
   if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
     e.preventDefault()
     void go(e.key === 'ArrowLeft' ? -1 : 1)
@@ -380,9 +420,15 @@ onMounted(() => {
   resize = new ResizeObserver(([entry]) => {
     if (entry) { width.value = entry.contentRect.width; height.value = entry.contentRect.height }
   })
-  if (viewport.value) resize.observe(viewport.value)
+  if (viewport.value) {
+    // 缓存命中时解码可能早于第一次 ResizeObserver 回调，避免首帧缩到 1px。
+    width.value = viewport.value.clientWidth
+    height.value = viewport.value.clientHeight
+    resize.observe(viewport.value)
+  }
 })
 onUnmounted(() => {
+  reviewRevision++
   window.removeEventListener('keydown', key)
   resize.disconnect()
 })
@@ -396,9 +442,13 @@ onUnmounted(() => {
       <div class="grow"></div>
       <button v-if="cur" class="ghost" :disabled="!primaryReady" title="复制原图 (Ctrl+C)" @click="copyOriginal(cur.id)">{{ compare ? '复制 A' : '复制原图' }}</button>
       <div v-if="displayed" class="review-tools" :inert="!primaryReady">
-        <slot name="review" :image="displayed" />
+        <slot name="review" :image="displayed" :mark="mark" />
       </div>
-      <button v-if="!readOnly" class="ghost recycle" :disabled="deleting || !primaryReady" :title="`移入回收站 · #${cur?.id}`"
+      <button v-if="!readOnly" class="ghost" :aria-pressed="advance" :disabled="compare"
+              :title="compare ? '对比时不自动翻页' : '评分或切换收藏成功后自动看下一张'" @click="advance = !advance">
+        自动下一张 · {{ compare ? '暂停' : advance ? '开' : '关' }}
+      </button>
+      <button v-if="!readOnly" class="ghost recycle" :disabled="saving || deleting || !primaryReady" :title="`移入回收站 · #${cur?.id}`"
               @click="delCur">{{ deleting ? '移动中…' : compare ? '回收 A' : '移入回收站' }}</button>
       <button class="ghost" :aria-pressed="compare" title="A/B 对比 (C)" @click="toggleCompare">A/B</button>
       <button class="ghost" :aria-pressed="showDiff" title="参数差异 (D)" @click="toggleDiff">差异</button>
@@ -410,9 +460,17 @@ onUnmounted(() => {
         <span class="mono zoom-value" aria-label="当前缩放">{{ Math.round(zoom * 100) }}%</span>
         <button class="ghost" aria-label="放大" @click="zoomAt(zoom * 1.25)">+</button>
       </div>
-      <button class="ghost" aria-label="关闭大图" @click="emit('close')"><Icon n="x" /></button>
+      <button class="ghost" aria-label="关闭大图" @click="emit('close', displayed?.id)"><Icon n="x" /></button>
     </header>
 
+    <div v-if="confirmTrash && cur" class="trash-overlay" @click.self="confirmTrash = false">
+      <div ref="trashPanel" class="trash-prompt" role="dialog" aria-modal="true" aria-labelledby="trash-title" tabindex="-1">
+        <img :src="'/api/thumb?id=' + cur.id" alt="" />
+        <strong id="trash-title">将作品 #{{ cur.id }} 移入回收站？</strong>
+        <div><button @click="confirmTrash = false">取消</button>
+          <button class="primary" @click="delCur">确认移入回收站</button></div>
+      </div>
+    </div>
     <div class="stage" @wheel.prevent="onWheel">
       <div ref="viewport" :class="[compare ? 'ab' : 'single', dragging]" @pointerdown="startDrag" @pointermove="moveDrag"
            @pointerup="stopDrag" @pointercancel="stopDrag" @lostpointercapture="stopDrag"
@@ -491,13 +549,16 @@ onUnmounted(() => {
         <button v-if="sourceId" class="tiny" :aria-pressed="otherId === sourceId"
                 :title="`将源图 #${sourceId} 设为 B`" @click="compareSource">对比源图</button>
       </div>
-      <div ref="strip" class="strip" aria-label="作品缩略图">
-        <button v-for="(im, i) in images" :key="im.id" type="button"
+      <div ref="strip" class="strip" aria-label="作品缩略图" @scroll="updateStrip">
+        <i v-if="stripStart" :style="{ flex: '0 0 ' + (stripStart * pitch - 6) + 'px' }" aria-hidden="true"></i>
+        <button v-for="{ im, i } in stripItems" :key="im.id" type="button"
                 :aria-label="`第 ${i + 1} 张作品`" :aria-current="i === activeIdx ? 'true' : undefined"
                 :title="`#${im.id} · ${im.w}×${im.h}`" @click="selectImage(i)">
           <img :src="`/api/thumb?id=${im.id}`" loading="lazy" decoding="async" alt="" />
           <b v-if="compare && (i === idx || im.id === otherId)">{{ i === idx ? 'A' : 'B' }}</b>
         </button>
+        <i v-if="stripStart + stripItems.length < images.length" aria-hidden="true"
+           :style="{ flex: '0 0 ' + ((images.length - stripStart - stripItems.length) * pitch - 6) + 'px' }"></i>
         <span v-if="moreError" class="strip-error" role="alert">{{ moreError }}</span>
         <button v-if="hasMore" class="strip-more" type="button" :disabled="loadingMore" @click="loadNextPage?.()">
           {{ loadingMore ? '正在加载…' : moreError ? '重试加载' : '加载更多' }}
@@ -510,6 +571,10 @@ onUnmounted(() => {
 <style scoped>
 .vw{position:fixed;inset:0;z-index:80;display:grid;grid-template-rows:auto minmax(0,1fr) auto;
   grid-template-columns:minmax(0,1fr);transition:background var(--dur) var(--ease)}
+.trash-overlay{position:absolute;inset:0;z-index:5;display:grid;place-items:center;background:#0009}
+.trash-prompt{display:grid;gap:16px;justify-items:center;padding:20px;background:var(--bg-surface);border:1px solid var(--border-default);border-radius:8px}
+.trash-prompt img{width:200px;height:150px;object-fit:contain}
+.trash-prompt div{display:flex;gap:12px}
 .vw.with-diff{grid-template-columns:minmax(0,1fr) min(350px,36vw)}
 .vw header,footer{grid-column:1/-1;display:flex;align-items:center;background:var(--bg-app);min-width:0}
 .vw header{flex-wrap:wrap;gap:var(--sp2);height:auto;min-height:40px;padding:var(--sp2) var(--studio-gutter);

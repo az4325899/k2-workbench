@@ -38,3 +38,13 @@ jobs:
         run: npm ci
       - name: Type check and build
         run: npm run build
+      - name: Chromium interaction tests (isolated fixtures)
+        shell: pwsh
+        run: |
+          npm install --prefix .. --no-package-lock --no-save playwright@1.56.1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node ../node_modules/playwright/cli.js install chromium --only-shell
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node ../tests/e2e/gallery_review.cjs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node ../tests/e2e/features_211.cjs

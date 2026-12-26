@@ -1,21 +1,21 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, watch } from 'vue'
+import { onMounted, onUnmounted, watch, defineAsyncComponent } from 'vue'
 import TopBar from './shell/TopBar.vue'
 import NavRail from './shell/NavRail.vue'
 import StatusBar from './shell/StatusBar.vue'
 import Workbench from './workspaces/Workbench.vue'
-import Gallery from './workspaces/Gallery.vue'
-import LibraryWorkspace from './workspaces/LibraryWorkspace.vue'
+const Gallery = defineAsyncComponent(() => import('./workspaces/Gallery.vue'))
+const LibraryWorkspace = defineAsyncComponent(() => import('./workspaces/LibraryWorkspace.vue'))
 import Inspector from './inspector/Inspector.vue'
 import InspectorDetail from './inspector/InspectorDetail.vue'
 import ImportDrawer from './components/ImportDrawer.vue'
 import LoraPicker from './components/LoraPicker.vue'
-import ModelCenter from './workspaces/ModelCenter.vue'
-import QueueWorkspace from './workspaces/QueueWorkspace.vue'
+const ModelCenter = defineAsyncComponent(() => import('./workspaces/ModelCenter.vue'))
+const QueueWorkspace = defineAsyncComponent(() => import('./workspaces/QueueWorkspace.vue'))
 import SettingsPanel from './components/SettingsPanel.vue'
-import MatrixWorkspace from './workspaces/MatrixWorkspace.vue'
-import RepaintWorkspace from './workspaces/RepaintWorkspace.vue'
-import HiresWorkspace from './workspaces/HiresWorkspace.vue'
+const MatrixWorkspace = defineAsyncComponent(() => import('./workspaces/MatrixWorkspace.vue'))
+const RepaintWorkspace = defineAsyncComponent(() => import('./workspaces/RepaintWorkspace.vue'))
+const HiresWorkspace = defineAsyncComponent(() => import('./workspaces/HiresWorkspace.vue'))
 import CommandPalette from './components/CommandPalette.vue'
 import Shortcuts from './components/Shortcuts.vue'
 import Seg from './components/Seg.vue'
@@ -23,6 +23,8 @@ import { S, boot, pullState, say, loadScope, toast, dismissToast } from './store
 import { api } from './api'
 import { connectWS, setClientId } from './stores/useProgress'
 import { ref, computed } from 'vue'
+import { report } from './sharing'
+const GalleryResults = defineAsyncComponent(() => import('./components/GalleryResults.vue'))
 const pal = ref(false)
 /* 右侧面板：生成配置 ↔ 作品详情。没有选中作品时详情不可用，回到配置。 */
 const inspMode = computed({
@@ -86,6 +88,8 @@ function hotkey(e: KeyboardEvent) {
 
 /** 拖入历史 PNG：解析 iTXt 元数据 → 校验 → 应用参数 */
 function onDragOver(e: DragEvent) { if (e.dataTransfer?.types.includes('Files')) e.preventDefault() }
+let handoffVersion = 0
+watch(() => [S.batch, S.scope, S.ws], () => { handoffVersion++ }, { flush: 'sync' })
 async function onDrop(e: DragEvent) {
   const f = e.dataTransfer?.files?.[0]
   if (!f) return
@@ -94,14 +98,18 @@ async function onDrop(e: DragEvent) {
   try {
     // 四种来源统一由后端解析：studio / A1111 / ComfyUI / NovelAI
     const scope = S.scope === 'global' ? 'global' : 'batch'
-    const r = await api.metaFromFile(f, false, S.batch, scope)
+    const batch = S.batch, version = ++handoffVersion
+    const r = await api.metaFromFile(f, false, batch, scope)
+    if (version !== handoffVersion) return say('已切换工作区或批次，未应用旧图片参数')
     const label = ({ studio: '本工作台', a1111: 'A1111 / Forge', comfyui: 'ComfyUI', novelai: 'NovelAI' } as any)[r.source] || r.source
     if (r.warn.length) {
       say(`识别为 ${label}，但缺少：${r.warn.join('；')}（未自动应用）`)
       return
     }
-    const applied = await api.metaFromFile(f, true, S.batch, scope)
+    const applied = await api.metaFromFile(f, true, batch, scope)
+    if (version !== handoffVersion) return
     await loadScope()
+    if (version !== handoffVersion) return
     if (r.prompt) S.handoff = { prompt: r.prompt, neg: r.negative, seed: r.seed ?? null, label: `来自 ${label} 的图` }
     say(`已回填 ${Object.keys(applied.patch).length} 项参数（${label}，seed ${r.seed ?? '-'}）` +
         (r.prompt ? '，提示词在顶部交接条' : ''))
@@ -181,6 +189,7 @@ function startDrag(e: PointerEvent) {
   <SettingsPanel v-if="S.settingsOpen" />
   <CommandPalette v-if="pal" @close="pal = false" />
   <Shortcuts v-if="S.shortcutsOpen" />
+  <GalleryResults v-if="report" />
 </template>
 
 <style scoped>

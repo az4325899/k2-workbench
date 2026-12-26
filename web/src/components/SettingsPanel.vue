@@ -4,6 +4,7 @@ import { computed, onMounted, ref } from 'vue'
 import { S, say, writeSetting, loadScope, refresh } from '../stores/useApp'
 import { api } from '../api'
 import Seg from './Seg.vue'
+import Maintenance from './Maintenance.vue'
 import { setTheme, theme, themes } from '../stores/useTheme'
 import { SCALES, DENSITIES, scale, density, promptFs, promptFont, resetAppearance, isDefault } from '../stores/useAppearance'
 import { useDialogFocus } from '../stores/useDialog'
@@ -59,27 +60,54 @@ async function freeVram() {
 }
 // ---------------- Civitai 模型中心
 const civ = ref<any>({ configured: false })
-const civForm = ref<any>({ apiKey: '', civitaiProxyMode: 'system', civitaiProxy: '',
+const civForm = ref({ apiKey: '', civitaiProxyMode: 'system', civitaiProxy: '',
   civitaiTimeout: 25, downloadConcurrency: 1, downloadSpeedLimit: 0, loraInstallDir: '', civitaiNsfw: 'None' })
+const civSaved = ref({ ...civForm.value })
+const effectiveProxy = ref('')
+const effectiveDir = ref('')
+const civError = ref('')
 const civTest = ref<any>(null)
 const civBusy = ref(false)
 
 async function loadCiv() {
+  civBusy.value = true
+  civError.value = ''
   try {
     const r = await api.civSettings()
     civ.value = r.key
-    civForm.value = { ...civForm.value, ...r, apiKey: '' }
-  } catch { /* 忽略 */ }
+    effectiveProxy.value = r.effectiveProxy || ''
+    effectiveDir.value = r.installDir || ''
+    // GET 返回实际目录（含默认值），全局设置保留用户输入的空串。
+    civForm.value = {
+      apiKey: '', civitaiProxyMode: r.proxyMode ?? 'system', civitaiProxy: r.proxy ?? '',
+      civitaiTimeout: r.timeout ?? 25, downloadConcurrency: r.concurrency ?? 1,
+      downloadSpeedLimit: r.speedLimit ?? 0, civitaiNsfw: r.nsfw ?? 'None',
+      loraInstallDir: S.settings.loraInstallDir ?? r.installDir ?? '',
+    }
+    civSaved.value = { ...civForm.value }
+  } catch (e: any) { civError.value = e.message || '网络设置读取失败' }
+  finally { civBusy.value = false }
 }
-async function saveCiv() {
+async function saveCiv(clearKey = false) {
+  if (civBusy.value || civError.value) return
   civBusy.value = true
   try {
-    const body: any = { ...civForm.value }
-    if (!body.apiKey) delete body.apiKey
+    const { apiKey, ...values } = civForm.value
+    const patch = Object.fromEntries(Object.entries(values).filter(([key, value]) =>
+      value !== civSaved.value[key as keyof typeof values]))
+    const body = clearKey ? { apiKey: '' } : { ...patch, ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}) }
+    if (!Object.keys(body).length) return say('网络设置未更改')
     const r = await api.civSave(body)
     civ.value = r.key
+    effectiveProxy.value = r.effectiveProxy || ''
+    if (!clearKey) {
+      Object.assign(S.settings, patch)
+      civSaved.value = { ...values, apiKey: '' }
+      if ('loraInstallDir' in patch) effectiveDir.value = values.loraInstallDir
+    }
     civForm.value.apiKey = ''
-    say(body.apiKey ? '已保存 API Key（DPAPI 加密）' : '已保存网络设置')
+    civTest.value = null
+    say(clearKey ? '已清除 Key' : apiKey.trim() ? '已保存 API Key 和网络设置' : '已保存网络设置')
   } catch (e: any) { say('保存失败：' + e.message) } finally { civBusy.value = false }
 }
 async function testCiv() {
@@ -94,6 +122,7 @@ async function resetAll() {
   await api.resetConfig(true)
   const b = await api.boot()
   S.settings = b.settings
+  await loadCiv()
   await loadScope()
   await refresh()
   say('已恢复默认配置')
@@ -125,6 +154,7 @@ function importCfg() {
       const r = await api.configImport(js.settings)
       const b = await api.boot()
       S.settings = b.settings
+      await loadCiv()
       await loadScope()
       await refresh()
       const ignored = r.ignored?.length || 0
@@ -142,7 +172,7 @@ async function caps(force: number) {
   S.caps = c as any
   say(c.stale ? '已读取缓存（ComfyUI 离线）' : `已刷新：${c.samplers.length} 采样器 / ${c.schedulers.length} 调度器`)
 }
-const groups = ['界面外观', '输出与显存', 'ComfyUI', '任务与恢复', '模型服务', '配置管理', '版本与更新']
+const groups = ['界面外观', '输出与显存', 'ComfyUI', '任务与恢复', '模型服务', '配置管理', '版本与更新', '数据库维护']
 const page = ref(0)
 const settingsBody = ref<HTMLElement>()
 function showGroup(index: number) {
@@ -165,6 +195,7 @@ function showGroup(index: number) {
         <button v-for="(label, i) in groups" :key="label" :aria-pressed="page === i" @click="showGroup(i)">{{ label }}</button>
       </nav>
       <div class="body scroll" ref="settingsBody">
+        <Maintenance v-if="page === 7" />
         <section v-show="page === 6">
           <div class="grp">版本与更新</div>
           <div class="row">
@@ -284,12 +315,14 @@ function showGroup(index: number) {
 
         <section v-show="page === 4">
           <div class="grp">Civitai 模型中心</div>
-          <label class="lbl">API Key（留空则匿名浏览公开资源）</label>
+          <div v-if="civError" role="alert">{{ civError }} <button @click="loadCiv">重新读取</button></div>
+          <fieldset :disabled="civBusy || !!civError" style="border:0;margin:0;padding:0;min-width:0">
+          <label class="lbl">API Key（留空则保持不变）</label>
           <input v-model="civForm.apiKey" type="password" :placeholder="civ.configured ? '已配置 ' + (civ.hint || '') + '（重新填写可替换）' : '粘贴 API Key'" />
           <div class="row" style="margin-top:6px">
-            <button :disabled="civBusy" @click="saveCiv">保存</button>
+            <button :disabled="civBusy" @click="saveCiv()">保存</button>
             <button class="ghost" :disabled="civBusy" @click="testCiv">测试连接</button>
-            <button v-if="civ.configured" class="ghost" @click="civForm.apiKey = ' '; saveCiv()">清除 Key</button>
+            <button v-if="civ.configured" class="ghost" @click="saveCiv(true)">清除 Key</button>
           </div>
           <div class="hint" v-if="civ.configured">状态：已配置（{{ civ.mode }}）{{ civ.hint }}</div>
           <div class="hint" v-else>状态：未配置（匿名）</div>
@@ -300,7 +333,7 @@ function showGroup(index: number) {
                @update:model-value="(v: string) => civForm.civitaiProxyMode = v" />
           <input v-if="civForm.civitaiProxyMode === 'custom'" v-model="civForm.civitaiProxy"
                  placeholder="http://127.0.0.1:7897" style="margin-top:4px" />
-          <div class="hint">当前生效：{{ civForm.effectiveProxy || civForm.proxy || '（直连）' }}</div>
+          <div class="hint">当前生效：{{ effectiveProxy || '（直连）' }}，修改后请先保存再测试。</div>
 
           <div class="two" style="margin-top:8px">
             <div>
@@ -327,10 +360,11 @@ function showGroup(index: number) {
             </div>
           </div>
           <label class="lbl" style="margin-top:6px">模型安装目录（留空＝ComfyUI models/loras）</label>
-          <input v-model="civForm.loraInstallDir" :placeholder="civForm.installDir || 'E:/ai/ComfyUI/models/loras'" />
+          <input v-model="civForm.loraInstallDir" :placeholder="effectiveDir || 'ComfyUI models/loras'" />
           <div class="hint" v-if="civTest">
             {{ civTest.ok ? '连接正常 · ' + civTest.ms + 'ms · 代理 ' + civTest.proxy : '失败：' + (civTest.kind || '') + ' ' + (civTest.error || '') }}
           </div>
+          </fieldset>
         </section>
 
         <section v-show="page === 2">
