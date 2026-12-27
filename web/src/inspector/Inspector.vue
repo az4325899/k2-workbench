@@ -8,11 +8,14 @@ import RangeField from '../components/RangeField.vue'
 import SearchSelect from '../components/SearchSelect.vue'
 import LoraStack from './LoraStack.vue'
 import SizeField from './SizeField.vue'
+import UpscaleStatus from '../components/UpscaleStatus.vue'
+import SeedVR2Color from '../components/SeedVR2Color.vue'
+import { aiModel, aiName, seedColors, upscaleModels, type UpscaleMode } from '../upscale'
 import LoraGroups from './LoraGroups.vue'
 import WorkflowPanel from '../components/WorkflowPanel.vue'
 import { S, say, loadScope } from '../stores/useApp'
 import { useDialogFocus } from '../stores/useDialog'
-import { D, draftBlockReason, fixedLoras, paramWrite, primaryAction, queueMode, saveParam, settleParams, submit } from '../stores/useDraft'
+import { D, draftBlockReason as draftReason, fixedLoras, paramWrite, primaryAction, queueMode, saveParam, settleParams, submit } from '../stores/useDraft'
 import { api, type OutputSizePatch } from '../api'
 
 defineProps<{ taskRepair?: boolean }>()
@@ -271,7 +274,21 @@ const outW = computed(() => sizeEdit.value?.outW ?? Number(eff('outW') || 0))
 const outH = computed(() => sizeEdit.value?.outH ?? Number(eff('outH') || 0))
 const upNum = computed(() => Number(eff('up') || 1))
 const upModeNow = computed(() => String(eff('upMode') || 'latent'))
-const upPassesNow = computed(() => Math.min(4, Math.max(2, Number(eff('upPasses') || 2))))
+const ai = computed(() => aiModel(upModeNow.value))
+const modelStatus = ref<InstanceType<typeof UpscaleStatus>>()
+const colors = computed(() => seedColors({ seedvrColor: eff('seedvrColor'), seedvrStrength: eff('seedvrStrength') }))
+const draftBlockReason = computed(() => {
+  if (draftReason.value || !ai.value) return draftReason.value
+  if (upNum.value <= 1) return '请在「尺寸」选择放大倍率'
+  if (!modelStatus.value || modelStatus.value.checking) return `正在检查 ${aiName(ai.value)}…`
+  return modelStatus.value.ready ? '' : `${aiName(ai.value)} 未就绪，请在「尺寸」重新检测或切换出图方式`
+})
+const upFactors = computed(() => {
+  const values = [1.5, 2, 3]
+  if (ai.value === 'kandinsky' || upNum.value === 4) values.push(4)
+  return values.map(n => ({ v: String(n), t: '×' + n }))
+})
+const upPassesNow = computed(() => ai.value ? 2 : Math.min(4, Math.max(2, Number(eff('upPasses') || 2))))
 const passFactor = computed(() => Math.min(2, Math.max(1.05, Number(eff('upPassFactor') || 1.35))))
 /** 直出只有一次采样，轮次设置不参与；避免界面暗示会跑多轮 */
 const passExtra = computed(() => upModeNow.value === 'direct' ? 0 : upPassesNow.value - 2)
@@ -280,7 +297,8 @@ const negativeStages = computed(() => {
   const cfg = Number(eff('cfg') ?? 1)
   const stage = (name: string, value: number) => `${name} CFG ${value} · ${value > 1.01 ? '使用' : '不使用'}负面提示词`
   const parts = [stage('主采', cfg)]
-  if (upModeNow.value !== 'direct' && upNum.value > 1) parts.push(stage('二采', Number(eff('upCfg') ?? cfg)))
+  if (ai.value) parts.push(aiName(ai.value) + ' 仅根据首采图像放大')
+  else if (upModeNow.value !== 'direct' && upNum.value > 1) parts.push(stage('二采', Number(eff('upCfg') ?? cfg)))
   if (passExtra.value) parts.push('追加采样跟随主采 CFG')
   return parts.join('。') + '。'
 })
@@ -304,7 +322,7 @@ function localPlan() {
   const extra = passExtra.value
   const grow = (w: number, h: number) => extra
     ? [r8(w * passFactor.value ** extra), r8(h * passFactor.value ** extra)] : [w, h]
-  const capP = Number(eff('upPassMax') || 4096)
+  const capP = ai.value ? 4096 : Number(eff('upPassMax') || 4096)
   const finish = (s2w: number, s2h: number, bw: number, bh: number, capped: boolean, manual: boolean) => {
     const [fw, fh] = grow(s2w, s2h)
     return { fw, fh, bw, bh, stageW: s2w, stageH: s2h, up, direct, passes: upPassesNow.value,
@@ -422,14 +440,28 @@ async function saveOutputSize(patch: OutputSizePatch) {
   }
 }
 
+function chooseMode(mode: string) {
+  if (sizeSaving.value || !S.scopeData) return
+  if (mode === 'ai') mode = ai.value || 'seedvr2'
+  if (mode === upModeNow.value) return
+  if (aiModel(mode) && upNum.value <= 1) {
+    // 某些直出快照记录 ×1。用同一次事务切换模式与倍率，自动尺寸仍为自动。
+    const patch = { outW: outW.value, outH: outH.value, upMode: mode, up: 2 }
+    return saveOutputSize(patch)
+  }
+  return put('upMode', mode)
+}
+
 // 只保存尺寸和出图方式。直出无需改写用户上一次的二采倍率和轮数。
 type SizePreset = OutputSizePatch & ({ upMode: 'direct' } |
+  { upMode: UpscaleMode; up: number; upPasses: 2 } |
   { upMode: 'latent'; up: number; upPasses: number; upPassFactor?: number })
 const defaultLandscape: SizePreset = { outW: 1536, outH: 1024, upMode: 'direct' }
 const sizeKey = 'ks_outputFavorites'
 function validSize(p: SizePreset) {
   return p && [p.outW, p.outH].every(n => Number.isInteger(n) && n >= 64 && n <= 4096)
-    && (p.upMode === 'direct' || (p.upMode === 'latent' && Number.isFinite(p.up) && p.up >= 1 && p.up <= 8
+    && (p.upMode === 'direct' || ((p.upMode === 'seedvr2' || p.upMode === 'kandinsky') && p.upPasses === 2 && Number.isFinite(p.up) && p.up > 1 && p.up <= 8)
+      || (p.upMode === 'latent' && Number.isFinite(p.up) && p.up >= 1 && p.up <= 8
       && [2, 3, 4].includes(p.upPasses) && (p.upPasses === 2 ||
         (typeof p.upPassFactor === 'number' && p.upPassFactor >= 1.05 && p.upPassFactor <= 2))))
 }
@@ -441,11 +473,12 @@ const favoriteSizes = ref<SizePreset[]>(readSizes())
 const currentSize = computed<SizePreset>(() => {
   const size = { outW: plan.value.stageW, outH: plan.value.stageH }
   if (plan.value.direct) return { ...size, upMode: 'direct' }
+  if (ai.value) return { ...size, upMode: ai.value, up: upNum.value, upPasses: 2 }
   return { ...size, upMode: 'latent', up: upNum.value, upPasses: upPassesNow.value,
            upPassFactor: passExtra.value ? passFactor.value : undefined }
 })
 function sizeLabel(p: SizePreset) {
-  const mode = p.upMode === 'direct' ? '直出' :
+  const mode = p.upMode === 'direct' ? '直出' : p.upMode !== 'latent' ? `${aiName(p.upMode)} ×${p.up}` :
     `${p.upPasses} 次 ×${p.up}` + (p.upPassFactor ? ` · 追加 ×${p.upPassFactor}` : '')
   return `${p.outW}×${p.outH} ${mode}`
 }
@@ -621,7 +654,7 @@ const passFlow = computed(() => {
   if (p.direct && !canvas) return `单阶段直出 ${p.fw} × ${p.fh} · 一次采样`
   const stages = [`1 采 ${canvas || `${p.bw} × ${p.bh}`}`]
   if (canvas) stages.push('居中取景')
-  if (p.up > 1 && !p.direct) stages.push(`2 采 ${p.stageW} × ${p.stageH}`)
+  if (p.up > 1 && !p.direct) stages.push(`${aiName(ai.value) || '2 采'} ${p.stageW} × ${p.stageH}`)
   if (canvas && (p.direct || p.up <= 1)) stages.push(`${p.stageW} × ${p.stageH}`)
   for (let i = 1; i <= passExtra.value; i++) {
     const multiplier = passFactor.value ** i
@@ -923,29 +956,41 @@ const passFlow = computed(() => {
         </div>
         <div class="segline">
           <span class="parameter-label">出图方式</span>
-          <Seg aria-label="出图方式" :model-value="upModeNow"
-               :options="[{ v: 'direct', t: '单阶段直出' }, { v: 'latent', t: '二阶段重绘' }]"
-               @update:model-value="(v: string) => put('upMode', v)" />
+          <Seg class="output-mode" aria-label="出图方式" :model-value="ai ? 'ai' : upModeNow"
+               :options="[{ v: 'direct', t: '直出' }, { v: 'ai', t: 'AI 放大' }, { v: 'latent', t: '二段重绘' }]"
+               @update:model-value="chooseMode" />
         </div>
+        <label v-if="ai" class="segline">
+          <span class="parameter-label">放大模型</span>
+          <select :value="ai" aria-label="放大模型" :disabled="sizeSaving || !!paramWrite.saving"
+                  @change="chooseMode(($event.target as HTMLSelectElement).value)">
+            <option v-for="(model, key) in upscaleModels" :key="key" :value="key">{{ model.label }}</option>
+          </select>
+        </label>
         <div class="segline" v-if="upModeNow !== 'direct'">
           <span class="parameter-label">放大倍率</span>
           <Seg aria-label="放大倍率" :model-value="String(upNum)"
-               :options="[{ v: '1.5', t: '×1.5' }, { v: '2', t: '×2' }, { v: '3', t: '×3' }]"
+               :options="upFactors"
                @update:model-value="(v: string) => put('up', +v)" />
         </div>
-        <div class="segline" v-if="upModeNow !== 'direct'" title="在第 2 次结果的基础上继续放大重采样，轮次越多越大也越慢">
+        <div class="segline" v-if="upModeNow === 'latent'" title="在第 2 次结果的基础上继续放大重采样，轮次越多越大也越慢">
           <span class="parameter-label">采样轮次</span>
           <Seg aria-label="采样轮次" :model-value="String(upPassesNow)"
                :options="[{ v: '2', t: '2 次' }, { v: '3', t: '3 次' }, { v: '4', t: '4 次' }]"
                @update:model-value="(v: string) => put('upPasses', +v)" />
         </div>
+        <UpscaleStatus v-if="ai" :key="ai" :mode="ai" ref="modelStatus" class="adv" />
+        <SeedVR2Color v-if="ai === 'seedvr2'" :key="sizeContext" :settings="colors" :save="put"
+                      :disabled="!S.scopeData" class="adv" />
         <div class="hint mono size-meta">
           {{ passFlow }}
         </div>
         <div class="hint" style="margin-top:6px">
           {{ compositionSize
             ? 'Krea 2 超长画幅先完成单幅构图，再裁掉短边两侧以保留目标比例。'
-            : plan.direct ? '按输出尺寸采样一次。' : '先出小图再放大重绘，重绘幅度越高，细节变化越大。' }}
+            : plan.direct ? '按输出尺寸采样一次。'
+            : ai === 'kandinsky' ? `首采后按原生 ×${upNum > 2 ? 4 : 2} 放大，再对齐目标尺寸。`
+            : ai ? '首采后用 SeedVR2 放大到目标尺寸，不再用原模型重绘。' : '先出小图再放大重绘，重绘幅度越高，细节变化越大。' }}
         </div>
         <div class="hint" v-if="plan.capped" style="margin-top:4px;color:var(--warning)">已按长边上限 {{ eff('upMax') }} 截断</div>
         <div class="hint" v-if="plan.serverError" style="margin-top:4px;color:var(--danger)">当前参数无法出图：{{ plan.serverError }}</div>
@@ -953,7 +998,7 @@ const passFlow = computed(() => {
           追加后长边 {{ Math.max(plan.fw, plan.fh) }}px 超过上限 {{ plan.capP }}px，生成会被拒绝：
           把每轮倍数降到 {{ suggestFactor }} 以下，或把采样轮次改回 {{ upPassesNow - 1 }} 次
         </div>
-        <div class="adv" v-if="upModeNow !== 'direct' || passExtra">
+        <div class="adv" v-if="upModeNow === 'latent'">
           <button class="ghost tiny" :aria-expanded="twoOpen" @click="twoOpen = !twoOpen">
             {{ twoOpen ? '收起重采样参数' : '重采样参数' }}
           </button>
@@ -979,7 +1024,7 @@ const passFlow = computed(() => {
                             :overridden="isOverridden('upPassSteps')" :layer="layerOf('upPassSteps')" @unlock="restoreInherit('upPassSteps')" />
               </div>
             </template>
-            <template v-if="upModeNow !== 'direct'">
+            <div>
               <div class="two" :class="{ 'second-stage': passExtra }">
                 <ParamField :model-value="eff('upSteps')" :cfg="cfgOf('upSteps')" label="二段步数"
                             @update:model-value="(v: number) => put('upSteps', v)"
@@ -1007,7 +1052,7 @@ const passFlow = computed(() => {
                               :stale="S.caps.stale" ckey="upScheduler" label="二段调度器"
                               @update:model-value="(v: string) => put('upScheduler', v)" />
               </div>
-            </template>
+            </div>
           </div>
         </div>
         <div class="adv">
@@ -1144,8 +1189,10 @@ section .grp{padding:var(--sp3) var(--studio-gutter) var(--sp1);border-top:0;min
 .ratio-lock[aria-pressed=true]{background:var(--bg-selected);color:var(--text-primary);border-color:var(--border-selected)}
 .segline{display:grid;grid-template-columns:4.4em minmax(0,1fr);align-items:center;gap:var(--sp2);
   margin-top:var(--sp2);font-size:var(--fs-label)}
+.segline select{min-width:0;width:100%}
 .parameter-label{color:var(--text-secondary);white-space:nowrap}
 .insp :deep(.seg button){min-height:calc(var(--studio-control) - 6px);padding-block:0;white-space:nowrap}
+.insp :deep(.output-mode button){padding-inline:2px}
 .gsum{margin-inline-start:auto;font-weight:400;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .adv{margin-top:var(--sp2)}
 .tiny{min-height:calc(30px * var(--ui-scale));padding:0 var(--sp2);font-size:var(--fs-card);white-space:nowrap}

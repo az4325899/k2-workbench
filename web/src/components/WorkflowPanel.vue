@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { aiName } from '../upscale'
 // 工作流读取（模式 A：提取参数应用到内置配置）
 import { computed, onMounted, ref } from 'vue'
 import { S, say, loadScope } from '../stores/useApp'
@@ -130,7 +131,10 @@ const toggle = (k: string) => { parts.value.includes(k) ? parts.value = parts.va
             <div v-if="!parsed.loras.length" class="dim mono">无</div>
 
             <div class="grp" v-if="parsed.stage2">二阶段</div>
-            <div v-if="parsed.stage2" class="kv mono">
+            <div v-if="aiName(parsed.stage2?.upMode)" class="kv mono">
+              <span>{{ aiName(parsed.stage2.upMode) }} 放大</span><b>×{{ parsed.params.up }} · {{ parsed.params.outW }}×{{ parsed.params.outH }}</b>
+            </div>
+            <div v-else-if="parsed.stage2" class="kv mono">
               <span>采样</span><b>{{ parsed.stage2.upSampler || '—' }} / {{ parsed.stage2.upScheduler || '—' }}</b>
               <span>Steps / CFG / Den</span>
               <b>{{ parsed.stage2.upSteps ?? '—' }} / {{ parsed.stage2.upCfg ?? '—' }} / {{ parsed.stage2.upDen ?? '—' }}</b>

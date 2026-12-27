@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { aiName } from '../upscale'
 // 中央画布：只负责看当前生成、最新完成和本批结果；不承担画廊职责，也不改任何创作配置。
 // 图片一律按真实画幅显示（object-fit: contain），缩略图可裁切但主画布不裁原图。
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
@@ -61,19 +62,22 @@ const summary = computed(() => {
   try { snap = JSON.parse(im.snapshot || '{}') } catch { snap = {} }
   // compact 轮询只有 summary；完整快照只在复用动作时按单张取
   const s = im.summary || {}
-  const kind = s.operation ?? (snap.hires ? 'hires' : snap.inpaint ? 'inpaint' : snap.refine ? 'refine' : undefined)
+  const mode = snap.upMode || s.upMode || 'latent'
+  const scaleMode = snap.hires?.scaleMode || s.scaleMode
+  const kind = s.operation ?? (snap.hires ? 'hires' : snap.inpaint ? 'inpaint' : snap.refine ? 'refine' : snap.img2img ? 'img2img' : undefined)
   const base = (v: string) => String(v || '').split(/[\\/]/).pop()?.replace(/\.(safetensors|gguf|ckpt)$/i, '') || '—'
   const loras = Array.isArray(snap.loras) ? snap.loras.length : (s.loras ?? 0)
   return {
     unet: base(snap.unet || s.unet || ''),
+    noSampling: scaleMode === 'kandinsky',
     steps: snap.steps ?? s.steps ?? '—',
     cfg: snap.cfg ?? s.cfg ?? '—',
     sampler: snap.sampler || s.sampler || '—',
     scheduler: snap.scheduler || s.scheduler || '—',
     seed: im.seed ?? '—',
     size: `${im.w} × ${im.h}`,
-    up: kind ? { hires: '后置二采', inpaint: '局部重绘', refine: '精修' }[kind]
-      : String(snap.upMode || s.upMode || 'latent') === 'direct' ? '单阶段直出' : `二阶段 ×${snap.up ?? s.up ?? 2}`,
+    up: kind ? { hires: aiName(scaleMode) ? aiName(scaleMode) + ' 放大' : '后置二采', inpaint: '局部重绘', refine: '精修', img2img: '图生图' }[kind]
+      : mode === 'direct' ? '单阶段直出' : `${aiName(mode) || '二阶段'} ×${snap.up ?? s.up ?? 2}`,
     loras,
   }
 })
@@ -238,11 +242,13 @@ const moreActions = [
     <div v-if="cur && !showLive" class="meta">
       <div class="metarow mono">
         <span class="chip" :title="summary?.unet">{{ summary?.unet }}</span>
-        <span class="chip">Steps {{ summary?.steps }}</span>
-        <span class="chip">CFG {{ summary?.cfg }}</span>
-        <span class="chip">{{ summary?.sampler }} · {{ summary?.scheduler }}</span>
+        <template v-if="!summary?.noSampling">
+          <span class="chip">Steps {{ summary?.steps }}</span>
+          <span class="chip">CFG {{ summary?.cfg }}</span>
+          <span class="chip">{{ summary?.sampler }} · {{ summary?.scheduler }}</span>
+          <span class="chip">Seed {{ summary?.seed }}</span>
+        </template>
         <span class="chip">{{ summary?.size }} · {{ summary?.up }}</span>
-        <span class="chip">Seed {{ summary?.seed }}</span>
         <span v-if="summary?.loras" class="chip">LoRA {{ summary.loras }}</span>
       </div>
       <div ref="actionBar" class="acts" role="group" aria-label="对选中作品的操作">
@@ -254,15 +260,15 @@ const moreActions = [
             <button v-for="a in reuseActions" :key="a.k" class="ghost" @click="runAction(a.k)">{{ a.t }}</button>
           </div>
         </div>
-        <button class="ghost tiny" @click="runAction('new-seed')">换 Seed 再生成</button>
+        <button v-if="!summary?.noSampling" class="ghost tiny" @click="runAction('new-seed')">换 Seed 再生成</button>
         <button class="ghost tiny" title="优先对比源图，也可选择本批其他作品" @click="menu = null; compareId = cur.id">A/B 对比</button>
-        <button class="ghost tiny" @click="runAction('hires')">送去二采</button>
+        <button class="ghost tiny" @click="runAction('hires')">图片放大</button>
         <div class="action-menu">
           <button class="ghost tiny" :aria-expanded="menu === 'more'" @click="menu = menu === 'more' ? null : 'more'">
             更多操作 <span aria-hidden="true">▾</span>
           </button>
           <div v-if="menu === 'more'" class="options" role="group" aria-label="更多作品操作">
-            <button v-for="a in moreActions" :key="a.k" class="ghost" @click="runAction(a.k)">{{ a.t }}</button>
+            <button v-for="a in moreActions" v-show="!summary?.noSampling || a.k === 'gallery'" :key="a.k" class="ghost" @click="runAction(a.k)">{{ a.t }}</button>
           </div>
         </div>
       </div>

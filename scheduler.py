@@ -3,9 +3,12 @@
 
 依赖 core 的数据库与 ComfyUI 客户端；通过 `core.` 限定访问，便于测试替换。
 """
+import hashlib
 import json
 import os
+from pathlib import Path
 import re
+import stat
 import threading
 import time
 from collections import deque
@@ -15,8 +18,164 @@ import urllib.request
 from PIL import Image
 
 import core
+import image_input
 from png_privacy import save_private_png, strip_png
 from workflow_builder import effective_snapshot
+
+
+# 分块放大只派发一次，单次可能含数十轮 GPU 推理。普通任务仍用原来的两段超时。
+_TILE_TIMEOUT = 8 * 3600
+
+
+def _stored_layout(row):
+    try:
+        return (json.loads(row.get("snapshot") or "{}").get("hires") or {}).get("tileLayout")
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def _tile_sources(img, layout, fw, fh, private):
+    """校验完整清单再请求首块；不能按缺失后的下标继续拼图。"""
+    import hires_tiles
+
+    tiles = img.get("tiles")
+    boxes = hires_tiles.boxes(layout)
+    count = len(boxes)
+    cols = sum(top == 0 for _, top, _, _ in boxes)
+    rows = count // cols if cols else 0
+    if (not isinstance(tiles, list) or not count or len(tiles) != count
+            or (count, rows, cols) != (layout.get("count"), layout.get("rows"), layout.get("cols"))
+            or img.get("tileRows") != [cols] * rows
+            or (fw, fh) != (layout["width"], layout["height"])):
+        raise ValueError("放大分块数量、行列或尺寸与冻结计划不符")
+    kind = "temp" if private else "output"
+    seen = set()
+    for tile in tiles:
+        if not isinstance(tile, dict) or tile.get("type") != kind:
+            raise ValueError("放大分块输出类型与混淆设置不符")
+        name, folder = tile.get("filename"), tile.get("subfolder", "")
+        if (not isinstance(name, str) or not name or not isinstance(folder, str)
+                or "/" in name or "\\" in name or ":" in name + folder
+                or folder.startswith(("/", "\\")) or name in (".", "..")
+                or ".." in folder.replace("\\", "/").split("/")):
+            raise ValueError("放大分块输出路径无效")
+        key = os.path.normpath(os.path.join(folder.replace("\\", "/"), name)).casefold()
+        if key in seen:
+            raise ValueError("放大分块输出重复")
+        seen.add(key)
+    return tiles
+
+
+def _view_image(img):
+    source = "temp" if img.get("type") == "temp" else "output"
+    q = ("/view?filename=" + urllib.parse.quote(img["filename"]) +
+         "&subfolder=" + urllib.parse.quote(img.get("subfolder", "")) + "&type=" + source)
+    return core.OP.open(core.COMFY + q, timeout=120).read()
+
+
+def _verify_private_merge(path):
+    """分块合成只产生像素块。补存查重不复制整张 16K PNG，CRC 另由 verify() 检查。"""
+    with open(path, "rb") as stream:
+        stream.seek(8)
+        while True:
+            header = stream.read(8)
+            if header[4:] not in (b"IHDR", b"IDAT", b"IEND"):
+                raise ValueError("已有合成图包含额外数据")
+            stream.seek(int.from_bytes(header[:4], "big") + 4, os.SEEK_CUR)
+            if header[4:] == b"IEND":
+                if stream.read(1):
+                    raise ValueError("已有合成图包含尾随数据")
+                return
+
+
+def _is_img2img(snap):
+    if snap.get("img2img") is not None:
+        return True
+    # 即使快照丢失了 img2img 标记，也不能让专属输入目录下的副本绕过校验。
+    graph = snap.get("workflow")
+    return isinstance(graph, dict) and any(
+        isinstance(node, dict) and node.get("class_type") == "LoadImage"
+        and isinstance(node.get("inputs"), dict)
+        and str(node["inputs"].get("image", "")).startswith("studio_img2img/")
+        for node in graph.values())
+
+
+def _is_external_hires(snap):
+    meta = snap.get("hires")
+    if isinstance(meta, dict) and (meta.get("external") or meta.get("scaleMode") == "localpaint"):
+        return True
+    # 旧画廊放大使用 16 位前缀；外部图用完整摘要，不允许丢失来源后跳过校验。
+    graph = snap.get("workflow")
+    return isinstance(graph, dict) and any(
+        isinstance(node, dict) and node.get("class_type") == "LoadImage"
+        and isinstance(node.get("inputs"), dict)
+        and re.fullmatch(r"studio_hires/src_[0-9a-f]{64}[.]png", str(node["inputs"].get("image", "")))
+        for node in graph.values())
+
+
+def check_img2img_input(graph: dict, meta: dict) -> None:
+    check_external_input(graph, meta, hires=False)
+
+
+def check_external_input(graph: dict, meta: dict, *, hires: bool) -> None:
+    """校验 ComfyUI 将读取的唯一源图副本，不依赖可改名、删除的原作品路径。"""
+    painting = hires and isinstance(meta, dict) and meta.get("scaleMode") == "localpaint"
+    label = "原画级精绘" if painting else "外部图片放大" if hires else "图生图"
+    if painting:
+        from local_paint import ensure_local
+        ensure_local(core.COMFY)
+        if not meta.get("external") and not meta.get("sourceImageId"):
+            raise ValueError("精绘来源无效")
+    if hires and not painting and (not isinstance(meta, dict) or meta.get("external") is not True
+                  or meta.get("scaleMode") not in core.UPSCALE_ENGINES):
+        raise ValueError("外部图片放大来源无效")
+    digest = meta.get("sha256") if isinstance(meta, dict) else None
+    if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise ValueError(f"{label}缺少有效的源图校验值")
+    name = image_input.input_name(digest, hires=hires)
+    if meta.get("input") != name:
+        raise ValueError(f"{label}源图路径与校验值不一致")
+    if not isinstance(graph, dict) or any(not isinstance(n, dict) for n in graph.values()):
+        raise ValueError(f"{label}冻结工作流无效")
+    nodes = [n.get("inputs") for n in graph.values() if n.get("class_type") == "LoadImage"]
+    if len(nodes) != 1 or not isinstance(nodes[0], dict) or nodes[0].get("image") != name:
+        raise ValueError(f"{label}工作流与源图快照不一致")
+    masks = [n.get("inputs") for n in graph.values() if n.get("class_type") == "LoadImageMask"]
+    if painting:
+        mask_sha = meta.get("maskSha256")
+        if not isinstance(mask_sha, str) or not re.fullmatch(r"[a-f0-9]{64}", mask_sha):
+            raise ValueError("原画级精绘缺少遮罩校验值")
+        mask = image_input.input_name(mask_sha, hires=True)
+        if meta.get("maskInput") != mask or masks != [{"image": mask, "channel": "red"}]:
+            raise ValueError("原画级精绘遮罩与冻结工作流不一致")
+        _check_staged(mask, mask_sha, "原画级精绘遮罩")
+    elif masks:
+        raise ValueError(f"{label}不允许额外的遮罩输入")
+    _check_staged(name, digest, label)
+
+
+def _check_staged(name, digest, label):
+    try:
+        folder = Path(core.upscale_root()).resolve(strict=True) / "input"
+        path = folder / name
+        for part in (folder, path.parent, path):
+            info = part.lstat()
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise ValueError(f"{label}源图路径不能包含链接或目录联接")
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError(f"{label}源图副本不是独立的普通文件")
+        with path.open("rb") as source:
+            if not os.path.samestat(info, os.fstat(source.fileno())):
+                raise ValueError(f"{label}源图副本已被替换")
+            actual = hashlib.file_digest(source, "sha256").hexdigest()
+        after = path.lstat()
+        if (actual != digest or not os.path.samestat(info, after)
+                or (info.st_size, info.st_mtime_ns) != (after.st_size, after.st_mtime_ns)):
+            raise ValueError(f"{label}源图副本已发生变化，SHA-256 校验未通过")
+    except FileNotFoundError as exc:
+        raise ValueError(f"{label}源图副本已丢失") from exc
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"无法读取{label}源图副本，请检查 ComfyUI 的输入目录") from exc
 
 
 def _private_workflow(graph: dict) -> dict:
@@ -566,7 +725,8 @@ class Scheduler:
         if row.get("snapshot"):
             try:
                 snap = json.loads(row["snapshot"])
-                if snap.get("workflow"):
+                # 外部源图必须用原冻结图，缺图时交给预检拒绝，不能回退到文生图。
+                if snap.get("workflow") or snap.get("img2img") is not None or _is_external_hires(snap):
                     return snap
             except Exception:
                 pass
@@ -606,8 +766,11 @@ class Scheduler:
         """任务与对应尝试一次提交；迟到的轮询、取消或旧 watcher 不得改写新尝试。"""
         fields = {"status": status, "error": error, "recovery_reason": reason, "save_error": save_error}
         if img is not None:
-            fields["out_meta"] = json.dumps({"filename": img["filename"], "subfolder": img.get("subfolder") or "",
-                                             "type": img.get("type") or "output"}, ensure_ascii=False)
+            meta = {"filename": img.get("filename"), "subfolder": img.get("subfolder") or "",
+                    "type": img.get("type") or "output"}
+            if "tiles" in img:
+                meta.update(tiles=img["tiles"], tileRows=img.get("tileRows"))
+            fields["out_meta"] = json.dumps(meta, ensure_ascii=False)
         if status == "completed":
             fields["finished_at"] = core.now()
         tid, aid = row["id"], row.get("attempt_id")
@@ -627,43 +790,56 @@ class Scheduler:
         row.update(fields)
         return True
 
+    def _reject_preflight(self, row, error):
+        """保留快照供修复后手动重试；已取消或改动的任务不再写回。"""
+        limit = max(1, int(core.DB.get_settings().get("maxRetry", 2)))
+        if self._preflight_update(row, "status='failed', attempts=?, error=?, recovery_reason=NULL",
+                                  (limit, error)):
+            self.broadcast({"type": "task", "id": row["id"], "status": "failed", "error": error})
+
     def _run_task(self, row: dict, lib: list[str], nt: dict):
         tid = row["id"]
+        img2img = False
+        painting = False
         # 执行前校验模型是否真实可用（拿不到列表时放行并标记，缺失则直接失败，不浪费 GPU）
         try:
             snap0 = self._plan(row)
+            img2img = _is_img2img(snap0)
+            painting = (snap0.get("hires") or {}).get("scaleMode") == "localpaint"
             bad = []
             unknown = []
-            for kind in ("unet", "clip", "vae"):
+            # 纯图片放大不需要源图模型、CLIP、LoRA，以下方独立的节点/模型预检为准。
+            image_only = not img2img and (snap0.get("hires") or {}).get("scaleMode") in core.UPSCALE_ENGINES
+            for kind in (() if image_only else ("unet", "clip", "vae")):
                 st = core.model_status(kind, snap0.get(kind))
                 if st["status"] == "missing":
                     bad.append(f"{kind}:{snap0.get(kind)}")
                 elif st["status"] == "unknown":
                     unknown.append(kind)
-            for l in (snap0.get("loras") or []):
+            for l in (() if image_only else snap0.get("loras") or []):
                 st = core.model_status("lora", l.get("name"))
                 if st["status"] == "missing":
                     bad.append(f"lora:{l['name']}")
                 elif st["status"] == "unknown":
                     unknown.append("lora")
-            derived = snap0.get("refine") or snap0.get("inpaint") or snap0.get("hires")
+            derived = img2img or snap0.get("refine") or snap0.get("inpaint") or snap0.get("hires")
             if bad or (derived and unknown):
                 # 明确缺失时无法靠自动重试恢复。沿用派生任务的终止策略，保留种子与
                 # 快照供补齐模型后手动重试。普通任务只拿不到列表时仍按未验证执行。
                 detail = "、".join(bad) if bad else "、".join(sorted(set(unknown))) + " 模型列表不可用"
-                limit = max(1, int(core.DB.get_settings().get("maxRetry", 2)))
-                label = ("局部重绘" if snap0.get("inpaint") else "后置二采" if snap0.get("hires")
+                label = ("原画级精绘" if painting else "图生图" if img2img else "局部重绘" if snap0.get("inpaint") else "后置二采" if snap0.get("hires")
                          else "精修" if snap0.get("refine") else "模型缺失，")
                 error = f"待修复 · {label}未提交：{detail}。请补齐模型或恢复连接后重试"
-                if self._preflight_update(row, "status='failed', attempts=?, error=?, recovery_reason=NULL",
-                                          (limit, error)):
-                    self.broadcast({"type": "task", "id": tid, "status": "failed", "error": error})
+                self._reject_preflight(row, error)
                 return
             if unknown:
                 self._preflight_update(row, "recovery_reason=?",
                                        ("模型列表不可用，已按未验证执行：" + "、".join(sorted(set(unknown))),))
         except Exception:
-            pass
+            if img2img or painting:
+                label = "原画级精绘" if painting else "图生图"
+                self._reject_preflight(row, f"待修复 · {label}模型预检失败，请检查连接后重试")
+                return
         import uuid
         attempt_id = f"{tid}-a{int(row['attempts'] or 0) + 1}-{uuid.uuid4().hex[:6]}"
         try:
@@ -676,6 +852,21 @@ class Scheduler:
                 self._backoff(n)
             return
 
+        if _is_external_hires(snap):
+            try:
+                check_external_input(snap.get("workflow"), snap.get("hires"), hires=True)
+            except ValueError as exc:
+                self._reject_preflight(row, f"待修复 · {exc}。请重新粘贴原图或恢复输入副本")
+                return
+        elif img2img or _is_img2img(snap):
+            try:
+                check_img2img_input(snap.get("workflow"), snap.get("img2img"))
+                if not isinstance(snap.get("stripMetadata", False), bool):
+                    raise ValueError("图生图配方混淆开关无效")
+            except ValueError as exc:
+                self._reject_preflight(row, f"待修复 · {exc}。请恢复源图副本或重新创建任务")
+                return
+
         seed = int(snap.get("seed") or 0)
         loras = snap.get("loras") or []
         fw, fh = int(snap.get("fw") or 0), int(snap.get("fh") or 0)
@@ -685,6 +876,14 @@ class Scheduler:
                                                    int(snap.get("stage2w") or fw),
                                                    int(snap.get("stage2h") or fh),
                                                    loras, f"studio/{core.safe_name(row['name'])}")
+
+        # 预检需覆盖已冻结任务及重试，不放在上面的容错分支，以免缺模型仍发往 GPU。
+        try:
+            core.check_upscale_graph(wf)
+        except ValueError as exc:
+            error = f"待修复 · 图片放大未提交：{exc}。请补齐模型或恢复连接后重试"
+            self._reject_preflight(row, error)
+            return
 
         if snap.get("stripMetadata"):
             wf = _private_workflow(wf)  # 不改本机快照中的 SaveImage，支持重放和导出
@@ -729,10 +928,11 @@ class Scheduler:
             row.update(status="running", prompt_id=pid)
         self.broadcast({"type": "task", "id": tid, "status": "running"})
 
-        entry, reason = self._wait_for_history(pid)
+        layout = (snap.get("hires") or {}).get("tileLayout")
+        entry, reason = self._wait_for_history(pid, tiled=True) if layout else self._wait_for_history(pid)
         duration = max(0, time.time() - t0)
         secs = round(duration, 1)
-        img = self._history_image(entry)
+        img = self._history_image(entry, layout)
         with self._interrupt_done:
             self._interrupt_done.wait_for(lambda: self._interrupting != pid)
             if self.cancel_pid == pid:
@@ -762,13 +962,40 @@ class Scheduler:
         self._backoff(row["attempts"] or 0)
 
     @staticmethod
-    def _history_image(entry):
-        return next((im for node in ((entry or {}).get("outputs") or {}).values()
-                     for im in (node.get("images") or []) if im.get("filename")), None)
+    def _history_image(entry, layout=None):
+        outputs = (entry or {}).get("outputs") or {}
+        if not layout:
+            return next((im for node in outputs.values()
+                         for im in (node.get("images") or []) if im.get("filename")), None)
+        status = (entry or {}).get("status") or {}
+        if (not entry or status.get("completed") is False or status.get("status_str") not in (None, "success")
+                or any(m and m[0] in ("execution_error", "execution_interrupted")
+                       for m in status.get("messages") or [])):
+            return None  # 部分行已生成但整体执行失败，不能落成品
+        # ComfyUI 历史的键顺序是完成顺序，不保证与冻结图的行顺序相同。
+        def order(node_id):
+            key = str(node_id)
+            return (0, int(key)) if key.isdecimal() else (1, 0)
 
-    def _wait_for_history(self, pid):
+        tiles, widths = [], []
+        for key in sorted(outputs, key=order):
+            node = outputs[key]
+            images = node.get("images") if isinstance(node, dict) else None
+            if not images:
+                continue
+            if not isinstance(images, list):
+                widths.append(-1)
+                continue
+            widths.append(len(images))
+            for im in images:
+                tiles.append({"filename": im.get("filename"), "subfolder": im.get("subfolder") or "",
+                              "type": im.get("type")} if isinstance(im, dict) else {})
+        # 空清单或缺行也交给保存校验，进入 save_failed 而非自动重跑 GPU。
+        return {**(tiles[0] if tiles else {}), "tiles": tiles, "tileRows": widths}
+
+    def _wait_for_history(self, pid, *, tiled=False):
         """正常轮询与超时复核都交回完整历史；只有历史明确无图才算执行失败。"""
-        for interval, limit in ((2, core.EXEC_TIMEOUT), (3, 900)):
+        for interval, limit in ((2, core.EXEC_TIMEOUT), (3, _TILE_TIMEOUT if tiled else 900)):
             deadline = time.time() + limit
             while time.time() < deadline:
                 if self.cancel_pid == pid:
@@ -870,9 +1097,18 @@ class Scheduler:
             return False
         img = self._stored_image(row)
         pid = row.get("prompt_id")
-        if not img and row["status"] == "save_failed" and pid:
+        if row["status"] == "save_failed" and pid:
+            layout = _stored_layout(row)
+            if layout and img:
+                # 首次历史可能缺行。有效清单直接下载，只有损坏的清单重新查询原 prompt。
+                snap = json.loads(row["snapshot"])
+                try:
+                    _tile_sources(img, layout, snap.get("fw"), snap.get("fh"), snap.get("stripMetadata", False))
+                except (TypeError, ValueError, KeyError):
+                    img = None
             try:
-                img = self._history_image(core.comfy_probe(f"/history/{pid}", timeout=5).get(pid))
+                if not img:
+                    img = self._history_image(core.comfy_probe(f"/history/{pid}", timeout=5).get(pid), layout)
             except Exception:
                 return False
         return self._restore_output(row, img, manual=True) if img else False
@@ -926,6 +1162,55 @@ class Scheduler:
         return ""
 
     @staticmethod
+    def _studio_pnginfo(row, tid, att, cfg_hash, loras, seed, fw, fh, pos, neg, snap, rw, rh, text):
+        from PIL.PngImagePlugin import PngInfo
+        info = PngInfo()
+        size_mismatch = bool(fw and fh and (rw, rh) != (fw, fh))
+        from workflow_builder import sampling_stages
+        payload = {
+            "krea_studio": {
+                "version": 4,
+                "task_id": tid, "attempt_id": att, "cfg_hash": cfg_hash,
+                "seed": seed,
+                "raw_prompt": snap.get("rawPrompt") if snap.get("rawPrompt") is not None else row.get("prompt"),
+                "raw_negative": snap.get("rawNegative"),
+                "prefix": snap.get("prefix"), "suffix": snap.get("suffix"),
+                "injected_triggers": snap.get("injectedTriggers") or [],
+                "final_prompt": snap.get("finalPrompt") or pos,
+                "negative": snap.get("finalNegative") or snap.get("negative") or neg,
+                "unet": snap.get("unet"), "clip": snap.get("clip"), "vae": snap.get("vae"),
+                "clip_type": snap.get("clipType"),
+                "loras": loras,
+                "sampler": snap.get("sampler"), "scheduler": snap.get("scheduler"),
+                "steps": snap.get("steps"), "cfg": snap.get("cfg"), "denoise": snap.get("denoise"),
+                "base_size": [snap.get("bw"), snap.get("bh")],
+                "planned_size": [fw, fh], "actual_size": [rw, rh],
+                "size_mismatch": size_mismatch,
+                "up": snap.get("up"), "up_steps": snap.get("upSteps"), "up_denoise": snap.get("upDen"),
+                "up_cfg": snap.get("upCfg"), "up_sampler": snap.get("upSampler"),
+                "up_scheduler": snap.get("upScheduler"),
+                **core.upscale_metadata(snap),
+                "sampling_stages": sampling_stages(snap.get("workflow")),
+                "source_image_id": (snap.get("img2img") or {}).get("sourceImageId", snap.get("derived_from_image")),
+                **{kind: snap[kind] for kind in ("hires", "inpaint", "refine", "img2img") if snap.get(kind)},
+                "ratio": snap.get("ratio"), "meta_version": 4,
+            }
+        }
+        # 保留 ComfyUI 原始文本块（含完整工作流），只替换自己的
+        for kk, vv in text.items():
+            if kk in ("krea_studio", "krea_workflow", "prompt_positive", "prompt_negative"):
+                continue
+            try:
+                info.add_itxt(kk, str(vv))
+            except Exception:
+                pass
+        info.add_itxt("krea_studio", json.dumps(payload, ensure_ascii=False))
+        info.add_itxt("krea_workflow", json.dumps(snap.get("workflow") or {}, ensure_ascii=False))
+        info.add_itxt("prompt_positive", payload["krea_studio"]["final_prompt"] or "")
+        info.add_itxt("prompt_negative", payload["krea_studio"]["negative"] or "")
+        return info
+
+    @staticmethod
     def _write_regular_png(dst, data, row, tid, att, cfg_hash, loras, seed, fw, fh, pos, neg, snap):
         """普通模式保留 ComfyUI 工作流和 Studio 快照；仅该模式可回落至原文件。"""
         raw_tmp = dst + ".raw"
@@ -936,50 +1221,7 @@ class Scheduler:
             with Image.open(raw_tmp) as im0:
                 rw, rh = im0.size
                 text = dict(getattr(im0, "text", {}) or {})
-            from PIL.PngImagePlugin import PngInfo
-            info = PngInfo()
-            size_mismatch = bool(fw and fh and (rw, rh) != (fw, fh))
-            from workflow_builder import sampling_stages
-            payload = {
-                "krea_studio": {
-                    "version": 4,
-                    "task_id": tid, "attempt_id": att, "cfg_hash": cfg_hash,
-                    "seed": seed,
-                    "raw_prompt": snap.get("rawPrompt") if snap.get("rawPrompt") is not None else row.get("prompt"),
-                    "raw_negative": snap.get("rawNegative"),
-                    "prefix": snap.get("prefix"), "suffix": snap.get("suffix"),
-                    "injected_triggers": snap.get("injectedTriggers") or [],
-                    "final_prompt": snap.get("finalPrompt") or pos,
-                    "negative": snap.get("finalNegative") or snap.get("negative") or neg,
-                    "unet": snap.get("unet"), "clip": snap.get("clip"), "vae": snap.get("vae"),
-                    "clip_type": snap.get("clipType"),
-                    "loras": loras,
-                    "sampler": snap.get("sampler"), "scheduler": snap.get("scheduler"),
-                    "steps": snap.get("steps"), "cfg": snap.get("cfg"), "denoise": snap.get("denoise"),
-                    "base_size": [snap.get("bw"), snap.get("bh")],
-                    "planned_size": [fw, fh], "actual_size": [rw, rh],
-                    "size_mismatch": size_mismatch,
-                    "up": snap.get("up"), "up_steps": snap.get("upSteps"), "up_denoise": snap.get("upDen"),
-                    "up_cfg": snap.get("upCfg"), "up_sampler": snap.get("upSampler"),
-                    "up_scheduler": snap.get("upScheduler"),
-                    "sampling_stages": sampling_stages(snap.get("workflow")),
-                    "source_image_id": snap.get("derived_from_image"),
-                    **{kind: snap[kind] for kind in ("hires", "inpaint", "refine") if snap.get(kind)},
-                    "ratio": snap.get("ratio"), "meta_version": 4,
-                }
-            }
-            # 保留 ComfyUI 原始文本块（含完整工作流），只替换自己的
-            for kk, vv in text.items():
-                if kk in ("krea_studio", "krea_workflow", "prompt_positive", "prompt_negative"):
-                    continue
-                try:
-                    info.add_itxt(kk, str(vv))
-                except Exception:
-                    pass
-            info.add_itxt("krea_studio", json.dumps(payload, ensure_ascii=False))
-            info.add_itxt("krea_workflow", json.dumps(snap.get("workflow") or {}, ensure_ascii=False))
-            info.add_itxt("prompt_positive", payload["krea_studio"]["final_prompt"] or "")
-            info.add_itxt("prompt_negative", payload["krea_studio"]["negative"] or "")
+            info = Scheduler._studio_pnginfo(row, tid, att, cfg_hash, loras, seed, fw, fh, pos, neg, snap, rw, rh, text)
             with Image.open(raw_tmp) as im2:
                 im2.load()
                 im2.save(final_tmp, "PNG", pnginfo=info)
@@ -1008,9 +1250,17 @@ class Scheduler:
         att = attempt_id or cur.get("attempt_id") or row.get("attempt_id") or ""
         cfg_hash = cur.get("cfg_hash") or row.get("cfg_hash") or ""
         snap = effective_snapshot(snap)
+        if (snap.get("hires") or {}).get("scaleMode") == "kandinsky":
+            seed = None  # 无种子的纯图片放大，补存时也不能把占位值 0 写成真实种子。
         private = snap.get("stripMetadata", False)
         if not isinstance(private, bool) or (img.get("type") == "temp" and not private):
             raise ValueError("快照中的配方混淆开关无效，未写入原图")
+        layout = (snap.get("hires") or {}).get("tileLayout")
+        if layout:
+            import hires_tiles
+            tiles = _tile_sources(img, layout, fw, fh, private)
+        elif "tiles" in img:
+            raise ValueError("缺少分块放大计划，不能将单块保存为成品")
         # 任务名通常取自提示词前 40 个字，不能放进分享文件名。
         label = "Krea" if private else core.safe_name(row["name"])
         base = f"{int(row['idx'] or 0) + 1:03d}_{label}_{tid}"
@@ -1025,9 +1275,14 @@ class Scheduler:
             prev = None
         if prev and prev.get("path") and os.path.isfile(prev["path"]):
             try:
-                with Image.open(prev["path"]) as im:
+                opener = hires_tiles.open_large if layout else Image.open
+                with opener(prev["path"]) as im:
+                    if layout and (im.size != (fw, fh) or im.format != "PNG"):
+                        raise ValueError("已有分块成图尺寸或格式错误")
                     im.verify()
-                if private:
+                if private and layout:
+                    _verify_private_merge(prev["path"])
+                elif private:
                     with open(prev["path"], "rb") as f:
                         existing = f.read()
                     if strip_png(existing) != existing:
@@ -1043,37 +1298,48 @@ class Scheduler:
         stem = base + (f"_a{an}" if att else "")
         dst = os.path.join(outdir, stem + ".png")
         k = 1
-        while os.path.lexists(dst) and (private or not att or self._png_attempt(dst) != att):
+        while os.path.lexists(dst) and (layout or private or not att or self._png_attempt(dst) != att):
             dst = os.path.join(outdir, f"{stem}_{k}.png")
             k += 1
 
-        source = "temp" if img.get("type") == "temp" else "output"
-        q = ("/view?filename=" + urllib.parse.quote(img["filename"]) +
-             "&subfolder=" + urllib.parse.quote(img.get("subfolder", "")) + "&type=" + source)
-        try:
-            data = core.OP.open(core.COMFY + q, timeout=120).read()
-        except Exception as e:
-            print("[save]", e, flush=True)
-            return False
-
-        if private:
-            # 严格隔离：脱敏失败走 save_failed，不得写出带工作流的 .raw 或回退到原图。
-            rw, rh = save_private_png(dst, data)
-        else:
-            rw, rh = self._write_regular_png(dst, data, row, tid, att, cfg_hash, loras, seed, fw, fh, pos, neg, snap)
-
-        # ---------- 缩略图（同一对象完成转换→缩放）
         thumb_dir = os.path.join(outdir, "_thumbs")
         os.makedirs(thumb_dir, exist_ok=True)
         tpath = os.path.join(thumb_dir, os.path.basename(dst).rsplit(".", 1)[0] + ".jpg")
-        try:
-            with Image.open(dst) as im0:
-                rw, rh = im0.size
-                thumb = im0.convert("RGB")
-                thumb.thumbnail((960, 960), Image.LANCZOS)
-                thumb.save(tpath, quality=88, optimize=True)
-        except Exception as e:
-            print("[thumb]", e, flush=True)
+        if layout:
+            paint = (snap.get("hires") or {}).get("paint") or {}
+            patches = ()
+            finish = None
+            fetch_tile = lambda i: _view_image(tiles[i])
+            if snap["hires"].get("scaleMode") == "localpaint" and paint.get("cleanSchema"):
+                import paint_cleanup
+                finish = paint_cleanup.processor(layout, snap["hires"])
+            if snap["hires"].get("scaleMode") == "localpaint" and paint.get("microSchema"):
+                import paint_micro
+                patches, fetch_tile = paint_micro.prepare(layout, fetch_tile, paint, seed)
+                paint["microApplied"] = len(patches)
+            # 单块按需下载，缩略图直接由合成流抽取；不再读回完整 16K 位图。
+            info = None if private else self._studio_pnginfo(
+                row, tid, att, cfg_hash, loras, seed, fw, fh, pos, neg, snap, fw, fh,
+                {"prompt": json.dumps(snap.get("workflow") or {}, ensure_ascii=False)})
+            rw, rh = hires_tiles.merge(layout, fetch_tile, dst, pnginfo=info, thumb=tpath,
+                                       patches=patches, finish=finish)
+            if (rw, rh) != (fw, fh):
+                raise ValueError("合成图尺寸与冻结目标不符")
+        else:
+            data = _view_image(img)
+            if private:
+                # 严格隔离：脱敏失败走 save_failed，不得写出带工作流的 .raw 或回退到原图。
+                rw, rh = save_private_png(dst, data)
+            else:
+                rw, rh = self._write_regular_png(dst, data, row, tid, att, cfg_hash, loras, seed, fw, fh, pos, neg, snap)
+            try:
+                with Image.open(dst) as im0:
+                    rw, rh = im0.size
+                    thumb = im0.convert("RGB")
+                    thumb.thumbnail((960, 960), Image.LANCZOS)
+                    thumb.save(tpath, quality=88, optimize=True)
+            except Exception as e:
+                print("[thumb]", e, flush=True)
 
         # ---------- 锐化：独立变体，原图不动
         sharp_variant = ""
@@ -1081,7 +1347,7 @@ class Scheduler:
             pct = int(s.get("sharpen") if s.get("sharpen") is not None else 0)
         except Exception:
             pct = 0
-        if pct > 0:
+        if pct > 0 and not layout:
             sharp_variant = core.sharpen_image(dst, pct)
 
         meta_ok = 0 if (fw and fh and (rw, rh) != (fw, fh)) else 1
@@ -1129,6 +1395,7 @@ class Scheduler:
                     "unet": snap.get("unet"), "clip": snap.get("clip"), "vae": snap.get("vae"),
                     "sampler": snap.get("sampler"), "steps": snap.get("steps"), "cfg": snap.get("cfg"),
                     "up": snap.get("up"), "up_steps": snap.get("upSteps"), "up_denoise": snap.get("upDen"),
+                    **core.upscale_metadata(snap),
                     "sharpen": pct, "sharpen_variant": os.path.basename(sharp_variant) if sharp_variant else "",
                     "time": time.strftime("%Y-%m-%d %H:%M:%S")}, ensure_ascii=False) + "\n")
         except Exception:
@@ -1176,7 +1443,7 @@ class Scheduler:
             if pid not in history:
                 self._transition(row, "recovery_required", reason="不在队列也查不到历史")
                 continue
-            img = self._history_image(history[pid])
+            img = self._history_image(history[pid], _stored_layout(row))
             if not img:
                 self._transition(row, "failed", error="重启前执行失败")
             elif self._restore_output(row, img):
@@ -1189,16 +1456,23 @@ class Scheduler:
                         (tid, pid), one=True)
         if not row:
             return
-        deadline = time.time() + 1800
+        layout = _stored_layout(row)
+        deadline = time.time() + (_TILE_TIMEOUT if layout else 1800)
+        next_check = time.time() + 60
         while time.time() < deadline:
             time.sleep(3)
+            if layout and time.time() >= next_check:
+                if not core.DB.q("SELECT 1 FROM tasks WHERE id=? AND prompt_id=? AND status IN ('submitted','running')",
+                                 (tid, pid), one=True):
+                    return
+                next_check = time.time() + 60
             try:
                 h = core.comfy(f"/history/{pid}", timeout=8)
             except Exception:
                 continue
             if pid not in h:
                 continue
-            img = self._history_image(h[pid])
+            img = self._history_image(h[pid], layout)
             if img:
                 self._restore_output(row, img)
             else:

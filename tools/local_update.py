@@ -40,7 +40,7 @@ def safe(root: Path, name: str) -> Path:
     if not re.fullmatch(r"[A-Za-z0-9_.\-/]+", name) or any(
             part in ("", ".", "..") for part in name.split("/")):
         raise ValueError(f"文件名异常 {name!r}")
-    if not (re.fullmatch(r"[a-z_]+\.py|start_studio\.bat|requirements\.txt", name) or
+    if not (re.fullmatch(r"[a-z_]+\.py|seedvr2\.py|start_studio\.bat|requirements(?:-paint)?\.txt", name) or
             name.startswith(("web/src/", "web/package", "tests/", "tools/", "dist/"))):
         raise ValueError(f"更新范围以外的路径 {name}")
     p = root

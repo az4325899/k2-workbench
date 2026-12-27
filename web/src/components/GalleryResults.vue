@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { aiName, colorSummary } from '../upscale'
 import { computed,ref } from 'vue'
 import { report, closeReport, compareImages, shareImages, hasPairs, backToPairs } from '../sharing'
 import { useDialogFocus } from '../stores/useDialog'
@@ -20,7 +21,12 @@ const rows = computed(()=>{
   add('Seed',d=>d.image.seed)
   add('尺寸',d=>d.image.w+' × '+d.image.h)
   add('配方混淆',d=>d.stripMetadata?'开启':'关闭')
-  for (const [key,label] of Object.entries(attrs)) add(label,d=>d.params[key])
+  add('色彩保持',colorSummary)
+  for (const [key,label] of Object.entries(attrs)) add(label,d=>{
+    if(key==='upMode' && aiName(d.hires?.scaleMode))return aiName(d.hires.scaleMode)+' 放大 ×'+d.hires.scale
+    if(key==='upMode' && aiName(d.params.upMode))return '首采 + '+aiName(d.params.upMode)+' ×'+d.params.up
+    return d.params[key]
+  })
   const layers=Math.max(...details.map(d=>d.loras.length))
   for(let i=0;i<layers;i++)add('LoRA '+(i+1),d=>{
     const l=d.loras[i]; return l?l.name+' · M '+l.weight+' / C '+(l.clipWeight??0):null

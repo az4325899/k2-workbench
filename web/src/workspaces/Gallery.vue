@@ -7,7 +7,7 @@ import Seg from '../components/Seg.vue'
 import Viewer from './Viewer.vue'
 import InspectorDetail from '../inspector/InspectorDetail.vue'
 import ProjectPanel from './ProjectPanel.vue'
-import { S, say, sayAction, sayReview, copyOriginal, revealWork, openBatchTasks, openHires, loadLoraPresets } from '../stores/useApp'
+import { S, say, sayAction, sayReview, copyOriginal, revealWork, openBatchTasks, openHires, openImg2Img, loadLoraPresets } from '../stores/useApp'
 import { api, ApiError, imageFilename, type ImageFile, type ImageRow, type ReviewFolder, type ReviewMark } from '../api'
 import { useDialogFocus } from '../stores/useDialog'
 import { shareImages, inspectImages, copyPrivate, compareImages, findSimilar, samePrompt } from '../sharing'
@@ -1159,7 +1159,7 @@ function searchAll() {
 const activeFilters = computed(() => advancedCount.value + [f.q, f.unet, f.rating, f.minRating, f.fav, f.ratio, f.days, f.loraGroup].filter(Boolean).length)
 const shortName = (v: string) => (v || '').replace(/\.(safetensors|gguf|ckpt)$/i, '')
 /** 卡片角标：让精修/重绘出来的作品在网格里能一眼分辨 */
-const ORIGIN_LBL: Record<string, string> = { refine: '精修', regen: '重绘', hires: '二采', inpaint: '局部重绘' }
+const ORIGIN_LBL: Record<string, string> = { refine: '精修', regen: '重绘', hires: '二采', inpaint: '局部重绘', img2img: '图生图' }
 const sourceLabels: Record<string, string> = { ...ORIGIN_LBL, manual: '手动', tags: '标签', ai: 'AI', gallery: '画廊', matrix: '矩阵', library: '作品库' }
 const ratioOpts = computed(() => {
   const order = ['3:2', '4:3', '2:3', '3:4', '4:5', '1:1', '16:9', '9:16']
@@ -1200,7 +1200,7 @@ const ratioOpts = computed(() => {
       <button class="ghost" :aria-expanded="layoutOpen" @click="layoutOpen = !layoutOpen"><Icon n="grid" :s="14"/>布局设置</button>
       <div class="grow"></div>
       <button v-if="reviewFolder" :disabled="loading || selectingFavorites || !total"
-              title="包括尚未滚动加载的筛选结果，先预览再提交" @click="sendFiltered">筛选结果送去二采 ({{ total }})</button>
+              title="包括尚未滚动加载的筛选结果，先预览再提交" @click="sendFiltered">放大筛选结果 ({{ total }})</button>
       <span class="mono dim">已加载 {{ pageRows.length }} / {{ total }} 张</span>
       <select v-model="sort" aria-label="排序" class="sorts">
         <option value="">最新优先</option>
@@ -1293,7 +1293,7 @@ const ratioOpts = computed(() => {
       <button class="ghost tiny" :class="{ on: stats.rating === 0 }" title="清除星级" @click="bulkRate(0)">☆0</button>
       <button class="ghost tiny" :class="{ on: stats.allFavorites }" title="收藏选中" @click="bulkFav">♥</button>
       <span class="sepv"></span>
-      <button class="tiny" @click="sendSelected">送去二采</button>
+      <button class="tiny" @click="sendSelected">图片放大</button>
       <button v-if="selectedFavorites.length" class="tiny" @click="askRefine()">精修选中收藏 ({{ selectedFavorites.length }})</button>
       <button class="tiny" @click="shareImages([...sel])">无损分享副本</button>
       <button class="tiny" @click="inspectImages([...sel])">隐私检查</button>
@@ -1396,7 +1396,8 @@ const ratioOpts = computed(() => {
       <button @click="copyTaskId(ctx.im)">复制任务号</button>
       <button @click="openFile(ctx.im)">打开文件位置</button>
       <button v-if="reviewFolder" @click="openFile(ctx.im, true)">打开原图位置</button>
-      <button @click="openHires([ctx.im.id]); ctx = null">送去二采</button>
+      <button @click="openImg2Img(ctx.im.id); ctx = null">送去图生图</button>
+      <button @click="openHires([ctx.im.id]); ctx = null">图片放大</button>
       <button @click="sendRepaint(ctx.im)">送去图片重绘</button>
       <button @click="chooseSample(ctx.im)">设为 LoRA 样图…</button>
       <button @click="clearSelection(); sel.add(ctx.im.id); reuseOpen = true; ctx = null">复用配置…</button>
@@ -1578,7 +1579,8 @@ const ratioOpts = computed(() => {
             :more-error="moreError" :load-next-page="loadViewerPage" @close="closeViewer" @deleted="onViewerDeleted"
             :review-rating="rate" :review-favorite="fav">
       <template #review="{ image, mark }">
-        <button class="ghost" @click="openHires([image.id])">送去二采</button>
+        <button class="ghost" @click="openImg2Img(image.id)">送去图生图</button>
+        <button class="ghost" @click="openHires([image.id])">图片放大</button>
         <button class="ghost reuse-current" :disabled="reuseBusy || !S.batch" :title="`将作品 #${image.id} 的提示词和参数应用到当前生成批次`" @click="reuse(['prompt','loras','params'], 'none', image.id)">复用此图</button>
         <div class="viewer-review" role="group" aria-label="收藏与评分">
           <button type="button" class="ghost" :class="{ marked: image.fav }" :disabled="updating.has(image.id)"

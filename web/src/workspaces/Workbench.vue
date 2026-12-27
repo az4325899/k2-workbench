@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { aiModel, seedColors } from '../upscale'
 // 创作工作台：左侧只做创作输入，中央只看图，右侧是唯一参数与生成入口。
 // 单击图片只选中预览，任何复用都必须从画布下方的显式按钮发起。
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
@@ -121,6 +122,7 @@ async function snapshotOf(im: ImageRow) {
   // 按作品读取已核对工作流的快照。旧二采记录的任务摘要可能仍是源图参数。
   const { snapshot: raw } = await api.imageSnapshot(im.id)
   const snap = raw ? JSON.parse(raw) : null
+  if (aiModel(snap?.hires?.scaleMode)) throw new Error('这张图片仅作 AI 放大，请从源作品复用生成参数')
   if (!snap?.unet || !snap.sampler || !snap.steps || !Array.isArray(snap.loras)) {
     throw new Error('这张作品没有完整的生成快照，无法按原参数出图')
   }
@@ -151,9 +153,15 @@ async function applyParams(batch: number, snap: any, isCurrent: () => boolean) {
     // 目标批次若还挂着导入组预设或续采样源图，会覆盖掉刚写入的固定 LoRA/尺寸
     importLoraPresetId: 0, importLoraPresetName: '',
     initImage: '', srcW: 0, srcH: 0,
+    ...(snap.img2img ? { denoise: 1 } : {}),
     upCfg: snap.upCfg ?? snap.cfg, upSampler: snap.upSampler ?? snap.sampler,
     upScheduler: snap.upScheduler ?? snap.scheduler,
   })
+  if (snap.upMode === 'seedvr2') Object.assign(patch, seedColors({ ...snap.seedvr2, ...snap }, 'none'))
+  if (aiModel(snap.upMode)) {
+    // 放大模型的固定参数不能写回旧二段参数，否则切回潜空间模式将无法生成。
+    for (const key of ['upSteps', 'upCfg', 'upDen', 'upSampler', 'upScheduler']) delete patch[key]
+  }
   await api.batchOverrides(batch, patch)
   if (!isCurrent()) return
   S.scope = 'batch'

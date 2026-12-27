@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { aiName } from '../upscale'
 // 单变量与双轴实验共用预览、任务和结果网格。
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import Icon from '../components/Icon.vue'
@@ -29,9 +30,11 @@ const fromImage = computed(() => single.value && !!imageId.value)
 const sourceLoras = computed(() => source.value?.loras?.map(item => item.name) || [])
 const loraNames = computed(() => fromImage.value ? sourceLoras.value : [...new Set([...sourceLoras.value, ...S.lib])])
 const toggleAxis = { k: 'loraToggle', t: 'LoRA 开关' }
+const batchAxes = computed(() => aiName((S.scopeData?.effective || S.settings).upMode)
+  ? AXES.filter(axis => axis.k !== 'upDen') : AXES)
 const xOptions = computed(() => {
-  if (!fromImage.value) return AXES
-  const canUpscale = source.value?.upMode !== 'direct' && Number(source.value?.up) > 1
+  if (!fromImage.value) return batchAxes.value
+  const canUpscale = source.value?.upMode === 'latent' && Number(source.value?.up) > 1
   return [...AXES, toggleAxis].filter(a => (a.k !== 'upDen' || canUpscale)
     && (!a.k.startsWith('lora') || sourceLoras.value.length))
 })
@@ -79,6 +82,7 @@ const negativeSummary = computed(() => {
   const b = preview.value.base
   const stage = (cfg: number) => Number(cfg) > 1.01 ? '使用反向' : '不使用反向'
   const main = variableKeys.value.has('cfg') ? 'CFG > 1.01 时使用反向' : stage(b.cfg)
+  if (aiName(b.upMode)) return '主采' + main + ' · ' + aiName(b.upMode) + ' 不使用反向'
   return '主采' + main + (b.upMode !== 'direct' && b.up > 1 ? ' · 二采' + stage(b.upCfg) : '')
 })
 const fixedSummary = computed(() => {
@@ -88,7 +92,8 @@ const fixedSummary = computed(() => {
     ['unet', '底模', String(base.unet || '未配置').split(/[\\/]/).pop()],
     ['cfg', 'CFG', base.cfg], ['steps', 'Steps', base.steps],
     ['sampler', '采样器', base.sampler], ['scheduler', '调度器', base.scheduler],
-    ['upDen', '二段 denoise', base.upMode === 'direct' ? '直出' : base.upDen],
+    aiName(base.upMode) ? ['upMode', '放大方式', aiName(base.upMode)] :
+      ['upDen', '二段 denoise', base.upMode === 'direct' ? '直出' : base.upDen],
     ['ratio', '输出尺寸', baseSize.join(' × ')],
   ]
   return fields.filter(([key, , value]) => !variableKeys.value.has(key) && value != null)
@@ -473,7 +478,7 @@ function refreshMatrix() {
       <div v-if="!single" class="col">
         <label class="lbl" for="axis-y">Y 轴变量</label>
         <select id="axis-y" :value="axisY.key" @change="changeAxis(($event.target as HTMLSelectElement).value, 'y')">
-          <option v-for="a in AXES" :key="a.k" :value="a.k">{{ a.t }}</option>
+          <option v-for="a in batchAxes" :key="a.k" :value="a.k">{{ a.t }}</option>
         </select>
         <input v-model="axisY.values" placeholder="取值，逗号分隔" />
         <select v-if="axisY.key === 'loraWeight'" v-model="axisY.lora">

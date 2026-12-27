@@ -15,6 +15,7 @@ const QueueWorkspace = defineAsyncComponent(() => import('./workspaces/QueueWork
 import SettingsPanel from './components/SettingsPanel.vue'
 const MatrixWorkspace = defineAsyncComponent(() => import('./workspaces/MatrixWorkspace.vue'))
 const RepaintWorkspace = defineAsyncComponent(() => import('./workspaces/RepaintWorkspace.vue'))
+const Img2ImgWorkspace = defineAsyncComponent(() => import('./workspaces/Img2ImgWorkspace.vue'))
 const HiresWorkspace = defineAsyncComponent(() => import('./workspaces/HiresWorkspace.vue'))
 import CommandPalette from './components/CommandPalette.vue'
 import Shortcuts from './components/Shortcuts.vue'
@@ -31,7 +32,10 @@ const inspMode = computed({
   get: () => (S.detailId ? S.inspMode : 'config'),
   set: v => { S.inspMode = (v === 'detail' && !S.detailId ? 'config' : v) as 'config' | 'detail' },
 })
-watch(() => S.ws, v => localStorage.setItem('ks_lastWs', v))
+watch(() => S.ws, v => {
+  localStorage.setItem('ks_lastWs', v)
+  if (v !== 'img2img') S.img2imgTarget = 0
+})
 watch(() => S.batch, v => { if (v) localStorage.setItem('ks_batch', String(v)) })
 
 let timer: number | undefined
@@ -94,6 +98,8 @@ async function onDrop(e: DragEvent) {
   const f = e.dataTransfer?.files?.[0]
   if (!f) return
   e.preventDefault()
+  // 源图仅用作像素输入，不触发全局 PNG 参数导入。
+  if (S.ws === 'img2img' || S.ws === 'hires') return
   if (!f.name.toLowerCase().endsWith('.png')) return say('只支持拖入 PNG')
   try {
     // 四种来源统一由后端解析：studio / A1111 / ComfyUI / NovelAI
@@ -159,6 +165,7 @@ function startDrag(e: PointerEvent) {
     </main>
     <Workbench v-else-if="S.ws === 'work'" />
     <Gallery v-else-if="S.ws === 'gallery'" />
+    <Img2ImgWorkspace v-else-if="S.ws === 'img2img'" />
     <HiresWorkspace v-else-if="S.ws === 'hires'" />
     <RepaintWorkspace v-else-if="S.ws === 'repaint'" />
     <LibraryWorkspace v-else-if="S.ws === 'library'" />
@@ -198,7 +205,7 @@ function startDrag(e: PointerEvent) {
   grid-template-columns:calc(var(--nav-w,152px) * var(--ui-scale)) minmax(0,1fr)
     calc(var(--right-w,360px) * var(--ui-scale));
   grid-template-rows:var(--top-h,46px) minmax(0,1fr) var(--status-h,34px)}
-.shell.lora,.shell.queue,.shell.matrix,.shell.gallery,.shell.library,.shell.repaint,.shell.hires{grid-template-columns:calc(var(--nav-w,152px) * var(--ui-scale)) minmax(0,1fr)}
+.shell.lora,.shell.queue,.shell.matrix,.shell.gallery,.shell.library,.shell.repaint,.shell.hires,.shell.img2img{grid-template-columns:calc(var(--nav-w,152px) * var(--ui-scale)) minmax(0,1fr)}
 .shell.queue.task-inspector{grid-template-columns:calc(var(--nav-w,152px) * var(--ui-scale)) minmax(0,1fr)
     min(calc(360px * var(--ui-scale)),32vw)}
 .shell.zen{grid-template-columns:calc(var(--nav-w,152px) * var(--ui-scale)) minmax(0,1fr)}
@@ -213,7 +220,7 @@ function startDrag(e: PointerEvent) {
   box-shadow:0 16px 40px #000c;font-size:var(--fs-12);color:var(--text-primary);animation:tin .16s var(--ease)}
 @keyframes tin{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
 .shell.work .toast{right:calc(var(--right-w) * var(--ui-scale) + 14px);bottom:calc(var(--status-h) + 78px);max-width:min(430px,36vw)}
-.shell.repaint .toast{right:calc(clamp(286px,21vw,330px) + 14px);bottom:calc(var(--status-h,34px) + 14px);max-width:min(440px,38vw)}
+.shell.repaint .toast,.shell.img2img .toast{right:calc(clamp(286px,21vw,330px) + 14px);bottom:calc(var(--status-h,34px) + 14px);max-width:min(440px,38vw)}
 .shell .toast.with-import{top:8px;right:16px;bottom:auto}
 @media(max-height:760px){.shell.work .toast:not(.with-import){bottom:calc(var(--status-h) + 8px)}}
 .toast .tmsg{min-width:0;overflow-wrap:anywhere;max-height:6em;overflow:auto}

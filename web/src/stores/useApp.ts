@@ -3,8 +3,8 @@ import { api, ApiError, type Batch, type BatchGroup, type ImageRow, type LoraPre
 import { expectPrompt, P } from './useProgress'
 
 const LAST_WS = localStorage.getItem('ks_lastWs')
-const WS_LIST = ['work', 'gallery', 'hires', 'repaint', 'lora', 'library', 'matrix', 'queue']
-export type Ws = 'work' | 'gallery' | 'hires' | 'repaint' | 'lora' | 'library' | 'matrix' | 'queue'
+const WS_LIST = ['work', 'gallery', 'img2img', 'hires', 'repaint', 'lora', 'library', 'matrix', 'queue']
+export type Ws = 'work' | 'gallery' | 'img2img' | 'hires' | 'repaint' | 'lora' | 'library' | 'matrix' | 'queue'
 export const S = reactive({
   ready: false,
   bootError: '',
@@ -59,6 +59,8 @@ export const S = reactive({
   // 从作品画廊右键「送去图片重绘」交给图片重绘工作区选中的作品
   repaintTarget: null as { id: number } | null,
   hiresTarget: null as { ids: number[] } | null,
+  img2imgTarget: 0,
+  img2imgBusy: false,
   viewScope: 'batch' as 'batch' | 'all' | 'fav',
   caps: { samplers: [] as string[], schedulers: [] as string[], samplers_advanced: [] as string[],
           schedulers_advanced: [] as string[], stale: true, fetched_at: 0 },
@@ -67,6 +69,13 @@ export const S = reactive({
   selTasks: new Set<number>(),
   scopeData: null as ScopeView | null,
 })
+
+/** 仅传图片编号，来源没有工作流快照也可作为图生图输入。 */
+export function openImg2Img(id: number) {
+  if (!Number.isSafeInteger(id) || id <= 0) return say('请先选择作品')
+  S.img2imgTarget = id
+  S.ws = 'img2img'
+}
 
 /** 仅交给二采页预览，用户明确提交后才新增任务。 */
 export function openHires(ids: number[]) {

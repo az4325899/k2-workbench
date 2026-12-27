@@ -29,6 +29,10 @@ WIDGETS = {
     "CLIPTextEncode": ("text",), "TextEncodeQwenImage21": ("text",),
     "TextEncodeQwenImage21GH": ("text",), "TextEncodeQwenImageEditPlus": ("prompt",),
     "ImageScaleBy": ("upscale_method", "scale_by"), "LatentUpscaleBy": ("upscale_method", "scale_by"),
+    "ImageScale": ("upscale_method", "width", "height", "crop"),
+    "SeedVR2PostProcessing": ("color_correction_method",),
+    "ImageBlend": ("blend_factor", "blend_mode"),
+    "KandinskyImageSRUpscale": ("scale", "creativity"),
     "LatentUpscale": ("upscale_method", "width", "height", "crop"),
 }
 
@@ -152,6 +156,65 @@ def _find(nodes, cls):
     return [(k, v) for k, v in nodes.items() if v.get("class_type") == cls and v.get("mode", 0) not in (2, 4)]
 
 
+def _linked_node(nodes, node, field):
+    link = _link(node.get("inputs", {}).get(field))
+    src = nodes.get(link[0], {}) if link else {}
+    return src if src.get("mode", 0) not in (2, 4) else {}
+
+
+def _seedvr_color(nodes, sampler=None):
+    """只沿实际保存的分支反查校色，不能把混合节点的未校色输入当成最终结果。"""
+    for _, save in _find(nodes, "SaveImage") or _find(nodes, "PreviewImage"):
+        post = _linked_node(nodes, save, "images")
+        strength = 100
+        if post.get("class_type") == "ImageBlend":
+            blend = post["inputs"]
+            factor = blend.get("blend_factor")
+            if (blend.get("blend_mode") != "normal" or type(factor) not in (int, float)
+                    or not 0 <= factor <= 1):
+                continue
+            raw = _linked_node(nodes, post, "image1")
+            post = _linked_node(nodes, post, "image2")
+            if (raw.get("class_type") != "SeedVR2PostProcessing"
+                    or raw["inputs"].get("color_correction_method") != "none"
+                    or any(raw["inputs"].get(k) != post.get("inputs", {}).get(k)
+                           for k in ("images", "original_resized_images"))):
+                continue
+            strength = round(factor * 100)
+        if post.get("class_type") != "SeedVR2PostProcessing":
+            continue
+        decoded = _linked_node(nodes, post, "images")
+        if sampler is not None and _linked_node(nodes, decoded, "samples") is not sampler:
+            continue
+        color = post["inputs"].get("color_correction_method")
+        if color in ("wavelet", "lab", "adain", "none"):
+            return {"seedvrColor": color, "seedvrStrength": strength}
+    return {}
+
+
+def seedvr_settings(wf: dict) -> dict:
+    """读取主图或独立放大图的校色设置；旧版仅有 none 节点，不套用新版默认值。"""
+    return _seedvr_color(_norm(wf))
+
+
+def _restore_targets(nodes, seedvr, base):
+    """跟踪同一首采分支，区分 SeedVR2 的预缩放和 Kandinsky 的最终输出尺寸。"""
+    for sampler in seedvr.values():
+        encoded = _linked_node(nodes, sampler, "latent_image")
+        prep = _linked_node(nodes, encoded, "pixels")
+        scale = _linked_node(nodes, prep, "resized_images")
+        decoded = _linked_node(nodes, scale, "image")
+        if scale.get("class_type") == "ImageScale" and _linked_node(nodes, decoded, "samples") is base:
+            yield "seedvr2", scale["inputs"], _seedvr_color(nodes, sampler)
+    for _, scale in _find(nodes, "ImageScale"):
+        sr = _linked_node(nodes, scale, "image")
+        if sr.get("class_type") != "KandinskyImageSRUpscale":
+            continue
+        decoded = _linked_node(nodes, sr, "image")
+        if _linked_node(nodes, decoded, "samples") is base:
+            yield "kandinsky", scale["inputs"], {}
+
+
 def parse_workflow(wf: dict, known: dict | None = None) -> dict:
     """返回 {params, loras, stage2, unsupported, warnings, prompt, seed}。"""
     known = known or {}
@@ -160,7 +223,13 @@ def parse_workflow(wf: dict, known: dict | None = None) -> dict:
 
     samplers = _find(nodes, "KSampler")
     advanced = _find(nodes, "KSamplerAdvanced")
+    seedvr = {sid: node for sid, node in samplers + advanced
+              if _linked_node(nodes, node, "negative").get("class_type") == "SeedVR2Conditioning"}
+    samplers = [(sid, n) for sid, n in samplers if sid not in seedvr]
+    advanced = [(sid, n) for sid, n in advanced if sid not in seedvr]
     supported = set(WIDGETS) | {"ConditioningZeroOut", "VAEDecode", "SaveImage", "PreviewImage",
+                               "LoadKandinskyImageSR",
+                               "SeedVR2Conditioning", "SeedVR2Preprocess", "SeedVR2PostProcessing", "VAEEncodeTiled",
                                "VAEDecodeTiled", "ModelSamplingAuraFlow", "Note", "MarkdownNote"}
     unsupported_nodes = sorted({v["class_type"] for v in nodes.values()
                                 if isinstance(v.get("class_type"), str) and v["class_type"] not in supported})
@@ -168,6 +237,10 @@ def parse_workflow(wf: dict, known: dict | None = None) -> dict:
         warnings.append("存在未识别的节点：" + "、".join(unsupported_nodes[:8]))
 
     if not samplers and not advanced:
+        if seedvr:
+            raise ValueError("这是独立的 SeedVR2 放大工作流，没有可导入的首采模型，请从画廊使用二采放大")
+        if _find(nodes, "KandinskyImageSRUpscale"):
+            raise ValueError("这是独立的 Kandinsky 放大工作流，没有可导入的首采模型，请从画廊使用二采放大")
         raise ValueError("工作流里没有 KSampler / KSamplerAdvanced")
 
     # 基础阶段：谁吃 EmptyLatentImage 就是第一阶段；否则取普通 KSampler
@@ -214,7 +287,15 @@ def parse_workflow(wf: dict, known: dict | None = None) -> dict:
         params["clip"] = clips[0][1]["inputs"].get("clip_name") or clips[0][1]["inputs"].get("clip_name1")
         params["clipType"] = clips[0][1]["inputs"].get("type") or params.get("clipType")
     vas = _find(nodes, "VAELoader")
-    if vas:
+    if seedvr:
+        # 两套 VAE 同时存在；导入时不能把放大模型的 VAE 当作首采 VAE。
+        for decoder in _find(nodes, "VAEDecode") + _find(nodes, "VAEDecodeTiled"):
+            if _linked_node(nodes, decoder[1], "samples") is base:
+                vae = _linked_node(nodes, decoder[1], "vae")
+                if vae.get("class_type") == "VAELoader":
+                    params["vae"] = vae["inputs"].get("vae_name")
+                    break
+    elif vas:
         params["vae"] = vas[0][1]["inputs"].get("vae_name")
 
     # 尺寸
@@ -289,6 +370,18 @@ def parse_workflow(wf: dict, known: dict | None = None) -> dict:
             except Exception:
                 pass
             break
+
+    for engine, scale, settings in _restore_targets(nodes, seedvr, base):
+        dims = (params.get("bw"), params.get("bh"), scale.get("width"), scale.get("height"))
+        if not all(type(n) is int and n > 0 for n in dims):
+            unsupported.append("图片放大目标尺寸")
+            break
+        bw, bh, fw, fh = dims
+        params.update(upMode=engine, up=round(max(fw / bw, fh / bh), 4),
+                      outW=fw, outH=fh, upscaleMethod=scale.get("upscale_method"))
+        params.update(settings)
+        stage2 = {"upMode": engine}  # 不能覆盖旧的 latent 重绘参数。
+        break
 
     # 兼容性检查
     miss = []

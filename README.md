@@ -1,4 +1,4 @@
-# Studio
+# Krea Studio
 
 **krea2工作台** · 本地 AI 图像批量生产工作台
 作者：41best
@@ -12,6 +12,80 @@
 > Windows 优先。Linux/macOS 可跑后端与前端，但「打开目录」和 ComfyUI 启动器依赖 Windows 行为。
 
 ---
+
+## v2.12.0 · 图生图、AI 放大与本地精绘
+
+**[下载 Windows 发行包（新装 / 从 v2.11.0 升级）](https://github.com/az4325899/k2-workbench/releases/download/v2.12.0/k2-workbench-2.12.0.zip)** · [更新说明](https://github.com/az4325899/k2-workbench/releases/tag/v2.12.0) · [安装与回退教程](tools/UPDATE.zh.txt) · [版本差异](https://github.com/az4325899/k2-workbench/compare/v2.11.0...v2.12.0)
+
+选 **`k2-workbench-2.12.0.zip`**，不是 GitHub 自动生成的 Source code。ZIP 含前端成品，不需要 Node.js；不内置 Python、ComfyUI、模型权重或个人数据。
+
+| 想做什么 | 在哪操作 | 需要什么 |
+| --- | --- | --- |
+| 以参考图改画风、构图或服装 | 图生图 → 选择 LoRA | 目标批次的主模型、CLIP、VAE |
+| 保持构图，放大已有图片 | 图片放大 → SeedVR2 或 Kandinsky | 对应的 ComfyUI 节点和放大权重，不必同时装两套 |
+| 对人物五官、发丝、衣料重新刻画 | 图片放大 → 原画级精绘 · 纯本地 | Krea 2、Kandinsky、校色节点、本地识别依赖和分区模型 |
+| 出图后自动放大 | 创作工作台 → 尺寸 → AI 放大 | 首采配置和所选纯超分模型 |
+
+### Windows 新装
+
+1. 准备 **Python 3.11+**（本版用 3.13 测试）和一套可用的 [ComfyUI](https://docs.comfy.org/installation/comfyui_portable_windows)。先启动 ComfyUI，默认地址为 `http://127.0.0.1:8188`。工作台和 ComfyUI 可以使用不同的 Python 环境。
+2. 解压 ZIP，进入含 `app.py` 的 **`k2-workbench`** 子目录，在资源管理器地址栏输入 `cmd` 回车，执行：
+
+   ```bat
+   python -m venv .venv
+   call .venv\Scripts\activate.bat
+   python -m pip install -r requirements.txt
+   start_studio.bat
+   ```
+
+3. 打开 `http://127.0.0.1:8788`。在「系统设置 → ComfyUI」填写含 `main.py` 和 `models` 的目录，不要选 `models` 本身。保存后关闭工作台后端，在同一目录用 `.venv\Scripts\python.exe -B launcher.py` 重新启动。以后也可用这条命令启动。使用非默认端口时，启动前在同一个 CMD 设置 `COMFY_URL`。
+4. 建立目标批次，检查模型与输出目录。只放大已有图片可跳过主模型配置，按下方「超分模型安装」补齐所选模型。**只有使用原画级精绘时**，才需要另装 `requirements-paint.txt`。
+
+### 从 v2.11.0 更新
+
+1. **解压到另一个文件夹，不覆盖旧目录**。等待生成、保存和下载结束，停止派发并关闭工作台后端。仅关闭网页不够。
+2. 用旧工作台的 Python 环境补齐 `k2-workbench\requirements.txt` 中的依赖。将旧版含 `app.py` 的目录依次拖到新包根目录的 `Check.bat` 和 `Update.bat`，核对路径后输入 `Y`。自定义 Python、数据库或端口的用户，请按[教程](tools/UPDATE.zh.txt)在同一个 CMD 设置变量再执行。
+3. 从**原安装目录**按原方式启动，按 `Ctrl+F5` 刷新，核对版本、作品和队列。保留同级 `.k2-backups`，回退时关闭后端并使用 `Rollback.bat`，只还原程序，不覆盖数据库和新作品。
+4. 这个增量更新器以 v2.11.0 为基线。仍在 v2.10.0 的用户先用 [v2.11.0 发行包](https://github.com/az4325899/k2-workbench/releases/tag/v2.11.0) 升级；出现源码冲突请先核对差异。
+
+### 图生图
+
+选择左侧「图生图」，拖入、粘贴或选择本地静态图片，也可以在画廊右键「送去图生图」。只使用图像像素，不执行上传文件内的工作流。填写正向提示词，选择目标批次、重绘强度、输出长边和张数，点击「仅加入队列」或「生成」。从 0.40 开始，想保留构图就调低，想让画面变化更明显就调高。固定种子允许 0，多张依次递增；随机种子不重复。
+
+- 支持 PNG、JPEG、WebP，单图不超过 24 MiB、3200 万像素，短边至少 64、长边最多 8192。输出按原比例近似对齐至 16 的倍数，长边最多 2048。透明区域按白底处理。
+- **选择 LoRA**：默认跟随目标批次。点击右侧「选择 LoRA」可改为「本次不使用」、载入已保存的 LoRA 组或按名称自选多项，调整挂载顺序、模型权重和 CLIP 权重后点击「应用到本次」。不改写预设和批次，切回「跟随批次」可恢复继承。缺失或禁用的 LoRA 会提示，不能静默跳过。
+- 沿用目标批次的基础模型、采样参数、提示词前后缀和配方混淆设置。使用整图 VAE 编码和单次采样，不执行额外放大，不更改原图或批次参数。反向词仅在开启反向且 CFG 大于 1.01 时生效。局部修改仍可使用「图片重绘」。
+- 为了重试及再生成，工作台在本机 ComfyUI 的 `input/studio_img2img/` 保留一份无原始元数据的 PNG 副本，按内容去重。删除或更改该副本会使关联任务无法重放。
+
+### 图片放大
+
+在「创作工作台 → 尺寸 → AI 放大」选择模型。首采沿用本批次的模型与 LoRA，解码后由放大模型完成第二阶段，不再叠加原模型重绘。直出和旧二段重绘仍可选。已冻结的历史任务不改写。
+
+左侧「源图批次」可跨批次浏览或选「全部批次」，右侧「目标批次」决定新作品放在哪。外部静态 PNG、JPEG、WebP 支持点选、拖入和 Ctrl+V，单张放大源图最多 256 MiB。图生图的 24 MiB 上限与此不同。
+
+画廊右键或勾选作品后选择「图片放大」，也可直接拖入、粘贴或选择外部图片。SeedVR2 和 Kandinsky 只需源图像素。按倍率放大或指定长边 4096、8192 像素，保持比例并对齐偶数。图片放大面板的 AI 模式默认不超过 8K，倍率、外部图和批量提交同样受限。只有主动勾选「允许本次超过 8K」才可选 15360（16K UHD）和 16384，切换原图、模型或成功提交后恢复上限。大图需逐块运行模型，耗时主要在推理。结果另存，原件不覆盖。
+
+### 原画级精绘 · 纯本地
+
+1. 使用本机 ComfyUI（例如 `http://127.0.0.1:8188`）。在工作台 Python 环境执行 `python -m pip install -r requirements-paint.txt`，然后重启工作台。配置 Krea 2 主模型、CLIP、VAE，以及下文的 Kandinsky Flash。需要 ComfyUI 的 `SeedVR2PostProcessing` 小波校色节点，不需要另外下载 SeedVR2 权重。
+2. 在「图片放大 → 放大模型」选择「原画级精绘 · 纯本地」。首次缺少模型时，用面板按钮分别补齐 Kandinsky 和本地区域识别模型。后者来自 Google 的 [Image Segmenter](https://developers.google.com/edge/mediapipe/solutions/vision/image_segmenter) 和 [Face Landmarker](https://developers.google.com/edge/mediapipe/solutions/vision/face_landmarker)，校验后安装至 `ComfyUI/models/detection/k2/`。全部就绪后，识别、重绘、合成和超分均可在断网状态下完成。
+3. 选长边不超过 8192 的原图。默认逐图沿用 Krea 2 作品实际挂载的 LoRA 和顺序；外部图片不读取内嵌工作流，使用目标批次模型，默认不挂 LoRA。也可改用目标批次的固定挂载，或禁用全部 LoRA。不会修改原图和工作台的挂载。
+4. 勾选面部、双眼、发丝或衣料。默认强度 32%、小波校色 90%，保护虚化区域。未识别到人物时尝试精绘清晰场景；若只想重画场景，取消所有人物区域并关闭保护。模型会合成新细节而非提取隐含像素，强度越高越可能改变五官。先试一张，再决定是否批量。
+
+5. **虹膜微距**：开启双眼并将输出设为 4096 px 或更大，控制成品原尺寸下的虹膜纹理强度（默认 78%，设为 0 关闭）。根据本机识别的眼睛位置，在最终分块上重新定位瞳孔和虹膜，沿原有颜色、受光与方向合成细纤维，避开眼睑、瞳孔和高光。这是对缺失纹理的推测性绘制，不是从低清图找回真实虹膜。双眼过小、闭眼或没有可靠边界时不处理。在画廊详情可查看实际处理数量、分区提示词及采样设置。查看差异请把成品放到 100%。
+
+6. **面部净化**：新建分块精绘任务时，勾选「面部」且检测到可信面部皮肤才会自动启用。合成时只抑制平缓区域的散乱颗粒，保护眉眼、口鼻、强边缘和细线，最后再应用虹膜微距。不会给整张图磨皮，不会重写旧任务、原图或普通超分结果。
+
+### 超分模型安装
+
+在「图片放大」选择目标模型。**先让 ComfyUI 识别对应节点，再在工作台补齐权重**。SeedVR2 用原生节点；Kandinsky 需在 ComfyUI Manager 搜索 [Kandinsky ImageSR 2.0（kandinsky-imagesr）](https://registry.comfy.org/nodes/kandinsky-imagesr) 安装，完成后重启 ComfyUI。该节点需要 CUDA GPU。原画级精绘同时检查 Kandinsky 和本地区域识别两组文件；不需要再装 3B INT8 权重。
+
+**一键下载并安装**：发行包不含模型。先在设置里选好本机 ComfyUI 目录，选择放大模型后，如果缺文件，可展开「官方模型文件」查看原始链接和剩余大小。点击一次即从 Hugging Face 的 Comfy-Org / kandinskylab 官方仓库下载到对应目录，校验文件长度和 SHA-256 后安装。已有文件不覆盖，取消或中断后可重试续传。安装完成自动重新检测；不弹出安装按钮时，请先检查目录、节点或 ComfyUI 连接。不会自动安装插件、执行第三方脚本或重启 ComfyUI。可选的手动安装方式如下：
+
+- **SeedVR2 3B INT8**：需要 ComfyUI 的原生 SeedVR2 节点。将 [3B INT8](https://huggingface.co/Comfy-Org/SeedVR2/tree/main/diffusion_models) 中的 `seedvr2_3b_int8_convrot.safetensors` 放在 `models/diffusion_models`，将 [通用 VAE](https://huggingface.co/Comfy-Org/SeedVR2/tree/main/vae) 中的 `seedvr2_ema_vae_fp16.safetensors` 放在 `models/vae`。单步采样，VAE 分块，按目标大小处理。
+- **Kandinsky ImageSR 2.0 Flash**：安装[官方 ComfyUI 节点](https://github.com/kandinskylab/kandinsky-image-sr/tree/main/comfyui) 并重启 ComfyUI。用 [Flash 基础包](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-Flash/tree/main) 中的 `model_index.json`、`transformer/config.json`、`vae/config.json` 和 `vae/diffusion_pytorch_model.safetensors`，保持相对路径；再放入 [Flash Q8 权重](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-Flash-GGUF/tree/main) 的 `Kandinsky-ImageSR-2.0-Flash-Q8_0.gguf`。上述文件都相对于 `ComfyUI/models/kandinsky_sr/Flash-Q8/`。请从 ComfyUI 根目录启动后端。原生 2× 或 4×，细节强度 4，再对齐到所选尺寸。
+
+SeedVR2 默认使用「小波校色」和 100% 色彩保持强度。调到 0% 或选择「模型原色」关闭校色；中间强度混合同一次超分的校色前后结果，不重复采样。工作台检查所选模型和节点，未就绪时可以重新检测，不自动改用其他模型。
 
 ## v2.11.0 · 无损分享、配方分析与批量选片
 
@@ -197,7 +271,7 @@ v2.6.1–v2.6.0 的「图片重绘」：源图列表只列当前批次最近 50 
 
 两种安装方式都需要 Python 3.11+（已验证 3.13）、正在运行的 ComfyUI，以及可用的底模、CLIP 和 VAE。默认配置指向 Krea 2 Turbo 系列，可在生成配置中更换。
 
-- **发行 ZIP 新装**：已包含 `dist/`，无需构建前端。进入解压后的 `k2-workbench/` 子目录，运行 `python -m pip install -r requirements.txt`，配置 ComfyUI 路径并运行 `start_studio.bat`。已有图库请按上面的「本地升级和回退」操作。
+- **发行 ZIP 新装或更新**：见本页顶部 v2.12.0 的 Windows 步骤和[包内教程](tools/UPDATE.zh.txt)。仅从源码安装才需要下面的前端构建。
 - **源码安装**按下方命令构建前端。Vite 8 需要 Node 20.19+ 或 22.12+（已验证 22.23）。
 
 ```bash
@@ -292,7 +366,7 @@ dist/                  前端构建产物（发行 ZIP 包含）
 python -m pytest tests -q
 ```
 
-`tests/e2e/` 下的脚本需要 Node、Playwright 与运行中的服务。
+要覆盖本地精绘的数值测试，请先安装 `requirements-paint.txt`。浏览器回归 `tests/e2e/gallery_review.cjs` 和 `tests/e2e/features_211.cjs` 需要 Node、Playwright 和 Chromium，使用隔离的模拟数据，不需要连接实际图库。
 前端构建另需 `cd web && npm run build`（含 `vue-tsc` 类型检查）。
 
 ---

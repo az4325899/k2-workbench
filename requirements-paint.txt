@@ -1,0 +1,3 @@
+# Optional, only for 原画级精绘. Install in the Studio Python environment.
+numpy>=1.24
+mediapipe>=0.10.18

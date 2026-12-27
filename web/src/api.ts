@@ -1,3 +1,5 @@
+import type { SeedColor, HiresModel, PaintSettings } from './upscale'
+
 // 统一 API 客户端：所有请求走同源（Python 托管时自带，开发时由 vite proxy 转发）
 export type Batch = { id: number; name: string; project_id?: number; created_at?: number; n_tasks: number; n_done: number; n_images?: number; archived?: number }
 export type BatchGroup = { id: number; name: string; parent_id?: number; label?: string }
@@ -23,14 +25,14 @@ export type Task = {
 }
 export type ImageSummary = {
   unet?: string; steps?: number; cfg?: number; sampler?: string; scheduler?: string
-  upMode?: string; up?: number; loras?: number; operation?: 'hires' | 'inpaint' | 'refine'
+  upMode?: string; up?: number; loras?: number; scaleMode?: string; operation?: 'hires' | 'inpaint' | 'refine' | 'img2img'
 }
 export type ImageRow = {
   id: number; task_id: number; name: string; path: string; thumb: string
   w: number; h: number; seed: number; loras: string; prompt?: string; neg?: string
   rating: number; fav: number; meta_ok: number; created_at: number; snapshot?: string
   ratio?: string; batch_id?: number
-  /** 生成来源：manual / tags / ai / gallery / refine / regen */
+  /** 生成来源：manual / tags / ai / gallery / refine / regen / img2img */
   origin?: string
   /** compact 轮询时只回摘要，完整快照按需用 imageSnapshot 取 */
   summary?: ImageSummary
@@ -62,6 +64,11 @@ export type OutputPlan = {
 }
 export type OutputSizePatch = { outW: number; outH: number; ratio?: string }
 export type LoraPresetItem = { name: string; weight: number; clipWeight: number }
+export type Img2ImgLora = {
+  lora_mode: 'inherit' | 'none' | 'fixed'
+  lora_items?: LoraPresetItem[]
+  lora_preset_id?: number
+}
 export type LoraPreset = { id: number; name: string; items: LoraPresetItem[]; imageId?: number }
 export function loraPresetCover(preset: LoraPreset) {
   const id = preset.imageId || Number(/^作品(\d+) LoRA组合$/.exec(preset.name)?.[1] || 0)
@@ -91,6 +98,12 @@ export type Boot = BatchCatalog & {
   combos: any[]
 }
 
+export type UpscaleInstall = {
+  state: 'idle' | 'running' | 'cancelled' | 'failed' | 'completed'
+  files: { name: string; size: number; have: number; url: string }[]
+  total: number; done: number; current: string; message: string; canInstall: boolean
+}
+
 export class ApiError extends Error {
   readonly status: number
 
@@ -101,7 +114,8 @@ export class ApiError extends Error {
 }
 
 export async function j<T>(p: string, body?: any, signal?: AbortSignal): Promise<T> {
-  const opt: RequestInit = body === undefined ? { signal } : {
+  const opt: RequestInit = body === undefined ? { signal } :
+    body instanceof FormData ? { method: 'POST', body, signal } : {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal,
   }
   const r = await fetch(p, opt)
@@ -298,20 +312,46 @@ export const api = {
       '/api/image/reuse', { id, scope, batch, parts }),
   summary: (batch: number) =>
     j<{ counts: Record<string, number>; total: number; issues: Task[] }>(`/api/stats/summary?batch=${batch}`),
+  upscaleStatus: (mode: HiresModel, signal: AbortSignal) => j<{
+    ready: boolean; missing: string[]; message: string; model: string; vae: string
+  }>(`/api/${mode}/status`, undefined, signal),
+  upscaleInstall: (mode: HiresModel, action: 'status' | 'start' | 'cancel', signal: AbortSignal) =>
+    j<UpscaleInstall>(`/api/upscale/${mode}/install${action === 'cancel' ? '/cancel' : ''}`,
+      action === 'status' ? undefined : {}, signal),
   hiresPlan: (payload: {
-    width: number; height: number; scale: number; rounds: number; mode: string; large: string; upMax?: number
+    width: number; height: number; scale: number; longEdge?: number; rounds: number; mode: string; large: string; upMax?: number
   }, signal?: AbortSignal) => j<{
     size: [number, number]; sample: [number, number]; safe: boolean; targets: { w: number; h: number }[]
+    tiles?: number; scale?: number
   }>('/api/images/hires-plan', payload, signal),
-  hires: (imageId: number, payload: {
-    scale?: number; rounds?: number; denoise?: number; denoise2?: number | null
+  hires: (source: number | File, payload: {
+    scale?: number; longEdge?: number; rounds?: number; denoise?: number; denoise2?: number | null
     steps?: number | null; cfg?: number | null; sampler?: string | null; scheduler?: string | null
     seedMode?: 'keep' | 'new' | 'fixed'; seed?: number | null
-    mode?: 'latent' | 'pixel'; batch?: number
+    mode?: 'latent' | 'pixel' | HiresModel; batch?: number; paint?: PaintSettings
+    seedvrColor?: SeedColor; seedvrStrength?: number
     large?: 'safe' | 'full'
-  }) => j<{ ok: boolean; tasks: number[]; existing: number[]; batch: number; seed: number
-           size: number[]; rounds: number; scale: number; safe: boolean; sample: number[] }>(
-    `/api/images/${imageId}/hires`, payload),
+  }) => {
+    type Result = { ok: boolean; tasks: number[]; existing: number[]; batch: number; seed: number | null
+                    paint?: { faces: number; regions: number; loras: number }
+                    size: number[]; rounds: number; scale: number; safe: boolean; sample: number[] }
+    if (typeof source === 'number') return j<Result>(`/api/images/${source}/hires`, payload)
+    const body = new FormData()
+    body.append('file', source)
+    body.append('params', JSON.stringify(payload))
+    return j<Result>('/api/images/hires-upload', body)
+  },
+  img2img: (source: File | number, input: {
+    batch: number; prompt: string; negative?: string; strength: number; edge: number; count: number; seed?: number
+  } & Partial<Img2ImgLora>) => {
+    const body = new FormData()
+    if (typeof source === 'number') body.append('image_id', String(source))
+    else body.append('file', source)
+    for (const [key, value] of Object.entries(input)) {
+      if (value !== undefined) body.append(key, key === 'lora_items' ? JSON.stringify(value) : String(value))
+    }
+    return j<{ ok: boolean; tasks: number[]; batch: number; seeds: number[]; size: [number, number] }>('/api/img2img', body)
+  },
   inpaint: (imageId: number, payload: {
     mask: string; prompt?: string; negative?: string | null; denoise?: number; steps?: number | null
     cfg?: number | null; seed?: number | null; feather?: number; mode?: 'auto' | 'full'; edge?: number; batch?: number

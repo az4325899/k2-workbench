@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { aiName, colorSummary } from '../upscale'
 // 审图与对比共用同一画布和缩放基准。评分、复用和回收始终作用于主图 A。
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, useTemplateRef, watch } from 'vue'
 import Icon from '../components/Icon.vue'
@@ -59,13 +60,13 @@ function updateStrip() { stripLeft.value = strip.value?.scrollLeft || 0 }
 
 type Stage = {
   seed?: number; steps?: number; cfg?: number; sampler?: string; scheduler?: string
-  denoise?: number; negativeMode?: 'text' | 'zero' | 'unknown'
+  denoise?: number; negativeMode?: 'text' | 'zero' | 'unknown' | 'seedvr2'
 }
 type Detail = {
   image: Pick<ImageRow, 'id' | 'w' | 'h' | 'seed'>
   params?: Stage & { unet?: string; ratio?: string; upMode?: string; up?: number; upSteps?: number
     upDen?: number; upCfg?: number; upSampler?: string; upScheduler?: string }
-  hires?: { scaleMode?: string }; inpaint?: unknown; refine?: unknown
+  hires?: { scaleMode?: string; scale?: number }; inpaint?: unknown; refine?: unknown; img2img?: { strength: number }
   prompts?: { final?: string; negative?: string; finalNegative?: string }
   loras?: LoraPresetItem[]; sourceImageId?: number; created_from?: { sourceImageId?: number }
   samplingStages?: Stage[]
@@ -131,17 +132,21 @@ function isTwoPass(d: Detail) {
   return !d.hires && !d.inpaint && !d.refine && d.params?.upMode !== 'direct' && (d.params?.up ?? 0) > 1
 }
 function generation(d: Detail) {
+  if (d.hires && aiName(d.hires.scaleMode)) return aiName(d.hires.scaleMode) + ' 放大 ×' + d.hires.scale
   if (d.hires) return d.hires.scaleMode === 'pixel' ? '后置二采 · 像素' : '后置二采 · 潜空间'
+  if (d.img2img) return '图生图 · ' + Math.round(d.img2img.strength * 100) + '%'
   if (d.inpaint) return '局部重绘'
   if (d.refine) return '精修'
+  if (d.params && aiName(d.params.upMode)) return '首采 + ' + aiName(d.params.upMode) + ' ×' + d.params.up
   if (isTwoPass(d)) return '放大 ×' + d.params?.up
   if (d.params?.up || d.params?.upMode) return '直出'
 }
 function stages(d: Detail): Stage[] {
+  if (d.hires?.scaleMode === 'kandinsky') return []
   if (d.samplingStages?.length) return d.samplingStages
   const params = d.params
   const result: Stage[] = [{ ...params, seed: d.image.seed }]
-  if (params && isTwoPass(d)) {
+  if (params && params.upMode !== 'kandinsky' && isTwoPass(d)) {
     result.push({ steps: params.upSteps, denoise: params.upDen, cfg: params.upCfg,
       sampler: params.upSampler, scheduler: params.upScheduler })
   }
@@ -156,6 +161,7 @@ const diffRows = computed(() => {
     row('模型', a.params?.unet, b.params?.unet),
     row('比例', a.params?.ratio, b.params?.ratio),
     row('生成方式', generation(a), generation(b)),
+    row('色彩保持', colorSummary(a), colorSummary(b)),
     row('尺寸', `${a.image.w}×${a.image.h}`, `${b.image.w}×${b.image.h}`),
   ]
   const left = stages(a), right = stages(b)
@@ -163,7 +169,7 @@ const diffRows = computed(() => {
   for (let i = 0; i < length; i++) {
     for (const [key, label] of stageFields) {
       const read = (stage?: Stage) => key === 'negativeMode' && stage?.negativeMode
-        ? ({ text: '文本', zero: '置零', unknown: '未知' })[stage.negativeMode] : stage?.[key]
+        ? ({ text: '文本', zero: '置零', unknown: '未知', seedvr2: 'SeedVR2 固定条件' })[stage.negativeMode] : stage?.[key]
       result.push(row(length > 1 ? `${i + 1} · ${label}` : label, read(left[i]), read(right[i])))
     }
   }
@@ -438,7 +444,7 @@ onUnmounted(() => {
   <div class="vw review-surface" :class="{ 'with-diff': showDiff }" :style="{ background: bgColor }">
     <header>
       <span class="mono" aria-label="浏览进度">{{ idx + 1 }} / {{ imageCount }}</span>
-      <span v-if="displayed" class="mono">{{ compare ? 'A · ' : '' }}#{{ displayed.id }} · {{ size?.w }}×{{ size?.h }} <span class="seed">· S:{{ displayed.seed }}</span></span>
+      <span v-if="displayed" class="mono">{{ compare ? 'A · ' : '' }}#{{ displayed.id }} · {{ size?.w }}×{{ size?.h }} <span v-if="displayed.seed != null" class="seed">· S:{{ displayed.seed }}</span></span>
       <div class="grow"></div>
       <button v-if="cur" class="ghost" :disabled="!primaryReady" title="复制原图 (Ctrl+C)" @click="copyOriginal(cur.id)">{{ compare ? '复制 A' : '复制原图' }}</button>
       <div v-if="displayed" class="review-tools" :inert="!primaryReady">

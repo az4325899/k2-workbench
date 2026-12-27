@@ -1,8 +1,9 @@
 <script setup lang="ts">
+import { aiModel, aiName, hiresModel, paintZones, colorSummary } from '../upscale'
 // 作品详情：完整提示词 + 实际参数 + 二次创作动作（只读历史，改动生成新任务）
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import Icon from '../components/Icon.vue'
-import { S, say, sayReview, refresh, revealWork, openHires, loadLoraPresets } from '../stores/useApp'
+import { S, say, sayReview, refresh, revealWork, openHires, openImg2Img, loadLoraPresets } from '../stores/useApp'
 import { api, imageFilename, type ImageFile, type LoraPresetItem, type ReviewFolder, type ReviewMark } from '../api'
 import PromptModal from '../components/PromptModal.vue'
 
@@ -143,9 +144,27 @@ const presetLabel = computed(() => {
   return { name, exact, title: exact ? name : name + ' · 成员相同，权重或顺序以本图为准' }
 })
 /** 直出或没有放大时，快照里的二段参数并未参与执行 */
+const postAi = computed(() => hiresModel(d.value?.hires?.scaleMode))
+const paint = computed(() => postAi.value === 'localpaint' ? d.value?.hires?.paint : null)
+const paintTexts = computed(() => {
+  const graph = d.value?.workflow || {}
+  const mapped = new Map<string, string>()
+  for (const zone of paint.value?.regions || []) {
+    const node = graph[zone.samplerNode]?.inputs?.positive?.[0]
+    const text = graph[node]?.inputs?.text
+    if (text) mapped.set(paintZones[zone.kind] || '局部', text)
+  }
+  return [...mapped.entries()]
+})
+function zoneName(node: string) {
+  const kind = paint.value?.regions?.find((r: any) => String(r.samplerNode) === String(node))?.kind
+  return paintZones[kind] || '局部'
+}
+const colors = computed(() => colorSummary(d.value))
+const nativeScale = computed(() => d.value?.hires?.nativeScale || pr.value.kandinsky?.nativeScale)
 const singlePass = computed(() => {
   const s = pr.value || {}
-  return String(s.upMode || '') === 'direct' || Number(s.up || 1) <= 1
+  return !aiModel(s.upMode) && (String(s.upMode || '') === 'direct' || Number(s.up || 1) <= 1)
 })
 const neg = computed(() => p.value.finalNegative ?? p.value.negative ?? '')
 const lineage = ref<{id: number; label: string}[]>([])
@@ -173,7 +192,7 @@ async function traceSources() {
       seen.add(id)
       const source = await api.imageDetail(id)
       if (revision !== request) return
-      const kind = source.hires ? '二采' : source.inpaint ? '局部重绘' : source.refine ? '精修' : '作品'
+      const kind = source.hires ? aiName(source.hires.scaleMode) || '二采' : source.inpaint ? '局部重绘' : source.refine ? '精修' : source.img2img ? '图生图' : '作品'
       lineage.value.push({ id, label: `${kind} #${id} · ${source.image.w}×${source.image.h}` })
       id = Number(source.sourceImageId)
     }
@@ -190,7 +209,7 @@ function allParams() {
   const x = { ...pr.value, loras: loras.value, seed: d.value?.image?.seed,
               size: [d.value?.image?.w, d.value?.image?.h], samplingStages: d.value?.samplingStages,
               sourceImageId: d.value?.sourceImageId, hires: d.value?.hires,
-              inpaint: d.value?.inpaint, refine: d.value?.refine }
+              inpaint: d.value?.inpaint, refine: d.value?.refine, img2img: d.value?.img2img }
   copy(JSON.stringify(x, null, 2), '全部参数')
 }
 /** 完整冻结快照（含实际提交给 ComfyUI 的工作流），按需单张取，不随列表下发 */
@@ -285,7 +304,7 @@ ${neg.value}`)
   <div class="dt scroll">
     <div class="hd">
       <b class="mono">作品 #{{ S.detailId }}</b>
-      <span class="mono dim">{{ d?.image?.w }}×{{ d?.image?.h }} · S:{{ d?.image?.seed }}</span>
+      <span class="mono dim">{{ d?.image?.w }}×{{ d?.image?.h }}<template v-if="d?.image?.seed != null"> · S:{{ d.image.seed }}</template></span>
       <div class="grow"></div>
       <button class="ghost tiny" :class="{ on: d?.image?.fav }" :title="d?.image?.fav ? '取消收藏' : '收藏'"
               :aria-pressed="!!d?.image?.fav" :disabled="reviewing || !d" @click="toggleFav">
@@ -328,21 +347,28 @@ ${neg.value}`)
       <!-- 最终提示词（默认展开）；原始/前后缀/触发词可展开 -->
       <section>
         <div class="grp">
-          最终生效提示词
-          <span v-if="d.disableNeg" class="tagwarn" title="该任务主动禁用了反向条件，未使用通用/系统默认负面">反向已禁用</span>
+          {{ paint ? '源图提示词（分区参考）' : postAi ? '源图提示词（放大时不使用）' : '最终生效提示词' }}
+          <span v-if="d.disableNeg && !postAi" class="tagwarn" title="该任务主动禁用了反向条件，未使用通用/系统默认负面">反向已禁用</span>
           <div class="grow"></div>
           <button class="ghost tiny" @click="openPrompt">大窗口</button>
           <button class="ghost tiny" @click="copy(p.final, '最终提示词')">复制</button>
         </div>
         <div class="prompt mono">{{ p.final || '未记录' }}</div>
 
-        <details class="negative">
+        <details v-if="paintTexts.length" class="negative">
+          <summary>实际精绘提示词 · {{ paintTexts.length }} 类</summary>
+          <div v-for="[label,text] in paintTexts" :key="label">
+            <b>{{ label }}</b> <button class="ghost tiny" @click="copy(text, label + '提示词')">复制</button>
+            <div class="prompt mono">{{ text }}</div>
+          </div>
+        </details>
+        <details v-if="!postAi" class="negative">
           <summary>反向提示词 · {{ d.samplingStages?.some((s: any) => s.negativeMode === 'text') ? '接入文本' :
-            d.samplingStages?.length && d.samplingStages.every((s: any) => s.negativeMode === 'zero') ? '零条件' : '未确认' }}</summary>
+            d.samplingStages?.length && d.samplingStages.every((s: any) => ['zero', 'seedvr2'].includes(s.negativeMode)) ? '零条件' : '未确认' }}</summary>
           <div class="prompt mono">{{ neg || '无' }}</div>
           <button class="ghost tiny" @click="copy(neg, '反向提示词')">复制反向</button>
         </details>
-        <button class="ghost tiny more" @click="showRaw = !showRaw">{{ showRaw ? '收起组成' : '查看原始提示词与组成' }}</button>
+        <button v-if="!postAi" class="ghost tiny more" @click="showRaw = !showRaw">{{ showRaw ? '收起组成' : '查看原始提示词与组成' }}</button>
         <div v-if="showRaw" class="compose">
           <div class="row"><span class="k">原始提示词</span>
             <div class="v mono">{{ p.raw || '未记录' }}<button class="ghost tiny" @click="copy(p.raw, '原始提示词')">复制</button></div></div>
@@ -396,7 +422,7 @@ ${neg.value}`)
       <!-- 核心参数 -->
       <section>
         <div class="grp">生成参数
-          <span v-if="d.hires">后置二采</span><span v-else-if="d.inpaint">局部重绘</span><span v-else-if="d.refine">精修</span>
+          <span v-if="postAi">{{ aiName(postAi) }} 放大</span><span v-else-if="d.hires">后置二采</span><span v-else-if="d.img2img">图生图</span><span v-else-if="d.inpaint">局部重绘</span><span v-else-if="d.refine">精修</span>
         </div>
         <div v-if="d.sourceImageId" class="source">
           <div class="acts">
@@ -405,25 +431,48 @@ ${neg.value}`)
           </div>
           <button v-for="(item, i) in lineage" :key="item.id" class="ghost tiny" @click="locate(item.id)">{{ i+1 }} · {{ item.label }}</button>
           <div v-if="sourceError" class="warn small">{{ sourceError }}</div>
-          <div v-if="d.hires?.sourceParams" class="dim">源图 {{ d.hires.sourceParams.sampler }} / {{ d.hires.sourceParams.scheduler }} · {{ d.hires.sourceParams.steps }} 步 · CFG {{ d.hires.sourceParams.cfg }}</div>
+          <div v-if="d.hires?.sourceParams?.steps" class="dim">源图 {{ d.hires.sourceParams.sampler }} / {{ d.hires.sourceParams.scheduler }} · {{ d.hires.sourceParams.steps }} 步 · CFG {{ d.hires.sourceParams.cfg }}</div>
         </div>
         <div class="grid">
           <span>模型</span><b class="mono">{{ pr.unet || '未记录' }}</b>
-          <span>Seed</span><b class="mono">{{ d.image.seed ?? '未记录' }}</b>
-          <span>采样</span><b class="mono">{{ pr.sampler || '—' }} / {{ pr.scheduler || '—' }}</b>
-          <span>Steps / CFG</span><b class="mono">{{ pr.steps ?? '—' }} / {{ pr.cfg ?? '—' }}</b>
-          <span>denoise</span><b class="mono">{{ pr.denoise ?? '—' }}</b>
+          <template v-if="postAi !== 'kandinsky'">
+            <span>Seed</span><b class="mono">{{ d.image.seed ?? '未记录' }}</b>
+            <span>采样</span><b class="mono">{{ pr.sampler || '—' }} / {{ pr.scheduler || '—' }}</b>
+            <span>Steps / CFG</span><b class="mono">{{ pr.steps ?? '—' }} / {{ pr.cfg ?? '—' }}</b>
+            <template v-if="paint">
+              <span>本地精绘</span><b>{{ paint.strength }}% · {{ paint.regions?.length }} 区 · {{ paint.faces }} 张脸</b>
+              <span>小波校色</span><b>{{ paint.color }}% · {{ paint.protect ? '保护背景' : '含场景' }}</b>
+              <template v-if="paint.microSchema">
+                <span>虹膜微距</span><b>{{ paint.micro }}% · {{ paint.microApplied ? paint.microApplied + ' 只眼睛' : '未检测到清晰虹膜' }}</b>
+              </template>
+            </template>
+            <template v-else><span>denoise</span><b class="mono">{{ pr.denoise ?? '—' }}</b></template>
+          </template>
           <span>基础尺寸</span><b class="mono">{{ pr.bw ?? '—' }}×{{ pr.bh ?? '—' }} · {{ pr.ratio || '—' }}</b>
           <template v-if="d.hires">
             <span>放大路径</span>
-            <b>{{ d.hires.scaleMode === 'pixel' ? '像素' : '潜空间' }} · {{ d.hires.rounds }} 轮{{ d.hires.safe ? ' · 安全模式' : '' }}</b>
-            <span>采样尺寸</span><b>{{ d.hires.sample?.join('×') || '未记录' }}</b>
+            <b v-if="postAi">{{ aiName(postAi) }} ×{{ d.hires.scale }}{{ postAi === 'seedvr2' ? ' · 1 步' : '' }}</b>
+            <b v-else>{{ d.hires.scaleMode === 'pixel' ? '像素' : '潜空间' }} · {{ d.hires.rounds }} 轮{{ d.hires.safe ? ' · 安全模式' : '' }}</b>
+            <template v-if="postAi !== 'kandinsky' && !paint">
+              <span>采样尺寸</span><b>{{ d.hires.sample?.join('×') || '未记录' }}</b>
+            </template>
             <span v-if="d.hires.safe">最终缩放</span><b v-if="d.hires.safe">Lanczos → {{ d.hires.w }}×{{ d.hires.h }}</b>
+          </template>
+          <template v-else-if="d.img2img">
+            <span>参考图</span><b>{{ d.img2img.sourceImageId ? '#' + d.img2img.sourceImageId : '本地上传' }} · {{ d.img2img.fromW }}×{{ d.img2img.fromH }}</b>
+            <span>重绘强度</span><b class="mono">{{ Math.round(d.img2img.strength * 100) }}%</b>
           </template>
           <template v-else-if="!d.inpaint && !d.refine">
           <span>放大</span>
           <b v-if="singlePass" class="mono">直出 · 单次采样</b>
+          <b v-else-if="aiName(pr.upMode)" class="mono">{{ aiName(pr.upMode) }} ×{{ pr.up }}{{ pr.upMode === 'seedvr2' ? ' · 1 步' : '' }}</b>
           <b v-else class="mono">×{{ pr.up }} · 二段 {{ pr.upSteps ?? '—' }} 步 / den {{ pr.upDen ?? '—' }} / cfg {{ pr.upCfg ?? '—' }}</b>
+          </template>
+          <template v-if="colors">
+            <span>色彩保持</span><b class="mono">{{ colors }}</b>
+          </template>
+          <template v-if="nativeScale">
+            <span>原生放大</span><b class="mono">ImageSR Flash ×{{ nativeScale }} · 细节强度 4</b>
           </template>
           <span>输出</span><b class="mono">{{ d.image.w }}×{{ d.image.h }}</b>
           <span>耗时</span><b class="mono">{{ d.image.seconds ?? '—' }} s</b>
@@ -431,7 +480,9 @@ ${neg.value}`)
           <span>文件</span><b class="mono ell" :title="d.image.path">{{ d.image.path || '未记录' }}</b>
         </div>
         <div v-for="(stage,i) in d.samplingStages" :key="stage.node" class="stage-info">
-          <strong>{{ d.hires ? '二采 ' + (Number(i)+1) : i === 0 ? '主采' : '二采 ' + i }} · 反向{{ stage.negativeMode === 'text' ? '文本' : stage.negativeMode === 'zero' ? '零条件' : '未确认' }}</strong>
+          <strong v-if="paint">{{ zoneName(stage.node) }}精绘 · 第 {{ Number(i)+1 }} 区</strong>
+          <strong v-else-if="stage.negativeMode === 'seedvr2'">SeedVR2 放大 · 固定条件</strong>
+          <strong v-else>{{ d.hires ? '二采 ' + (Number(i)+1) : i === 0 ? '主采' : '二采 ' + i }} · 反向{{ stage.negativeMode === 'text' ? '文本' : stage.negativeMode === 'zero' ? '零条件' : '未确认' }}</strong>
           <div class="mono">{{ stage.sampler }} / {{ stage.scheduler }} · {{ stage.steps }} 步 · CFG {{ stage.cfg }} · 强度 {{ stage.denoise ?? '—' }} · Seed {{ stage.seed ?? '—' }}</div>
         </div>
         <div v-if="d.missing?.length" class="warn mono small">未记录字段：{{ d.missing.join('、') }}</div>
@@ -444,14 +495,17 @@ ${neg.value}`)
           <button @click="copy(p.final, '最终提示词')">复制提示词</button>
           <button @click="allParams">复制全部参数</button>
           <button @click="fullSnapshot" title="包含冻结快照与实际提交给 ComfyUI 的工作流">复制完整快照</button>
-          <button @click="regen(true)">同参同 Seed</button>
-          <button class="primary" @click="regen(false)">同参换 Seed</button>
+          <template v-if="postAi !== 'kandinsky'">
+            <button @click="regen(true)">同参同 Seed</button>
+            <button class="primary" @click="regen(false)">同参换 Seed</button>
+          </template>
         </div>
         <div class="acts" style="margin-top:6px">
-          <button @click="openHires([S.detailId])">送去二采</button>
+          <button @click="openImg2Img(S.detailId)">送去图生图</button>
+          <button @click="openHires([S.detailId])">图片放大</button>
           <button @click="editPromptWith(p.final || '')" title="在当前批次新建文生图任务">编辑提示词生成</button>
-          <button :disabled="savingPreset" @click="savePreset('lora')">存为 LoRA 组预设</button>
-          <button :disabled="savingPreset" @click="savePreset('full')">存为完整配置</button>
+          <button v-if="!postAi" :disabled="savingPreset" @click="savePreset('lora')">存为 LoRA 组预设</button>
+          <button v-if="!postAi" :disabled="savingPreset" @click="savePreset('full')">存为完整配置</button>
           <button @click="exportWf">导出工作流</button>
           <button @click="openFile()">打开文件位置</button>
           <button v-if="reviewFolder" @click="openFile(true)">打开原图位置</button>

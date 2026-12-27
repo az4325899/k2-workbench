@@ -31,6 +31,8 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from PIL import Image
+import kandinsky
+import seedvr2
 from lora_rules import (  # noqa: E402
     lora_category, lora_compat, lora_match, compatible_loras, build_pool, lora_pool_diag,
     mulberry32, resolve_group_loras, resolve_loras, set_compat_resolver)
@@ -45,6 +47,47 @@ STATIC = os.path.join(HERE, "static")
 DB = os.environ.get("STUDIO_DB") or os.path.join(DATA, "studio.db")
 SCHEMA_VERSION = 5      # 每次改表结构就 +1；迁移按版本号判断，避免重复 ALTER
 COMFY = os.environ.get("COMFY_URL", "http://127.0.0.1:8188")
+
+# 两种图片放大引擎的权重仅用于放大，不能作为首采文生图模型。
+UPSCALE_ENGINES = {"seedvr2": seedvr2, "kandinsky": kandinsky}
+UPSCALE_MODELS = tuple(engine.MODEL for engine in UPSCALE_ENGINES.values())
+UPSCALE_VAES = tuple(engine.VAE for engine in UPSCALE_ENGINES.values())
+SEEDVR_KEYS = ("seedvrColor", "seedvrStrength")
+
+
+def seedvr_color_settings(values: dict, *, legacy=False) -> dict:
+    """新任务默认小波校色；旧作品未记录校色时按原来的关闭状态复用。"""
+    nested = values.get("seedvr2")
+    if isinstance(nested, dict):
+        values = {**nested, **values}
+    mode, strength = seedvr2.color_settings(
+        values.get("seedvrColor", "none" if legacy else seedvr2.DEFAULT_COLOR),
+        values.get("seedvrStrength", seedvr2.DEFAULT_STRENGTH))
+    return {"seedvrColor": mode, "seedvrStrength": strength}
+
+
+def check_upscale_graph(graph: dict):
+    for engine in UPSCALE_ENGINES.values():
+        engine.check_graph(graph, COMFY)
+    if any(isinstance(n, dict) and n.get("class_type") == "SplitImageToTileList" for n in graph.values()):
+        try:
+            node = comfy_probe("/object_info/SplitImageToTileList", timeout=4).get("SplitImageToTileList", {})
+        except Exception as exc:
+            raise ValueError("无法读取 ComfyUI 大图分块节点，请检查连接后重试") from exc
+        fields = node.get("input", {}).get("required", {})
+        if not {"image", "tile_width", "tile_height", "overlap"}.issubset(fields):
+            raise ValueError("当前 ComfyUI 缺少 SplitImageToTileList 分块节点，请更新 ComfyUI 或使用 4096 以内的尺寸")
+
+
+def upscale_metadata(snap: dict) -> dict:
+    """只返回本轮实际使用的图片放大引擎，避免继承来源图的配方。"""
+    mode = snap.get("upMode")
+    if mode in UPSCALE_ENGINES and isinstance(snap.get(mode), dict):
+        fields = {"upMode": mode, mode: snap[mode]}
+        if mode == "seedvr2":
+            fields.update({k: snap[k] for k in SEEDVR_KEYS if k in snap})
+        return fields
+    return {}
 
 
 OUT_ROOT = os.environ.get("STUDIO_OUT_DIR") or os.path.join(WS, "output")
@@ -77,7 +120,9 @@ DEFAULTS = {
     "upSteps": 8,
     "upDen": 0.42,
     "upMax": 2816,
-    "upMode": "latent",      # latent=latent 放大后二次采样重绘 | direct=按放大后的尺寸直出（单阶段）
+    "upMode": "latent",      # latent=二次采样重绘 | seedvr2 / kandinsky=图片放大 | direct=直出
+    "seedvrColor": seedvr2.DEFAULT_COLOR,
+    "seedvrStrength": seedvr2.DEFAULT_STRENGTH,
     "upPasses": 2,           # 总采样轮次：2=基图+二阶段；3/4=在二阶段结果上继续放大重采样
     "upPassFactor": 1.35,    # 每追加一轮的放大倍数
     "upPassDenoise": 0.3,    # 追加轮次的重绘幅度
@@ -135,6 +180,12 @@ SETTING_KEYS = DEFAULTS.keys() | {"upCfg", "upSampler", "upScheduler"}
 
 
 def valid_stage_setting(key, value):
+    if key == "seedvrColor":
+        return value in seedvr2.COLORS
+    if key == "seedvrStrength":
+        return type(value) is int and 0 <= value <= 100
+    if key == "upMode":
+        return value in ("direct", "latent", *UPSCALE_ENGINES)
     if key == "stripMetadata":
         return isinstance(value, bool)
     if key == "upCfg":
@@ -892,6 +943,14 @@ def _comfy_paths(cfg: dict | None = None) -> dict:
     return {"dir": d, "python": py, "args": str(args), "main": os.path.join(d, "main.py")}
 
 
+def upscale_root() -> str:
+    """安装、模型检测和放大输入使用与工作台启动器一致的 ComfyUI 根目录。"""
+    # COMFY_ROOT already resolves COMFY_DIR at startup; keep the existing staging
+    # path for installations without an explicit workbench directory override.
+    configured = DB.get_settings().get("comfyDir")
+    return os.path.normpath(configured.strip()) if isinstance(configured, str) and configured.strip() else COMFY_ROOT
+
+
 def _launch_state() -> dict:
     try:
         with open(COMFY_LAUNCH_FILE, encoding="utf-8") as f:
@@ -1329,7 +1388,7 @@ def plan_output_size(eff: dict, ratio: str) -> tuple[int, int, int, int]:
     return bw, bh, fw, fh
 
 
-def freeze_plan(row: dict, eff: dict, lib: list, nt: dict) -> tuple[dict, str]:
+def freeze_plan(row: dict, eff: dict, lib: list, nt: dict, *, img2img: dict | None = None) -> tuple[dict, str]:
     """为单条任务生成不可变快照（不落库）。
 
     抽卡预览 / 入队 / 批量冻结共用同一实现，保证「预览看到的参数」与
@@ -1337,6 +1396,8 @@ def freeze_plan(row: dict, eff: dict, lib: list, nt: dict) -> tuple[dict, str]:
     """
     if not valid_stage_setting("stripMetadata", eff.get("stripMetadata", False)):
         raise ValueError("配方混淆必须为开或关")
+    if eff.get("unet") in UPSCALE_MODELS or eff.get("vae") in UPSCALE_VAES:
+        raise ValueError("放大模型仅用于图片放大，请先选择文生图的模型和 VAE")
     verr = validate_upscale(eff)
     if verr:
         raise ValueError("；".join(verr))
@@ -1348,7 +1409,9 @@ def freeze_plan(row: dict, eff: dict, lib: list, nt: dict) -> tuple[dict, str]:
     if seed is None:
         seed = random_seed()
     loras = resolve_loras(eff, seed, int(row.get("idx") or 0), lib, nt)
-    if eff.get("importLoraPresetId") and eff.get("loraMode") == "fixed":
+    # Explicit image-to-image choices use the same exact precision and validation as a saved group.
+    if eff.get("loraMode") == "fixed" and (eff.get("importLoraPresetId")
+                                          or (img2img and img2img.get("loraMode") == "fixed")):
         requested = [item for item in eff.get("loraFixed") or [] if item.get("on") is not False]
         active = {item["name"] for item in loras}
         blocked = [item["name"] for item in requested if item["name"] not in active or item["name"] not in lib]
@@ -1399,8 +1462,9 @@ def freeze_plan(row: dict, eff: dict, lib: list, nt: dict) -> tuple[dict, str]:
     syn_warn = syn_warn + [w for w in neg_warn if w not in syn_warn]
 
     # Keep the resolved recipe and graph, not the unrelated catalog or machine/network settings.
-    excluded = {"loraPresets", "loraPicks", "loraGroups", "loraCore", "loraAux", "loraExclude", "loraCombos",
-                "loraFixed", "loraInstallDir", "comfyDir", "comfyArgs", "loraDir", "autoPullSamples"}
+    excluded = {"img2img", "loraPresets", "loraPicks", "loraGroups", "loraCore", "loraAux", "loraExclude", "loraCombos",
+                "loraFixed", "loraInstallDir", "comfyDir", "comfyArgs", "loraDir", "autoPullSamples",
+                *SEEDVR_KEYS, *UPSCALE_ENGINES}
     snap = {k: v for k, v in eff.items() if k not in excluded and not k.startswith(("civitai", "download"))}
     snap.update({
         "loras": loras, "seed": seed,
@@ -1412,12 +1476,34 @@ def freeze_plan(row: dict, eff: dict, lib: list, nt: dict) -> tuple[dict, str]:
         "finalPrompt": pos, "finalNegative": neg, "negative": neg,
         "frozen_at": now(), "snapshot_version": 4,
     })
+    color = seedvr_color_settings(eff) if snap.get("upMode") == "seedvr2" and not init_image else {}
+    snap.update(color)
+    if img2img:
+        snap["img2img"] = dict(img2img)
+        if img2img.get("sourceImageId"):
+            snap["derived_from_image"] = img2img["sourceImageId"]
     wf = build_workflow(snap, pos, neg, seed, bw, bh, sw, sh, loras,
                         f"studio/{safe_name(row.get('name') or 'task')}")
     snap["workflow"] = wf
     hash_parts = [pos, neg, seed, bw, bh, fw, fh, loras, eff.get("unet"),
                   eff.get("steps"), eff.get("cfg"), eff.get("sampler"),
                   eff.get("scheduler"), eff.get("denoise")]
+    if kandinsky.is_graph(wf):
+        # ImageSR 不经过二段采样器，清除旧重绘参数；首采种子和 LoRA 仍按原配置保存。
+        for key in ("upSteps", "upCfg", "upDen", "upSampler", "upScheduler"):
+            snap.pop(key, None)
+        snap.update(upMode="kandinsky", upPasses=2,
+                    kandinsky={"model": kandinsky.MODEL, "vae": kandinsky.VAE,
+                               "nativeScale": kandinsky.native_scale(wf)})
+        hash_parts.extend(["kandinsky", snap["kandinsky"]])
+    elif any(n["class_type"] == "SeedVR2Conditioning" for n in wf.values()):
+        # 快照与断点续跑的身份采用实际放大引擎，不复用同尺寸的旧二采结果。
+        snap.update(upPasses=2, upSteps=seedvr2.STEPS, upCfg=seedvr2.CFG, upDen=1.0,
+                    upSampler=seedvr2.SAMPLER, upScheduler=seedvr2.SCHEDULER,
+                    seedvr2={"model": seedvr2.MODEL, "vae": seedvr2.VAE, **color})
+        hash_parts.extend(["seedvr2", snap["seedvr2"]])
+    if img2img:
+        hash_parts.extend(["img2img", img2img["sha256"], snap.get("clip"), snap.get("vae")])
     canvas = wf.get("6", {}).get("inputs", {})
     if canvas and (canvas["width"], canvas["height"]) != (bw, bh):
         hash_parts.append(canvas)

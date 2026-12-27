@@ -1,19 +1,86 @@
 这是 Windows 发行包，已包含构建好的前端。请先完整解压到原工作台以外的新文件夹，保留解压后的文件夹用于回退。
 请勿直接把 ZIP 解压覆盖旧版。更新工具不会连接 GitHub、下载依赖、启动 ComfyUI 或提交生图任务。
 
-首次安装：进入解压后的 k2-workbench 子目录，运行 python -m pip install -r requirements.txt，配置 ComfyUI 路径后运行 start_studio.bat。已有图库请按以下步骤更新原目录。
+选对入口：已有 v2.11.0 和图库，直接看第二节；首次安装看第一节。
+发行包不含 Python、ComfyUI、底模、LoRA 或放大权重。前端已构建，无需 Node.js。
 
-一、更新原工作台
+一、首次安装（Windows，命令使用 CMD）
+
+1. 准备 Python 3.11 或更高版本（本版测试使用 3.13）。先让本机 ComfyUI 能正常运行。
+   未安装 ComfyUI：https://docs.comfy.org/installation/comfyui_portable_windows
+   默认 ComfyUI 地址是 http://127.0.0.1:8188 ，与工作台网页端口 8788 不同。
+2. 打开解压后的 k2-workbench 子目录，确认能看到 app.py 和 requirements.txt。
+   在资源管理器地址栏输入 cmd，回车。在打开的命令提示符中依次执行：
+      python -m venv .venv
+      call .venv\Scripts\activate.bat
+      python -m pip install -r requirements.txt
+      start_studio.bat
+3. 访问 http://127.0.0.1:8788 。进入「系统设置 → ComfyUI」，填写含 main.py 和 models 的
+   ComfyUI 根目录。便携版选内层 ComfyUI 文件夹。检查输出目录，保存后关闭工作台后端。
+   以后在这个 k2-workbench 文件夹的 CMD 中运行：
+      .venv\Scripts\python.exe -B launcher.py
+   若本机 ComfyUI 不用默认端口，启动前在同一窗口设置实际地址，例如：
+      set "COMFY_URL=http://127.0.0.1:8189"
+4. 新建或选择批次。文生图、图生图需在工作台中指定 ComfyUI 可用的主模型、CLIP 和 VAE。
+   只对现有图片做纯超分，可直接看第三节；只使用图生图不需要安装放大模型。
+
+二、从 v2.11.0 更新原工作台
 
 1. 等正在出图和保存的任务结束，停止队列。关闭 Studio 后端窗口，仅关浏览器不够。
-2. 使用原工作台的 Python 环境，在解压目录执行 python -m pip install -r k2-workbench/requirements.txt 补齐依赖（v2.10.0 环境依赖齐全时可跳过）。将包含 app.py 的原工作台文件夹拖到 Update.bat 上，或双击后输入原目录。若找到多个候选，请根据实际使用的 start_studio.bat 路径选择编号。
-3. 脚本先比对版本、检查文件，在临时目录使用空数据库自检。核对显示的目标路径后输入 Y 回车。若只想检查，运行 Check.bat。它不会安装。
+2. 在解压后有 Check.bat 的目录，用原工作台的 Python 环境执行：
+      python -m pip install -r k2-workbench\requirements.txt
+   若使用自定义环境，请先按第五节设置 STUDIO_PYTHON、STUDIO_DB 和 STUDIO_PORT。
+3. 将旧版含 app.py 的文件夹拖到 Check.bat 上。脚本在临时目录使用空数据库自检，不改动旧版。
+   通过后将同一个文件夹拖到 Update.bat，核对显示路径，输入 Y 回车。也可以在 CMD 运行：
+      Check.bat "D:\Krea Studio\k2-workbench"
+      Update.bat "D:\Krea Studio\k2-workbench"
+   上述路径是示例，请替换为旧版所在目录。自定义环境请在设置变量的同一窗口运行命令。
 4. 安装时会备份要换的程序文件，及默认 data/studio.db 或环境变量 STUDIO_DB 指定的现有数据库。备份放在工作台所在文件夹的同级 .k2-backups 下。更新后再自检一次，失败会尝试自动回退。新版本不清理旧版 dist/assets，旧资源用于回滚。
 5. 成功后用原来的 start_studio.bat 启动原目录，浏览器按 Ctrl+F5 刷新。请确认原有批次、星级、收藏及 LoRA 备注仍在。
 
-首次启动 v2.11.0 时会校验并备份旧数据库，再建立筛选索引，请留出至少两份数据库大小的可用空间。若备份失败请先排除原因，勿删除旧库。
+本包以 v2.11.0 为升级基线。v2.10.0 用户先按 v2.11.0 的说明完成升级，再用本包。
+旧版地址：https://github.com/az4325899/k2-workbench/releases/tag/v2.11.0
+请为数据库和程序备份预留磁盘空间。若备份失败，先排除原因，勿删除旧库。
 
-二、用真实 ComfyUI 验证
+三、按需要安装模型和节点
+
+在「图片放大 → 放大模型」选择对应选项。展开「官方模型文件」查看来源与剩余大小，
+点击「一键下载并安装」。只补齐缺失文件，校验长度和 SHA-256 后安装，可取消并重试。
+此功能不会安装 ComfyUI 插件或 Python 包，也不会替你重启 ComfyUI。
+
+• SeedVR2 · 3B INT8（约 3.69 GiB）
+  使用支持 SeedVR2Preprocess、SeedVR2Conditioning、SeedVR2PostProcessing 的 ComfyUI。
+  若缺节点，先更新 ComfyUI 并重启。模型和通用 VAE 来自 Comfy-Org，分别安装到
+  models/diffusion_models 和 models/vae。默认小波校色、色彩保持 100%，可下调或关闭。
+
+• Kandinsky ImageSR 2.0 Flash（Q8，约 2.20 GiB）
+  需要 CUDA GPU。在 ComfyUI Manager 中搜索 Kandinsky ImageSR 2.0（kandinsky-imagesr），
+  安装后重启 ComfyUI。插件与依赖要装在 ComfyUI 的 Python 环境，而不是工作台环境。
+  节点说明：https://github.com/kandinskylab/kandinsky-image-sr/tree/main/comfyui
+  工作台把模型、配置和 VAE 补齐到 models/kandinsky_sr/Flash-Q8。请从 ComfyUI 根目录启动。
+
+• 原画级精绘 · 纯本地（可选，另需约 19.2 MiB 的识别模型）
+  需要本机 ComfyUI、Krea 2 主模型/CLIP/VAE、上面的 Kandinsky 和 SeedVR2PostProcessing
+  校色节点。仅做精绘不必安装 SeedVR2 3B 权重。在运行工作台的 Python 环境、含 app.py 的目录执行：
+      python -m pip install -r requirements-paint.txt
+  若按第一节新装且未激活虚拟环境，改用：
+      .venv\Scripts\python.exe -m pip install -r requirements-paint.txt
+  重启工作台，选择「原画级精绘 · 纯本地」，分别检查 Kandinsky 和本地区域识别两组文件。
+  后者由 Google 提供，保存在 models/detection/k2。补齐后点「重新检测」。
+  使用长边不超过 8192 px 的原图。面部净化在识别到可靠面部皮肤的分块精绘任务中自动启用；
+  虹膜微距需要开启双眼且输出长边至少 4096 px，可调至 0 关闭。精绘会合成新细节。
+
+四、使用与验证
+
+• 不出图也能检查：确认「系统设置 → 版本与更新」中的版本、旧图库与待处理任务；
+  在图片放大中查看节点状态、预计尺寸和目标批次。查看预览不需要提交任务。
+• 图生图：拖入、Ctrl+V 粘贴或从画廊选图，填写期望成图描述。用「选择 LoRA」只调整本次挂载。
+  图生图影响整幅画面。只想改某一块，请用「图片重绘」并涂遮罩。
+• 图片放大：左侧「源图批次」可选「全部批次」，右侧「目标批次」决定另存位置。
+  默认最高 8K。需要更大输出时，单次开启「允许本次超过 8K」。大图分块更耗时。
+• 图生图和图片放大接收单张静态 PNG、JPEG、WebP，外部文件上限分别为 24 MiB 和 256 MiB。
+  工作台会在本机 ComfyUI 的 input/studio_img2img 或 input/studio_hires 下保留像素副本；
+  清理这些文件可能使关联任务无法重试或重放。
 
 用新测试批次，少量生成即可。先确认模型、LoRA、输出路径正确。
 • 旧图可在画廊多选后点击“隐私检查”或“无损分享副本”；“导出原图”保留原数据。
@@ -23,12 +90,16 @@
 • 只对测试图执行移入回收站和撤销。验证批量恢复、再次打开原图及提示词。验证局部重绘时用小遮罩，同 Seed 再生成应保留输入和遮罩。
 • 以上实机操作需手动触发。离线自检不能验证显存、出图质量及本机插件兼容性。无需测试永久删除。
 
-三、回退与排错
+五、回退与排错
 
 • 关掉工作台，双击 Rollback.bat。确认路径后输入 Y 还原最近一次程序备份。只回退程序，数据库与新生成的作品保留。不要直接用备份数据库覆盖正在使用的数据库。用新版本创建的派生任务或回收站操作，建议先在新版完成。
 • 旧文件版本不符、存在源代码冲突或回退时文件再次被修改，工具会停止。不要强制覆盖。可把报错和相对路径发回来，隐去令牌及私人信息。
-• 如果未找到 Python 或缺少依赖，请使用平时能运行工作台的 Python 3.10 以上环境。可在解压目录的 cmd 中设置 STUDIO_PYTHON 后再执行 Update.bat，例如
+• 如果未找到 Python 或缺少依赖，请使用平时能运行工作台的 Python 3.11 以上环境。在解压目录的 CMD 中使用实际路径，例如：
   set "STUDIO_PYTHON=D:\myenv\Scripts\python.exe"
-  Update.bat
+  "%STUDIO_PYTHON%" -m pip install -r k2-workbench\requirements.txt
+  Check.bat "D:\Krea Studio\k2-workbench"
+  Update.bat "D:\Krea Studio\k2-workbench"
   如原启动脚本单独设置了 STUDIO_DB 或 STUDIO_PORT，请在同一窗口设为相同值后运行更新。默认端口 8788。
 • k2-workbench 子目录也包含整套程序、前端成品和源码。独立启动时默认使用新数据库，不能据此判断旧图库是否存在。请优先使用更新工具和原启动方式。
+• 提示缺少节点时，下载模型不能解决。先核对 ComfyUI 地址、根目录和节点版本，重启对应服务再点「重新检测」。
+• 如果提示同名模型损坏，先核对文件、备份并移走损坏项，再重试安装。不要覆盖已有的自定义模型。

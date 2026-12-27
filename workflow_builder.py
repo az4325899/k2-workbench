@@ -4,7 +4,25 @@
 纯函数：只依赖传入的快照与尺寸，不读写数据库，方便单测与复用。
 """
 import math
+import re
 from copy import deepcopy
+
+import kandinsky
+import seedvr2
+from workflow import seedvr_settings
+
+
+_SR_MODES = ("seedvr2", "kandinsky")
+
+
+def _restore_image(mode, add, pixels, width, height, seed, *, src_width, src_height,
+                   seedvr_color, seedvr_strength, crop=False):
+    """独立图片放大仅接收像素，不沿用首采的 LoRA 和文本条件。"""
+    if mode == "kandinsky":
+        return kandinsky.append_stage(add, pixels, width, height, seed, crop=crop,
+                                      src_width=src_width, src_height=src_height)
+    return seedvr2.append_stage(add, pixels, width, height, seed, crop=crop,
+                                color=seedvr_color, strength=seedvr_strength)
 
 
 def sampling_stages(graph: dict) -> list[dict]:
@@ -29,6 +47,8 @@ def sampling_stages(graph: dict) -> list[dict]:
             "sampler": data.get("sampler_name"), "scheduler": data.get("scheduler"),
             "negativeMode": {"CLIPTextEncode": "text", "ConditioningZeroOut": "zero"}.get(kind, "unknown"),
         })
+        if kind == "SeedVR2Conditioning":
+            stages[-1].update(engine="seedvr2", negativeMode="seedvr2")
     return stages
 
 
@@ -37,7 +57,11 @@ def effective_snapshot(snapshot: dict) -> dict:
     if not isinstance(snapshot, dict):
         return {}
     graph = snapshot.get("workflow") or {}
-    derived = [k for k in ("hires", "inpaint", "refine") if isinstance(snapshot.get(k), dict) and snapshot[k]]
+    derived = [k for k in ("hires", "inpaint", "refine", "img2img")
+               if isinstance(snapshot.get(k), dict) and snapshot[k]]
+    if snapshot.get("upMode") == "seedvr2" and isinstance(graph, dict) and (
+            "seedvrColor" not in snapshot or "seedvrStrength" not in snapshot):
+        snapshot = {**seedvr_settings(graph), **snapshot}
     if not derived or not isinstance(graph, dict):
         return snapshot
     # 早期快照会继承上一步的 hires/inpaint/refine 标记，实际载入路径标明本轮操作。
@@ -47,17 +71,26 @@ def effective_snapshot(snapshot: dict) -> dict:
     result = {k: v for k, v in snapshot.items() if k not in derived}
     meta = dict(snapshot[current])
     stages = sampling_stages(graph)
+    if not stages and current == "hires" and kandinsky.is_graph(graph):
+        meta["scaleMode"] = "kandinsky"
     if stages:
         params = {k: stages[0][k] for k in ("cfg", "sampler", "scheduler", "steps", "denoise", "seed")
                   if stages[0].get(k) is not None}
         result.update(params)
         meta.update(params)
+        if current == "img2img" and "denoise" in params:
+            meta["strength"] = params["denoise"]
         if current == "hires":
             # 旧版本只在 hires 内保存实际参数，顶层和 up* 仍然是源图的值。
             for field, value in (("upSteps", "steps"), ("upCfg", "cfg"), ("upDen", "denoise"),
                                  ("upSampler", "sampler"), ("upScheduler", "scheduler")):
                 if value in params:
                     result[field] = params[value]
+            if stages[0].get("engine") == "seedvr2":
+                meta["scaleMode"] = "seedvr2"
+                for key, value in seedvr_settings(graph).items():
+                    meta.setdefault(key, result.get(key, value))
+                    result.setdefault(key, meta[key])
             meta.setdefault("scaleMode", "latent" if any(
                 isinstance(n, dict) and n.get("class_type") == "LatentUpscale" for n in graph.values()) else "pixel")
     result[current] = meta
@@ -86,6 +119,8 @@ def replay_workflow(source: dict, seed: int, prefix: str, loras: list[dict] | No
     graph = deepcopy(source)
     stages = sampling_stages(graph)
     saves = [n["inputs"] for n in graph.values() if n.get("class_type") == "SaveImage"]
+    if not stages and kandinsky.is_graph(graph):
+        raise ValueError("Kandinsky 图片放大不使用采样种子和 LoRA，请从源作品重新发起放大")
     if not stages or not saves or any(type(s["seed"]) is not int for s in stages):
         raise ValueError("缺少可重放的采样或保存节点")
     delta = seed - stages[0]["seed"]
@@ -97,7 +132,11 @@ def replay_workflow(source: dict, seed: int, prefix: str, loras: list[dict] | No
         save["filename_prefix"] = prefix
     if loras is not None:
         # 只在明确改变挂载时改线；保留原条件节点与遮罩路径。
-        samplers = [graph[s["node"]]["inputs"] for s in stages]
+        samplers = [graph[s["node"]]["inputs"] for s in stages if s.get("engine") != "seedvr2"]
+        if not samplers:
+            if loras:
+                raise ValueError("SeedVR2 后置放大不加载 LoRA，请从源作品调整")
+            return graph
         encoders = [n["inputs"] for n in graph.values() if n["class_type"] == "CLIPTextEncode"]
         old = {key for key, node in graph.items() if node["class_type"] in ("LoraLoader", "LoraLoaderModelOnly")}
 
@@ -132,7 +171,7 @@ def _text_negative(cfg, disabled):
 
 def extreme_canvas(snap: dict, w: int, h: int, fw: int, fh: int) -> tuple[int, int] | None:
     """Krea 2 超长画幅的首采尺寸。按正常比例首采时返回 None。"""
-    if snap.get("initImage") or snap.get("clipType", "krea2") != "krea2":
+    if snap.get("initImage") or isinstance(snap.get("img2img"), dict) or snap.get("clipType", "krea2") != "krea2":
         return None
     if max(w, h) < 3 * min(w, h) and max(fw, fh) < 3 * min(fw, fh):
         return None
@@ -146,7 +185,8 @@ def build_workflow(snap: dict, prompt: str, neg: str, seed: int, w: int, h: int,
                    fw: int, fh: int, loras: list[dict], prefix: str) -> dict:
     unet = snap.get("unet")
     is_gguf = str(unet).lower().endswith(".gguf")
-    direct = str(snap.get("upMode") or "latent").lower() == "direct"
+    mode = str(snap.get("upMode") or "latent").lower()
+    direct = mode == "direct"
     lw, lh = (fw, fh) if direct else (w, h)
     canvas = extreme_canvas(snap, lw, lh, fw, fh)
     lw, lh = canvas or (lw, lh)
@@ -175,8 +215,6 @@ def build_workflow(snap: dict, prompt: str, neg: str, seed: int, w: int, h: int,
         g["5"]["inputs"]["clip"] = co
     g["7"]["inputs"]["model"] = mo
 
-    up = 0.0 if direct else float(snap.get("up") or 1)
-    plan = pass_plan(snap)
     nid = max(60, 30 + len(loras))
 
     def add(cls: str, inputs: dict):
@@ -186,6 +224,31 @@ def build_workflow(snap: dict, prompt: str, neg: str, seed: int, w: int, h: int,
         g[sid] = {"class_type": cls, "inputs": inputs}
         return [sid, 0]
 
+    img = snap.get("img2img")
+    if isinstance(img, dict):
+        # 全图图生图只替换首采起点。不可沿用续采样路径的放大、裁切或额外重绘。
+        digest = img.get("sha256")
+        if (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or img.get("input") != f"studio_img2img/{digest}.png"):
+            raise ValueError("图生图输入文件名与快照摘要不符")
+        source = img.get("fromW"), img.get("fromH")
+        if (any(type(n) is not int or n <= 0 for n in (*source, fw, fh))
+                or fw % 16 or fh % 16 or (img.get("w"), img.get("h")) != (fw, fh)):
+            raise ValueError("图生图尺寸无效，目标宽高须与快照一致并对齐至 16 像素")
+        strength = img.get("strength")
+        if type(strength) not in (int, float) or not 0 < strength <= 1:
+            raise ValueError("图生图重绘强度须大于 0 且不超过 1")
+        pixels = add("LoadImage", {"image": img["input"]})
+        if source != (fw, fh):
+            pixels = add("ImageScale", {"image": pixels, "width": fw, "height": fh,
+                                        "upscale_method": "lanczos", "crop": "disabled"})
+        del g["6"]
+        g["7"]["inputs"].update(latent_image=add("VAEEncode", {"pixels": pixels, "vae": ["3", 0]}),
+                                 denoise=float(strength))
+        return g
+
+    up = 0.0 if direct else float(snap.get("up") or 1)
+    plan = pass_plan(snap)
     if init_name:
         # 图生图续采样：从已有图片开始，每轮「latent 放大 + 重采样」直到目标轮次
         pixels = add("LoadImage", {"image": init_name})
@@ -209,6 +272,13 @@ def build_workflow(snap: dict, prompt: str, neg: str, seed: int, w: int, h: int,
         return g
 
     head = ["8", 0]
+    if mode in _SR_MODES:
+        # 使用实际首采画布：超长画幅可能已调整，不能用最终目标倒推输入尺寸。
+        g["9"]["inputs"]["images"] = _restore_image(
+            mode, add, head, fw, fh, seed + 11, src_width=lw, src_height=lh, crop=bool(canvas),
+            seedvr_color=snap.get("seedvrColor", seedvr2.DEFAULT_COLOR),
+            seedvr_strength=snap.get("seedvrStrength", seedvr2.DEFAULT_STRENGTH))
+        return g
     if up > 1:
         manual_size = (int(snap.get("outW") or 0) >= 64 and int(snap.get("outH") or 0) >= 64)
         if canvas or manual_size or snap.get("importOutputEdge") or snap.get("importNativeEdge"):
@@ -254,17 +324,31 @@ def build_workflow(snap: dict, prompt: str, neg: str, seed: int, w: int, h: int,
     g["9"]["inputs"]["images"] = head
     return g
 
+
+def _base_recipe(source: dict):
+    """派生重绘只拿首采模型和对应的 VAE；冻结图节点顺序不保证与执行顺序一致。"""
+    stages = sampling_stages(source)
+    base = next((s["node"] for s in stages if s.get("engine") != "seedvr2"
+                 and source[s["node"]]["class_type"] == "KSampler"), None)
+    if base is None and any(s.get("engine") == "seedvr2" for s in stages):
+        raise ValueError("SeedVR2 后置放大不包含原始模型链，请从源作品发起重绘")
+    if base is None and kandinsky.is_graph(source):
+        raise ValueError("Kandinsky 后置放大不包含原始模型链，请从源作品发起重绘")
+    sampler = source.get(base, {}).get("inputs")
+    decoders = [n["inputs"] for n in source.values() if n.get("class_type") in ("VAEDecode", "VAEDecodeTiled")]
+    decoder = next((d for d in decoders if d.get("samples") == [base, 0]), decoders[0] if decoders else None)
+    if not sampler or not decoder or not {"model", "positive", "negative"} <= sampler.keys() or "vae" not in decoder:
+        raise ValueError("原作品缺少可复用的采样或 VAE 节点")
+    return sampler, decoder["vae"]
+
+
 def build_refine_workflow(source: dict, image: str | None, seed: int, width: int, height: int,
                           steps: int, denoise: float, prefix: str) -> dict:
     """复用作品工作流实际的模型、LoRA 与条件链。
 
     image 有值 → 以原图为起点放大重绘（img2img）；image 为 None → 同参数在该尺寸重新出图（txt2img）。
     """
-    sampler = next((node["inputs"] for node in source.values() if node.get("class_type") == "KSampler"), None)
-    decoder = next((node["inputs"] for node in source.values()
-                    if node.get("class_type") in ("VAEDecode", "VAEDecodeTiled")), None)
-    if not sampler or not decoder or not {"model", "positive", "negative"} <= sampler.keys() or "vae" not in decoder:
-        raise ValueError("原作品缺少可复用的采样或 VAE 节点")
+    sampler, vae = _base_recipe(source)
     graph = {}
 
     def keep(value):
@@ -279,7 +363,6 @@ def build_refine_workflow(source: dict, image: str | None, seed: int, width: int
         for item in node.get("inputs", {}).values():
             keep(item)
 
-    vae = decoder["vae"]
     for link in (sampler["model"], sampler["positive"], sampler["negative"], vae):
         keep(link)
     if any(not isinstance(link, list) or not link or link[0] not in graph
@@ -396,11 +479,7 @@ def build_inpaint_workflow(source: dict, image: str, mask: str, plan: dict,
     原图未涂抹区域由 ImageCompositeMasked 用原像素回贴，保证不经过 VAE 往返。
     prompt_text / negative_text 为 None 时沿用原作品条件链；给了文本则用原 CLIP 输入新建文本编码。
     """
-    sampler = next((node["inputs"] for node in source.values() if node.get("class_type") == "KSampler"), None)
-    decoder = next((node["inputs"] for node in source.values()
-                    if node.get("class_type") in ("VAEDecode", "VAEDecodeTiled")), None)
-    if not sampler or not decoder or not {"model", "positive", "negative"} <= sampler.keys() or "vae" not in decoder:
-        raise ValueError("原作品缺少可复用的采样或 VAE 节点")
+    sampler, vae = _base_recipe(source)
     graph = {}
 
     def keep(value):
@@ -415,7 +494,6 @@ def build_inpaint_workflow(source: dict, image: str, mask: str, plan: dict,
         for item in node.get("inputs", {}).values():
             keep(item)
 
-    vae = decoder["vae"]
     for link in (sampler["model"], sampler["positive"], sampler["negative"], vae):
         keep(link)
     if any(not isinstance(link, list) or not link or link[0] not in graph
@@ -492,51 +570,140 @@ def hires_safe_size(width: int, height: int, max_edge: int = 2880,
     return {"w": sw, "h": sh, "scale": round(scale, 4)}
 
 
+HIRES_AI_MAX = 16384
+
+
+def _tile_layout(w: int, h: int, mode: str, scale: float) -> dict:
+    """坐标统一用成品像素表示；整行裁剪与分块均落在模型输入网格上。"""
+    from hires_tiles import boxes
+    factor = 4 if mode == "kandinsky" and scale > 2 and not (w % 4 or h % 4) else 2
+    side = 1536 if mode == "seedvr2" else 2048
+    overlap = 160 if mode == "seedvr2" else 192
+
+    def fit(n):
+        # 均匀分摊最后一块的空余，避免只多出几个像素时重复计算整块。
+        count = max(1, math.ceil((n - overlap) / (side - overlap)))
+        span = min(n, math.ceil((n + overlap * (count - 1)) / (count * 32)) * 32)
+        # Kandinsky Flash 的 VAE 在 1792 以内沿该轴最多二分，1792 恰好
+        # 分成两个 1024。增至 1824 时改为三个 784，降低单次编解码峰值。
+        # 只为本地精绘调整外块上下文；不改画布、模型、倍率或旧任务快照。
+        if mode == "localpaint" and max(w, h) <= 8192 and n >= 1824 and 1760 <= span <= 1792:
+            return 1824
+        return span
+
+    layout = dict(width=w, height=h, tileW=fit(w), tileH=fit(h), overlap=overlap, factor=factor)
+    rects = boxes(layout)
+    cols = sum(y == 0 for _, y, _, _ in rects)
+    layout.update(cols=cols, rows=len(rects) // cols, count=len(rects))
+    return layout
+
+
 def hires_plan(width: int, height: int, scale: float = 1.35, rounds: int = 1,
-               mode: str = "latent", up_max: int = 4096) -> dict:
-    """后置二采的逐轮尺寸规划（8 对齐，等比；超上限直接拒绝，不静默缩水）。"""
+               mode: str = "latent", up_max: int = 4096, *, long_edge: int | None = None) -> dict:
+    """后置二采尺寸规划：传统重绘对齐 8 像素，独立图片放大只需要偶数目标。"""
     width, height = int(width), int(height)
-    if width < 64 or height < 64 or max(width, height) > 4096:
-        raise ValueError("源图尺寸超出后置二采范围（64–4096）")
-    if not (1.05 <= float(scale) <= 2.0):
-        raise ValueError("每轮放大倍率需在 1.05–2.0 之间")
+    ai = mode in _SR_MODES or mode == "localpaint"
+    ceiling = HIRES_AI_MAX if ai else 4096
+    if width < 64 or height < 64 or max(width, height) > ceiling:
+        raise ValueError(f"源图尺寸超出放大范围（64–{ceiling}）")
+    if mode == "localpaint" and max(width, height) > 8192:
+        raise ValueError("原画级精绘请使用长边不超过 8192 px 的原图")
+    limit = 4.0 if mode in ("kandinsky", "localpaint") else 2.0
+    if long_edge is not None:
+        if not ai or long_edge not in (4096, 8192, 15360, 16384):
+            raise ValueError("仅 AI 图片放大支持指定长边 4096、8192、15360、16384")
+        if long_edge <= max(width, height):
+            raise ValueError("指定长边必须大于原图长边")
+        scale = long_edge / max(width, height)
+        up_max = ceiling
+    elif not (1.05 <= float(scale) <= limit):
+        raise ValueError(f"每轮放大倍率需在 1.05–{limit} 之间")
     rounds = int(rounds)
     if rounds not in (1, 2):
         raise ValueError("后置二采轮次只支持 1–2 轮")
-    if mode not in ("latent", "pixel"):
+    if mode not in ("latent", "pixel") and not ai:
         raise ValueError("不支持的放大模式")
-    up_max = max(2048, min(8192, int(up_max)))
+    if ai:
+        rounds = 1
+    up_max = max(2048, min(ceiling, int(up_max)))
     targets, w, h = [], width, height
     for _ in range(rounds):
-        nw = max(64, int(round(w * float(scale) / 8.0)) * 8)
-        nh = max(64, int(round(nw * h / float(w) / 8.0)) * 8)
-        if max(nw, nh) > up_max or max(nw, nh) > 4096:
-            raise ValueError(f"二采后长边 {max(nw, nh)}px 超过上限 {min(up_max, 4096)}px："
+        if ai:
+            nw, nh = (round(n * float(scale) / 2) * 2 for n in (w, h))
+        else:
+            nw = max(64, int(round(w * float(scale) / 8.0)) * 8)
+            nh = max(64, int(round(nw * h / float(w) / 8.0)) * 8)
+        if max(nw, nh) > up_max:
+            raise ValueError(f"放大后长边 {max(nw, nh)}px 超过上限 {up_max}px："
                              f"调小倍率或轮次")
         targets.append({"w": nw, "h": nh})
         w, h = nw, nh
-    return {"scale": round(float(scale), 3), "rounds": rounds, "mode": mode,
-            "width": width, "height": height, "targets": targets,
-            "outW": targets[-1]["w"], "outH": targets[-1]["h"], "upMax": up_max}
+    result = {"scale": round(float(scale), 3), "rounds": rounds, "mode": mode,
+              "width": width, "height": height, "targets": targets,
+              "outW": w, "outH": h, "upMax": up_max}
+    if mode == "localpaint" and max(w, h) > 2048:
+        result["tileLayout"] = _tile_layout(w, h, mode, 2)
+    elif ai and max(w, h) > 4096:
+        result["tileLayout"] = _tile_layout(w, h, mode, float(scale))
+    return result
 
 
-def build_hires_workflow(source: dict, image: str, plan: dict, seed: int,
-                         denoise: float, denoise2: float, steps: int,
+def build_hires_workflow(source: dict, image: str, plan: dict, seed: int | None,
+                         denoise: float | None, denoise2: float | None, steps: int | None,
                          cfg: float | None, prefix: str,
                          sampler: str | None = None, scheduler: str | None = None,
-                          final_w: int | None = None, final_h: int | None = None,
-                          *, negative_text: str | None = None, disable_negative: bool = False) -> dict:
-    """后置二采：以成品图为起点逐轮放大重采样（latent 或像素放大），不改模型/LoRA/条件链。
+                         final_w: int | None = None, final_h: int | None = None,
+                         *, negative_text: str | None = None, disable_negative: bool = False,
+                         seedvr_color: str = seedvr2.DEFAULT_COLOR,
+                         seedvr_strength: int = seedvr2.DEFAULT_STRENGTH,
+                         prepared: tuple[dict, list] | None = None) -> dict:
+    """后置二采：从成品图单次独立放大，或复用原模型链逐轮重采样。
 
     image 为 ComfyUI input 下的相对路径；plan 来自 hires_plan()。
     每轮 VAEEncodeTiled → 放大 → KSampler → VAEDecodeTiled，第二轮的起点是第一轮的解码结果。
     """
-    sampler_in = next((node["inputs"] for node in source.values() if node.get("class_type") == "KSampler"), None)
-    decoder = next((node["inputs"] for node in source.values()
-                    if node.get("class_type") in ("VAEDecode", "VAEDecodeTiled")), None)
-    if not sampler_in or not decoder or not {"model", "positive", "negative"} <= sampler_in.keys() or "vae" not in decoder:
-        raise ValueError("原作品缺少可复用的采样或 VAE 节点")
-    graph = {}
+    if not plan.get("targets"):
+        raise ValueError("后置二采缺少目标尺寸")
+    graph = dict(prepared[0]) if prepared else {}
+
+    def add(node, inputs):
+        key = str(len(graph) + 1000)
+        while key in graph:
+            key = str(int(key) + 1)
+        graph[key] = {"class_type": node, "inputs": inputs}
+        return [key, 0]
+
+    if plan.get("mode") in _SR_MODES:
+        target = plan["targets"][-1]
+        pixels = prepared[1] if prepared else add("LoadImage", {"image": image})
+        layout = plan.get("tileLayout")
+        if layout:
+            from hires_tiles import boxes
+            # 一行一个输出节点，避免在合成阶段把整张 16K 图和权重图同时塞入显存。
+            # 先统一定位采样网格，再等比例切块；末块左/上回贴与 CPU 羽化端完全一致。
+            factor = layout["factor"]
+            tw, th = layout["tileW"], layout["tileH"]
+            iw, ih = layout["width"] // factor, layout["height"] // factor
+            if (iw, ih) != (plan["width"], plan["height"]):
+                pixels = add("ImageScale", {"image": pixels, "upscale_method": "lanczos",
+                                            "crop": "disabled", "width": iw, "height": ih})
+            for row, (_, top, _, _) in enumerate(boxes(layout)[::layout["cols"]]):
+                strip = add("ImageCrop", {"image": pixels, "width": iw, "height": th // factor,
+                                          "x": 0, "y": top // factor})
+                tiles = add("SplitImageToTileList", {"image": strip, "tile_width": max(64, tw // factor),
+                            "tile_height": max(64, th // factor), "overlap": layout["overlap"] // factor})
+                result = _restore_image(plan["mode"], add, tiles, tw, th, seed,
+                                        src_width=tw // factor, src_height=th // factor,
+                                        seedvr_color=seedvr_color, seedvr_strength=seedvr_strength)
+                add("SaveImage", {"images": result, "filename_prefix": f"{prefix}_row{row:02d}"})
+            return graph
+        output = _restore_image(plan["mode"], add, pixels, int(final_w or target["w"]), int(final_h or target["h"]),
+                                seed, src_width=plan["width"], src_height=plan["height"],
+                                seedvr_color=seedvr_color, seedvr_strength=seedvr_strength)
+        add("SaveImage", {"images": output, "filename_prefix": prefix})
+        return graph
+
+    sampler_in, vae = _base_recipe(source)
 
     def keep(value):
         if not (isinstance(value, list) and len(value) == 2 and isinstance(value[0], str)
@@ -550,22 +717,12 @@ def build_hires_workflow(source: dict, image: str, plan: dict, seed: int,
         for item in node.get("inputs", {}).values():
             keep(item)
 
-    vae = decoder["vae"]
     for link in (sampler_in["model"], sampler_in["positive"], sampler_in["negative"], vae):
         keep(link)
     if any(not isinstance(link, list) or not link or link[0] not in graph
            for link in (sampler_in["model"], sampler_in["positive"], sampler_in["negative"], vae)):
         raise ValueError("原作品的模型或提示词条件链不完整")
 
-    def add(node, inputs):
-        key = str(len(graph) + 1000)
-        while key in graph:
-            key = str(int(key) + 1)
-        graph[key] = {"class_type": node, "inputs": inputs}
-        return [key, 0]
-
-    if not plan.get("targets"):
-        raise ValueError("后置二采缺少目标尺寸")
     negative = _stage_negative(source, sampler_in, add, cfg if cfg is not None else sampler_in.get("cfg"),
                                negative_text, disable_negative)
     tile = {"tile_size": 512, "overlap": 64, "temporal_size": 64, "temporal_overlap": 8}
@@ -603,6 +760,8 @@ MIN_UP_STEPS = 4        # 二阶段最少步数：1–3 步会把 LatentUpscale 
 def validate_upscale(s: dict) -> list[str]:
     """二阶参数体检：返回问题列表（空=通过）。不静默改值。"""
     errs = []
+    if str(s.get("upMode") or "").lower() in _SR_MODES:
+        return errs  # 专用单步恢复模型，不受 latent 重绘步数与 denoise 下限约束。
     try:
         up = float(s.get("up") or 1)
         us = int(s.get("upSteps") or 0)
@@ -625,12 +784,12 @@ def pass_plan(s: dict) -> dict:
 
     direct（单阶段直出）只做一次采样：无论遗留的 upPasses 是多少，都不追加放大轮次。
     """
-    direct = str(s.get("upMode") or "latent").lower() == "direct"
+    mode = str(s.get("upMode") or "latent").lower()
     try:
         total = int(s.get("upPasses") or 2)
     except Exception:
         total = 2
-    total = 1 if direct else max(2, min(4, total))
+    total = 1 if mode == "direct" else 2 if mode in _SR_MODES else max(2, min(4, total))
     try:
         factor = float(s.get("upPassFactor") or 1.35)
     except Exception:

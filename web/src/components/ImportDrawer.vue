@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import Icon from './Icon.vue'
+import UpscaleStatus from './UpscaleStatus.vue'
+import { aiModel, aiName, upscaleModels, type UpscaleMode } from '../upscale'
 import LoraPresetMembers from './LoraPresetMembers.vue'
 import { S, refresh, say, sayAction, openBatchTasks } from '../stores/useApp'
 import { api, loraPresetCover, type LoraPreset } from '../api'
@@ -22,7 +24,8 @@ const targetAvailable = computed(() => !!target && S.batches.some(b => b.id === 
 type ImportSettings = {
   prefix: string; suffix: string; replaceFrom: string; replaceTo: string; multiplicity: number
   loraPresetIds: number[]; negAll: string; onDuplicate: 'keep' | 'skip'; cfg?: number; steps?: number
-  secondPass: boolean | null; nativeEdge: number | null; outputEdge: number | null; ratioMode: string
+  secondPass: boolean | null; secondPassMode?: 'latent' | UpscaleMode
+  nativeEdge: number | null; outputEdge: number | null; ratioMode: string
 }
 const importSettingsKey = 'ks_lastImportSettings'
 function readImportSettings(): Partial<ImportSettings> {
@@ -105,7 +108,7 @@ type ImportPreview = {
   duplicate: number
   segments: number
   mismatch: boolean
-  preview: { name: string; ratio: string; seed: number; fw: number; fh: number; passes: number
+  preview: { name: string; ratio: string; seed: number; fw: number; fh: number; passes: number; upMode?: string
     loras: { name: string; weight: number; clipWeight: number }[]; negativeModes: string[]
     finalPrompt: string; finalNegative: string; warnings: string[] }[]
   duplicates: { name: string; task: number; prompt: string }[]
@@ -132,12 +135,17 @@ const effectiveSteps = computed(() => {
   const n = Number(eff.steps)
   return Number.isFinite(n) && n > 0 ? n : '—'
 })
-const secondPass = ref<'inherit' | 'on' | 'off'>(saved.secondPass === true ? 'on' : saved.secondPass === false ? 'off' : 'inherit')
+const secondPass = ref<'inherit' | UpscaleMode | 'on' | 'off'>(saved.secondPass === true
+  ? aiModel(saved.secondPassMode) || 'on'
+  : saved.secondPass === false ? 'off' : 'inherit')
+const modelStatus = ref<InstanceType<typeof UpscaleStatus>>()
+const batchAi = computed(() => aiModel((S.scopeData?.effective || S.settings).upMode))
 const inheritDirect = computed(() => {
   const eff = S.scopeData?.effective || S.settings || {}
-  return eff.upMode === 'direct' || Number(eff.up) <= 1
+  return eff.upMode === 'direct' || (!aiModel(eff.upMode) && Number(eff.up) <= 1)
 })
 const direct = computed(() => secondPass.value === 'off' || (secondPass.value === 'inherit' && inheritDirect.value))
+const ai = computed(() => secondPass.value === 'inherit' ? batchAi.value : aiModel(secondPass.value))
 /** 当前批次生效的二段步数：开启二段前先确认它够用，避免导完才在启动时失败 */
 const effectiveUpSteps = computed(() => {
   const eff = S.scopeData?.effective || S.settings || {}
@@ -145,7 +153,7 @@ const effectiveUpSteps = computed(() => {
   return Number.isFinite(n) ? n : 0
 })
 const secondWarn = computed(() =>
-  !direct.value && effectiveUpSteps.value > 0 && effectiveUpSteps.value < 4
+  !direct.value && !ai.value && effectiveUpSteps.value > 0 && effectiveUpSteps.value < 4
     ? `当前批次的二段步数只有 ${effectiveUpSteps.value}，开启二段会无法启动。请先在右侧「二段」调到 8，或改选「单次直出」。`
     : '')
 const nativeEdge = ref<number | ''>(typeof saved.nativeEdge === 'number' && Number.isInteger(saved.nativeEdge)
@@ -174,6 +182,7 @@ function quickDirect(edge: number) {
 const keepDup = ref(saved.onDuplicate === 'keep')
 const busy = ref(false)
 const readyToImport = computed(() => targetAvailable.value && !cfgInvalid.value && !stepsInvalid.value && !multiInvalid.value
+  && (!ai.value || modelStatus.value?.ready === true)
   && (stepsSupported.value !== false || steps.value === '')
   && !sizeError.value && !activePreset.value && !presetSaving.value
   && (!presetIds.value.length || (!presetLoading.value && !presetError.value)))
@@ -203,7 +212,8 @@ function importBody(): ImportSettings & { batch: number; text: string } {
     negAll: negAll.value, onDuplicate: keepDup.value ? 'keep' : 'skip',
     ...(cfg.value !== '' ? { cfg: cfg.value } : {}),
     ...(steps.value !== '' ? { steps: steps.value } : {}),
-    secondPass: secondPass.value === 'inherit' ? null : secondPass.value === 'on',
+    secondPass: secondPass.value === 'inherit' ? null : secondPass.value !== 'off',
+    secondPassMode: secondPass.value === 'on' ? 'latent' : aiModel(secondPass.value),
     nativeEdge: nativeEdge.value === '' || directPreset.value ? null : nativeEdge.value,
     outputEdge: outputEdge.value === '' ? null : outputEdge.value,
     ratioMode: ratioMode.value,
@@ -283,6 +293,10 @@ async function doImport(start: boolean) {
       if (!schema.ok) throw new Error('无法确认批量导入设置是否受支持')
       const fields = (await schema.json()).components?.schemas?.ImportReq?.properties
       const outputChoices = fields?.outputEdge?.anyOf?.find((item: { enum?: number[] }) => item.enum)?.enum
+      if (body.secondPassMode && !fields?.secondPassMode) {
+        say('请重启新版 Studio 后端以选择二采放大方式。')
+        return
+      }
       if (body.loraPresetIds.length && !fields?.loraPresetIds) {
         say('当前 Studio 后端尚未加载 LoRA 多组导入，重启后可用。')
         return
@@ -392,13 +406,13 @@ async function pickFile(e: Event) {
           <details v-for="(p, i) in currentPreview.preview" :key="i" class="plan-row">
             <summary :title="p.name">
               <span class="pname">{{ p.name }}</span>
-              <span class="mono">{{ p.fw }}×{{ p.fh }} · {{ p.ratio }} {{ p.fw === p.fh ? '方' : p.fw > p.fh ? '横' : '竖' }} · {{ p.passes === 1 ? '直出' : p.passes + ' 次采样' }}</span>
+              <span class="mono">{{ p.fw }}×{{ p.fh }} · {{ p.ratio }} {{ p.fw === p.fh ? '方' : p.fw > p.fh ? '横' : '竖' }} · {{ aiModel(p.upMode) ? aiName(p.upMode) + ' 放大' : p.passes === 1 ? '直出' : p.passes + ' 次采样' }}</span>
               <span class="ptext">{{ p.warnings.length ? '⚠ ' : '' }}{{ p.finalPrompt }}</span>
             </summary>
             <div class="plan-text">
               <b>{{ p.name }} · Seed {{ p.seed }}</b>
               <p>{{ p.finalPrompt }}</p>
-              <p>反向条件　{{ p.negativeModes.map((mode, j) => `${j + 1} 采${mode === 'text' ? '使用文本' : mode === 'zero' ? '置零' : '未知'}`).join(' · ') }}</p>
+              <p>反向条件　{{ p.negativeModes.map((mode, j) => `${j + 1} 采${mode === 'text' ? '使用文本' : mode === 'zero' ? '置零' : mode === 'seedvr2' ? '用 SeedVR2 固定条件' : '未知'}`).join(' · ') }}</p>
               <p v-if="p.finalNegative">反向文本　{{ p.finalNegative }}</p>
               <p v-if="!p.loras.length">无 LoRA</p>
               <p v-for="(lora, index) in p.loras" :key="index">{{ index + 1 }}. {{ lora.name }} · 模型 {{ lora.weight }} · CLIP {{ lora.clipWeight }}</p>
@@ -476,10 +490,12 @@ async function pickFile(e: Event) {
           <div>
             <label class="lbl" for="import-second">二次采样</label>
             <select id="import-second" v-model="secondPass">
-              <option value="inherit">沿用批次设置 · {{ inheritDirect ? '直出' : '放大后重绘' }}</option>
-              <option value="on">二次采样 · 放大后重绘（更慢）</option>
+              <option value="inherit">沿用批次设置 · {{ inheritDirect ? '直出' : batchAi ? aiName(batchAi) + ' 放大' : '放大后重绘' }}</option>
+              <option v-for="(model, key) in upscaleModels" :key="key" :value="key">{{ model.label }}</option>
+              <option value="on">二次采样 · 放大后重绘</option>
               <option value="off">单次直出 · 不放大、不重绘</option>
             </select>
+            <UpscaleStatus v-if="ai" :key="ai" :mode="ai" ref="modelStatus" />
             <small v-if="secondWarn" class="hint cfg-hint warn" role="alert">{{ secondWarn }}</small>
           </div>
           <div>
@@ -523,7 +539,7 @@ async function pickFile(e: Event) {
                 当前服务仅支持批次步数（{{ effectiveSteps }} 步）。待队列结束后重启 Studio 即可自定义。
                 <button v-if="steps !== ''" class="tiny" type="button" @click="steps = ''">沿用批次</button>
               </template>
-              <template v-else>{{ stepsInvalid ? '请输入 1–80 的整数' : `主采样步数，当前批次为 ${effectiveSteps} 步，二段步数不变` }}</template>
+              <template v-else>{{ stepsInvalid ? '请输入 1–80 的整数' : `主采样步数，当前批次为 ${effectiveSteps} 步${ai ? '，不改变放大模型参数' : '，二段步数不变'}` }}</template>
             </small>
           </div>
           <div style="grid-column:1/-1"><label class="lbl">通用反向提示词（仅本次导入）</label>

@@ -25,7 +25,7 @@ import threading
 import time
 from typing import Any, Literal, Optional
 
-from fastapi import (FastAPI, File, HTTPException, Query, Request, UploadFile,
+from fastapi import (FastAPI, File, Form, HTTPException, Query, Request, UploadFile,
                      WebSocket, WebSocketDisconnect)
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -34,14 +34,19 @@ from pydantic import BaseModel, Field
 from PIL import Image, ImageChops, ImageFilter
 
 import core
+import image_input
+import kandinsky
+import local_paint
 import meta_reader
+from model_install import Installer
+import seedvr2
 import studio_files
-from workflow_builder import (build_hires_workflow, build_inpaint_workflow,
+from workflow_builder import (HIRES_AI_MAX, build_hires_workflow, build_inpaint_workflow,
                               build_refine_workflow, effective_snapshot, hires_plan, hires_safe_size,
                               inpaint_plan, replay_workflow, sampling_stages)
 from core import DB, SCH, notes, lora_lib, parse_prompts, now, jload, LORA_NOTES, SAMPLES
 
-APP_VERSION = "2.11.0"
+APP_VERSION = "2.12.0"
 
 from contextlib import asynccontextmanager
 
@@ -87,6 +92,7 @@ class ImportReq(BaseModel):
     cfg: float | None = Field(None, ge=0, le=20)
     steps: int | None = Field(None, ge=1, le=80)
     secondPass: bool | None = None
+    secondPassMode: Literal["latent", "seedvr2", "kandinsky"] | None = None
     nativeEdge: int | None = Field(None, ge=256, le=4096)
     outputEdge: Literal[1024, 1440, 1920, 2560, 3072, 3840] | None = None
     ratioMode: Literal["source", "random", "1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "16:9", "9:16"] = "source"
@@ -155,9 +161,19 @@ class InpaintReq(BaseModel):
     batch: int | None = Field(default=None, gt=0)
 
 
-class HiresReq(BaseModel):
-    scale: float = Field(default=1.35, ge=1.1, le=2.0)
+class HiresScaleReq(BaseModel):
+    # 固定长边仅供独立 AI 放大；普通倍率与生成阶段参数继续按原引擎限制校验。
+    longEdge: Literal[4096, 8192, 15360, 16384] | None = None
+    mode: Literal["latent", "pixel", "seedvr2", "kandinsky", "localpaint"] = "latent"
+    scale: float = Field(default=1.35, ge=1.1, le=4.0)
     rounds: int = Field(default=1, ge=1, le=2)
+    large: Literal["safe", "full"] = "safe"
+
+
+class HiresReq(HiresScaleReq):
+    paint: local_paint.Options | None = None
+    seedvrColor: Literal["wavelet", "lab", "adain", "none"] = seedvr2.DEFAULT_COLOR
+    seedvrStrength: int = Field(default=seedvr2.DEFAULT_STRENGTH, ge=0, le=100, strict=True)
     denoise: float = Field(default=0.42, ge=0.2, le=0.6)
     denoise2: float | None = Field(default=None, ge=0.2, le=0.6)
     steps: int | None = Field(default=None, ge=4, le=40)
@@ -166,9 +182,13 @@ class HiresReq(BaseModel):
     scheduler: str | None = None
     seedMode: Literal["keep", "new", "fixed"] = "keep"
     seed: int | None = Field(default=None, ge=0, le=2**63 - 1)
-    mode: Literal["latent", "pixel"] = "latent"
-    large: Literal["safe", "full"] = "safe"
     batch: int | None = Field(default=None, gt=0)
+
+
+class HiresUploadReq(HiresReq):
+    # 外部图片只有像素，没有可用于潜空间/像素重绘的工作流或原批次。
+    mode: Literal["seedvr2", "kandinsky", "localpaint"]
+    batch: int = Field(gt=0)
 
 
 class ExportReq(BaseModel):
@@ -194,6 +214,61 @@ def ok(**kw):
 
 
 # ------------------------------------------------------------------ 基础
+_installer = Installer()
+Upscaler = Literal["seedvr2", "kandinsky", "localpaint"]
+
+
+class InstallAction(BaseModel):
+    # Never accept a URL, destination, command or other client-supplied install option.
+    model_config = {"extra": "forbid"}
+
+
+@app.get("/api/upscale/{mode}/install")
+def install_status(mode: Upscaler):
+    return _installer.request(mode, core.upscale_root(), core.COMFY)
+
+
+@app.post("/api/upscale/{mode}/install")
+def install_model(mode: Upscaler, body: InstallAction):
+    return _installer.request(mode, core.upscale_root(), core.COMFY, "start")
+
+
+@app.post("/api/upscale/{mode}/install/cancel")
+def cancel_model_install(mode: Upscaler, body: InstallAction):
+    return _installer.request(mode, core.upscale_root(), core.COMFY, "cancel")
+
+
+@app.get("/api/seedvr2/status")
+def seedvr2_status():
+    status = seedvr2.status(core.COMFY)
+    _installer.observe_seed(core.upscale_root(), status)
+    return status
+
+
+@app.get("/api/kandinsky/status")
+def kandinsky_status():
+    return kandinsky.status(core.COMFY)
+
+
+@app.get("/api/localpaint/status")
+def localpaint_status():
+    return local_paint.status(core.upscale_root(), core.COMFY)
+
+
+def _check_upscale_graph(graph: dict):
+    try:
+        core.check_upscale_graph(graph)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+def _seedvr_values(values, *, legacy=False):
+    try:
+        return core.seedvr_color_settings(values, legacy=legacy)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 def _models_bundle() -> dict:
     """并行取模型列表：ComfyUI 离线时整体只等一次超时，而不是串行 4 次。"""
     from concurrent.futures import ThreadPoolExecutor
@@ -212,7 +287,9 @@ def _models_bundle() -> dict:
     with ThreadPoolExecutor(max_workers=len(jobs)) as ex:
         futs = {k: ex.submit(safe, *v) for k, v in jobs.items()}
         out = {k: f.result() for k, f in futs.items()}
-    out["unet"] = sorted(set(out["unet"] + out["unet_gguf"]))
+    # 图片放大模型由二阶段单独加载，不作为首采文生图模型或 VAE。
+    out["unet"] = sorted(set(out["unet"] + out["unet_gguf"]).difference(core.UPSCALE_MODELS))
+    out["vae"] = [name for name in out["vae"] if name not in core.UPSCALE_VAES]
     return out
 
 
@@ -503,7 +580,7 @@ def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", rati
             f"i.seconds,i.rating,i.fav,i.meta_ok,i.created_at,t.name,"
             f"CASE WHEN json_valid(i.snapshot) THEN CASE WHEN json_type(i.snapshot,'$.hires')='object' "
             f"OR json_type(i.snapshot,'$.inpaint')='object' OR json_type(i.snapshot,'$.refine')='object' "
-            f"THEN i.snapshot END END AS derived,"
+            f"OR json_type(i.snapshot,'$.img2img')='object' THEN i.snapshot END END AS derived,"
             f"CASE WHEN json_valid(i.snapshot) THEN json_extract(i.snapshot,'$.unet') END AS s_unet,"
             f"CASE WHEN json_valid(i.snapshot) THEN json_extract(i.snapshot,'$.steps') END AS s_steps,"
             f"CASE WHEN json_valid(i.snapshot) THEN json_extract(i.snapshot,'$.cfg') END AS s_cfg,"
@@ -527,8 +604,10 @@ def images(batch: int = 0, rating: int = -1, fav: int = -1, lora: str = "", rati
                 resolved = effective_snapshot(json.loads(raw))
                 row["summary"].update({k: resolved[k] for k in ("sampler", "scheduler", "steps", "cfg")
                                        if k in resolved})
-                row["summary"]["operation"] = next((k for k in ("hires", "inpaint", "refine")
+                row["summary"]["operation"] = next((k for k in ("hires", "inpaint", "refine", "img2img")
                                                       if resolved.get(k)), None)
+                if resolved.get("hires"):
+                    row["summary"]["scaleMode"] = resolved["hires"].get("scaleMode")
     else:
         rows = DB.q(f"SELECT i.*, t.name FROM images i LEFT JOIN tasks t ON t.id=i.task_id{w}"
                     f" ORDER BY {order} LIMIT ? OFFSET ?", tuple(args) + (lim, off))
@@ -1112,7 +1191,7 @@ def matrix_run(r: MatrixReq):
             raise HTTPException(400, "作品没有完整的基础参数快照")
         if not all(isinstance(item, dict) and item.get("name") for item in source["loras"]):
             raise HTTPException(400, "作品的 LoRA 快照不完整")
-        if source.get("initImage") or source.get("refine") or source.get("inpaint") or source.get("hires"):
+        if source.get("img2img") or source.get("initImage") or source.get("refine") or source.get("inpaint") or source.get("hires"):
             raise HTTPException(400, "请选择由文生图生成的作品作为实验基础")
         base = {**core.DEFAULTS, **source, "outDir": base.get("outDir") or "",
                 "stripMetadata": base.get("stripMetadata", False)}
@@ -1137,6 +1216,8 @@ def matrix_run(r: MatrixReq):
         if r.axisX.key in ("loraWeight", "loraToggle") and not any(
                 item.get("name") == r.axisX.lora for item in source["loras"]):
             raise HTTPException(400, "请选择原作品已挂载的 LoRA")
+    if base.get("upMode") in core.UPSCALE_ENGINES and "upDen" in (r.axisX.key, r.axisY.key):
+        raise HTTPException(400, "当前使用图片放大模型，不能比较二段 denoise")
     if single and r.axisX.key == "upDen" and (base.get("upMode") == "direct" or float(base.get("up") or 1) <= 1):
         raise HTTPException(400, "当前配置未启用二采，无法比较二段 denoise")
     if r.negDisabled is not None:
@@ -1625,6 +1706,23 @@ def assets_organize_undo(p: dict | None = None):
     return ok(restored=len(back), failed=len(fail))
 
 
+def _png_settings(meta, warn):
+    if meta.get("unet") in core.UPSCALE_MODELS:
+        warn.append("这张图片仅做了模型放大，请从源作品复用文生图参数")
+        return {}
+    keys = ["unet", "clip", "vae", "steps", "cfg", "sampler", "scheduler", "up", "upSteps", "upDen", "pxScale"]
+    patch = {k: meta[k] for k in keys if k in meta}
+    if meta.get("upMode") in core.UPSCALE_ENGINES:
+        patch.update(upMode=meta["upMode"], upPasses=2)
+        if meta["upMode"] == "seedvr2":
+            patch.update(_seedvr_values(meta, legacy=True))
+        patch.pop("upSteps", None)
+        patch.pop("upDen", None)
+    if meta.get("loras"):
+        patch.update(loraMode="fixed", loraFixed=meta["loras"])
+    return patch
+
+
 @app.post("/api/png/apply")
 def png_apply(p: dict):
     """浏览器已解析出元数据时，直接校验并应用（拖入 PNG 用）。"""
@@ -1642,11 +1740,7 @@ def png_apply(p: dict):
                 warn.append(f"缺少 LoRA：{l['name']}")
     except Exception:
         pass
-    keys = ["unet", "clip", "vae", "steps", "cfg", "sampler", "scheduler", "up", "upSteps", "upDen", "pxScale"]
-    patch = {k: meta[k] for k in keys if k in meta}
-    if meta.get("loras"):
-        patch["loraMode"] = "fixed"
-        patch["loraFixed"] = meta["loras"]
+    patch = _png_settings(meta, warn)
     if p.get("apply") and not warn:
         bid = int(p.get("batch") or 0)
         if p.get("scope") == "global":
@@ -1693,7 +1787,9 @@ async def meta_from_file(file: UploadFile = File(...), apply: int = 0, batch: in
     if model:
         base = os.path.basename(model.replace("\\", "/"))
         hit = next((u for u in unets if base and (base.lower() in u.lower() or u.lower() in base.lower())), "")
-        if hit:
+        if hit in core.UPSCALE_MODELS:
+            warn.append("这张图片仅做了模型放大，请从源作品复用文生图参数")
+        elif hit:
             patch["unet"] = hit
         else:
             warn.append(f"缺少 UNet：{base}")
@@ -1761,11 +1857,7 @@ def png_import(p: dict):
     for l in (meta.get("loras") or []):
         if l.get("name") and l["name"] not in lora_lib():
             warn.append(f"缺少 LoRA：{l['name']}")
-    keys = ["unet", "clip", "vae", "steps", "cfg", "sampler", "scheduler", "up", "upSteps", "upDen", "pxScale"]
-    patch = {k: meta[k] for k in keys if k in meta}
-    if meta.get("loras"):
-        patch["loraMode"] = "fixed"
-        patch["loraFixed"] = meta["loras"]
+    patch = _png_settings(meta, warn)
     if apply_now and not warn:
         if scope == "global":
             DB.set_settings(patch)
@@ -2084,6 +2176,13 @@ def image_detail(id: int):
     except Exception as e:
         _fm = {"source": "unknown", "error": str(e), "missing": []}
 
+    # 纯图片放大无需提示词，ImageSR 也没有步骤、采样器和种子。
+    expected = {"unet": snap.get("unet")}
+    mode = (snap.get("hires") or {}).get("scaleMode")
+    if mode != "kandinsky":
+        expected.update(steps=snap.get("steps"), sampler=snap.get("sampler"), seed=im.get("seed"))
+    if mode not in core.UPSCALE_ENGINES:
+        expected["final_prompt"] = final_prompt
     detail = {
         "image": {k: im.get(k) for k in ("id", "task_id", "batch_id", "w", "h", "seed", "path", "thumb",
                                          "rating", "fav", "seconds", "created_at", "meta_ok")},
@@ -2108,6 +2207,7 @@ def image_detail(id: int):
             "up": snap.get("up"), "upMode": snap.get("upMode"), "upPasses": snap.get("upPasses"),
             "upSteps": snap.get("upSteps"), "upDen": snap.get("upDen"),
             "upCfg": snap.get("upCfg"), "upSampler": snap.get("upSampler"), "upScheduler": snap.get("upScheduler"),
+            **core.upscale_metadata(snap),
             "pxScale": snap.get("pxScale"), "bw": snap.get("bw"), "bh": snap.get("bh"),
             "fw": snap.get("fw"), "fh": snap.get("fh"), "ratio": snap.get("ratio"),
             "vramPolicy": snap.get("vramPolicy"),
@@ -2117,16 +2217,14 @@ def image_detail(id: int):
         "samplingStages": sampling_stages(snap.get("workflow")),
         "sourceImageId": snap.get("derived_from_image") or created_from.get("sourceImageId"),
         "hires": snap.get("hires"), "inpaint": snap.get("inpaint"), "refine": snap.get("refine"),
+        "img2img": snap.get("img2img"),
         "created_from": created_from,
         "disableNeg": bool(snap.get("disableNeg")),
         "stripMetadata": snap.get("stripMetadata") is True,
         "meta_ok": im.get("meta_ok"),
         "file_meta": _fm,
         "snapshot_source": snap_src,
-        "missing": sorted([k for k, v in {
-            "unet": snap.get("unet"), "steps": snap.get("steps"), "sampler": snap.get("sampler"),
-            "seed": im.get("seed"), "final_prompt": final_prompt,
-        }.items() if v in (None, "") or (v == 0 and k != "seed")]),
+        "missing": sorted(k for k, v in expected.items() if v in (None, "") or (v == 0 and k != "seed")),
     }
     return detail
 
@@ -2498,12 +2596,20 @@ def image_reuse(p: dict):
     if not raw:
         raise HTTPException(404, "该作品没有参数快照")
     snap = effective_snapshot(json.loads(raw))
+    if snap.get("unet") in core.UPSCALE_MODELS and "params" in parts:
+        raise HTTPException(409, "这张图片仅做了模型放大，请从源作品复用文生图参数")
     keys = ["unet", "clip", "clipType", "vae", "steps", "cfg", "sampler", "scheduler", "denoise",
             "up", "upSteps", "upDen", "upCfg", "upSampler", "upScheduler", "upMax",
             "upPasses", "upPassFactor", "upPassDenoise", "upPassSteps", "upPassMax",
             "pxScale", "ratio", "outW", "outH", "injectTrigger", "sharpen", "seed"]
     patch = {k: snap[k] for k in keys if k in snap} if "params" in parts else {}
     if "params" in parts:
+        if snap.get("upMode") in core.UPSCALE_ENGINES:
+            # 图片放大的参数只用于显示，不要写入常规二采的参数槽。
+            for key in ("upSteps", "upDen", "upCfg", "upSampler", "upScheduler"):
+                patch.pop(key, None)
+            if snap["upMode"] == "seedvr2":
+                patch.update(_seedvr_values(snap, legacy=True))
         # 快照里前后缀是 prefix/suffix；目标批次若挂着导入组或续采样源图，必须让位
         patch.update(upMode=snap.get("upMode") or "latent", outW=snap.get("outW") or 0,
                      outH=snap.get("outH") or 0, upPasses=snap.get("upPasses") or 2)
@@ -2511,6 +2617,8 @@ def image_reuse(p: dict):
         patch["post"] = snap.get("suffix", snap.get("post", "")) or ""
         patch["injectTrigger"] = bool(snap.get("injectTrigger") or snap.get("injectedTriggers"))
         patch.update(importLoraPresetId=0, importLoraPresetName="", initImage="", srcW=0, srcH=0)
+        if snap.get("img2img"):
+            patch["denoise"] = 1.0  # 复用到空 latent 的文生图不应沿用参考图的低降噪
     # LoRA：优先用实际抽取结果（snap['loras']），退回 loraFixed
     actual = snap.get("loras") if isinstance(snap.get("loras"), list) else snap.get("loraFixed") or []
     if "loras" in parts:
@@ -2570,13 +2678,15 @@ def image_upscale(p: dict):
         snap = {}
     if not snap:
         raise HTTPException(409, "该作品没有参数快照，无法保证风格连续")
+    if snap.get("unet") in core.UPSCALE_MODELS:
+        raise HTTPException(409, "该作品仅做了模型放大，请从「图片放大」继续放大")
     try:
         fn = core.stage_input_image(im["path"])
     except ValueError as e:
         raise HTTPException(400, str(e))
     overrides = {
         "initImage": fn, "srcW": int(im.get("w") or 0), "srcH": int(im.get("h") or 0),
-        "upPasses": target,
+        "upMode": "latent", "upPasses": target,
         "upPassFactor": float(p.get("factor") or snap.get("upPassFactor") or 1.35),
         "upPassDenoise": float(p.get("denoise") or snap.get("upPassDenoise") or 0.3),
         "upPassSteps": int(p.get("steps") or snap.get("upPassSteps") or 8),
@@ -2626,7 +2736,7 @@ def set_param(p: dict):
         # 收藏与普通尺寸调整共用事务，非法出图方式不能造成部分写入。
         if mode_keys.intersection(patch):
             mode = patch.get("upMode")
-            if mode not in ("direct", "latent") or (mode == "direct" and len(mode_keys.intersection(patch)) > 1):
+            if not core.valid_stage_setting("upMode", mode) or (mode == "direct" and len(mode_keys.intersection(patch)) > 1):
                 raise HTTPException(400, "尺寸收藏的出图方式无效")
             if "upPasses" in patch and (type(patch["upPasses"]) is not int or patch["upPasses"] not in (2, 3, 4)):
                 raise HTTPException(400, "采样轮次须为 2–4 次")
@@ -2827,6 +2937,8 @@ def workflow_apply(p: dict):
 
     missing, unknown = [], []
     if "model" in parts:
+        if params.get("unet") in core.UPSCALE_MODELS or params.get("vae") in core.UPSCALE_VAES:
+            raise HTTPException(409, "不能将放大模型作为首采模型，请从源作品复用文生图参数")
         for kind, key in (("unet", "unet"), ("clip", "clip"), ("vae", "vae")):
             st = core.model_status(kind, params.get(key))
             if st["status"] == "missing":
@@ -2869,13 +2981,24 @@ def workflow_apply(p: dict):
             except Exception:
                 pass
     if "upscale" in parts:
+        mode = params.get("upMode") or stage2.get("upMode")
+        if mode in core.UPSCALE_ENGINES:
+            patch.update(upMode=mode, upPasses=2)
+            if mode == "seedvr2":
+                patch.update(_seedvr_values({**stage2, **params}))
+            if params.get("outW") and params.get("outH"):
+                for key in ("outW", "outH"):
+                    value = params[key]
+                    if type(value) is not int or not 64 <= value <= 4096:
+                        raise HTTPException(400, "图片放大输出宽高须为 64–4096 像素")
+                    patch[key] = value
         up = params.get("up")
         if up is not None:
             patch["up"] = float(up)
         elif stage2 is None:
             patch["up"] = 1.0                    # 原工作流没有二阶段 → 明确关闭
         for k in ("upSteps", "upCfg", "upDen", "upSampler", "upScheduler"):
-            if stage2.get(k) is not None:
+            if mode not in core.UPSCALE_ENGINES and stage2.get(k) is not None:
                 if not core.valid_stage_setting(k, stage2[k]):
                     raise HTTPException(400, f"二采参数「{k}」无效")
                 patch[k] = stage2[k]
@@ -3021,6 +3144,7 @@ async def ws_proxy(ws: WebSocket):
 
 
 THUMB_STEPS = (320, 480, 640, 960, 1280, 1600)
+_BIG_THUMB_LOCK = threading.Lock()
 
 
 def _large_thumb(src: str, cache_dir: str, name: str, step: int) -> str:
@@ -3028,32 +3152,37 @@ def _large_thumb(src: str, cache_dir: str, name: str, step: int) -> str:
     dst = os.path.join(cache_dir, name)
     if os.path.isfile(dst):
         return dst
-    from PIL import Image
     os.makedirs(cache_dir, exist_ok=True)
-    tmp = f"{dst}.{os.getpid()}.{int(time.time() * 1000)}.tmp"
-    with Image.open(src) as im:
-        im = im.convert("RGB")
+    tmp = f"{dst}.{os.getpid()}.{time.time_ns()}.tmp"
+    from hires_tiles import open_large
+    with open_large(src) as im:
         im.thumbnail((step, step), Image.LANCZOS)
-        im.save(tmp, format="JPEG", quality=90, optimize=True, subsampling=0)
+        im.convert("RGB").save(tmp, format="JPEG", quality=90, optimize=True, subsampling=0)
     os.replace(tmp, dst)
     return dst
 
 
 @app.get("/api/thumb")
 def thumb(id: int, w: int = 0):
-    row = DB.q("SELECT thumb, path FROM images WHERE id=?", (id,), one=True)
+    row = DB.q("SELECT thumb, path, w, h FROM images WHERE id=?", (id,), one=True)
     if not row:
         raise HTTPException(404, "missing")
     small = row["thumb"]
     src = row["path"]
-    # w 是期望的最长边；不超过 640 时直接用现成缩略图，更大则按需从原图生成
-    if w > 640 and src and os.path.isfile(src):
+    # 16K 方图全解码约 1 GiB。合成时已有 960px 预览，避免翻页时并行解码多个原图。
+    big = max(row.get("w") or 0, row.get("h") or 0) > 4096
+    cached = big and w <= 960 and small and os.path.isfile(small)
+    if w > 640 and not cached and src and os.path.isfile(src):
         step = next((s for s in THUMB_STEPS if s >= w), THUMB_STEPS[-1])
         base = small if small else src
         cache_dir = os.path.join(os.path.dirname(base), "lg" + str(step))
         name = (os.path.basename(small) if small else os.path.basename(src).rsplit(".", 1)[0] + ".jpg")
         try:
-            path = _large_thumb(src, cache_dir, name, step)
+            if big:
+                with _BIG_THUMB_LOCK:
+                    path = _large_thumb(src, cache_dir, name, step)
+            else:
+                path = _large_thumb(src, cache_dir, name, step)
             return FileResponse(path, headers={"Cache-Control": "max-age=86400"})
         except Exception as e:
             print("[thumb-lg]", e, flush=True)
@@ -3146,8 +3275,8 @@ def import_prompts(r: ImportReq):
                    batch_settings.get("ratio") or "2:3")
     second_pass = r.secondPass
     if second_pass is None:
-        second_pass = (batch_settings.get("upMode") != "direct" and
-                       float(batch_settings.get("up") or 1) > 1)
+        second_pass = (batch_settings.get("upMode") in core.UPSCALE_ENGINES or
+                       (batch_settings.get("upMode") != "direct" and float(batch_settings.get("up") or 1) > 1))
     native_edge = round(r.nativeEdge / 8) * 8 if r.nativeEdge else None
     if r.outputEdge and native_edge and (not second_pass or native_edge >= r.outputEdge):
         raise HTTPException(422, "固定输出长边时，自定义原生尺寸需要开启二采且小于输出长边")
@@ -3233,7 +3362,10 @@ def import_prompts(r: ImportReq):
     if r.negAll.strip():
         params["universalNeg"] = r.negAll.strip()
     if r.secondPass is not None:
-        params.update(upMode="latent" if second_pass else "direct", upPasses=2,
+        mode = r.secondPassMode or batch_settings.get("upMode")
+        if mode not in core.UPSCALE_ENGINES:
+            mode = "latent"
+        params.update(upMode=mode if second_pass else "direct", upPasses=2,
                       up=1.5 if second_pass else 1)
     elif not second_pass and batch_settings.get("upMode") != "direct":
         params["upMode"] = "direct"
@@ -3282,8 +3414,13 @@ def import_prompts(r: ImportReq):
                 except ValueError as e:
                     raise HTTPException(422, f"{task_name}：{e}") from e
                 graph = snap["workflow"]
+                if not r.dryRun and not batch_rows:
+                    _check_upscale_graph(graph)
                 digest.update(json.dumps([graph, snap["finalNegative"], snap.get("stripMetadata", False)],
                                          ensure_ascii=False, sort_keys=True).encode())
+                if snap.get("seedvr2"):
+                    # 强度为 0 时不同校色选项对应同一节点图，预览仍须绑定已确认的设置。
+                    digest.update(cfg_hash.encode())
                 if len(preview) < 20:
                     stages = sampling_stages(graph)
                     warnings = list(snap["syntaxWarnings"])
@@ -3292,7 +3429,7 @@ def import_prompts(r: ImportReq):
                                         "仅需所选尺寸可将采样方式改为二次采样或直出。")
                     preview.append({"name": task_name, "ratio": snap["ratio"], "prompt": x["prompt"][:80],
                                     "seed": seed, "fw": snap["fw"], "fh": snap["fh"],
-                                    "passes": len(stages), "loras": snap["loras"],
+                                    "passes": len(stages), "upMode": snap.get("upMode"), "loras": snap["loras"],
                                     "negativeModes": [s["negativeMode"] for s in stages],
                                     "finalPrompt": snap["finalPrompt"], "finalNegative": snap["finalNegative"],
                                     "warnings": warnings})
@@ -3664,6 +3801,8 @@ def _refreeze_tasks(rows: list[dict]):
             previous = json.loads(row.get("snapshot") or "{}")
         except ValueError:
             previous = {}
+        if isinstance(previous, dict) and previous.get("img2img"):
+            raise HTTPException(409, f"任务 #{row['id']} 已绑定参考图，请从「图生图」重新创建")
         if isinstance(previous, dict) and previous.get("refine"):
             raise HTTPException(409, f"任务 #{row['id']} 使用原作品快照，请从作品画廊重新创建精修任务")
         if isinstance(previous, dict) and previous.get("inpaint"):
@@ -3810,11 +3949,18 @@ def _check_privacy(patch: dict, *, inherit=False):
             raise HTTPException(400, "配方混淆必须为开或关")
 
 
+def _check_overrides(patch):
+    _check_privacy(patch, inherit=True)
+    for key in core.SEEDVR_KEYS:
+        if patch.get(key) is not None and not core.valid_stage_setting(key, patch[key]):
+            raise HTTPException(400, f"SeedVR2 校色参数「{key}」无效")
+
+
 @app.post("/api/batch/overrides")
 def batch_overrides(p: dict):
     bid = int(p.get("id") or 0)
     patch = p.get("patch") or {}
-    _check_privacy(patch, inherit=True)
+    _check_overrides(patch)
     cur = DB.q("SELECT overrides FROM batches WHERE id=?", (bid,), one=True)
     if not cur:
         raise HTTPException(404, "批次不存在")
@@ -3832,7 +3978,7 @@ def batch_overrides(p: dict):
 def task_overrides(p: dict):
     ids = [int(x) for x in (p.get("ids") or [])]
     patch = p.get("patch") or {}
-    _check_privacy(patch, inherit=True)
+    _check_overrides(patch)
     if not ids:
         raise HTTPException(400, "未选择任务")
     qs = ",".join("?" * len(ids))
@@ -3905,7 +4051,20 @@ def compose(r: ComposeReq):
     title = text[:40].replace("\n", " ")
     created_at = now()
     overrides = {"disableNeg": True} if r.negDisabled else {}
-    if r.stripMetadata is not None and r.stripMetadata != core.effective_settings(r.batch).get("stripMetadata", False):
+    settings = core.effective_settings(r.batch)
+    engine = core.UPSCALE_ENGINES.get(settings.get("upMode"))
+    if engine:
+        status = engine.status(core.COMFY)
+        if not status["ready"]:
+            raise HTTPException(409, status["message"])
+        if engine is seedvr2:
+            color = _seedvr_values(settings)
+            if color["seedvrColor"] != "none" and 0 < color["seedvrStrength"] < 100:
+                try:
+                    seedvr2.check_blend(core.COMFY)
+                except ValueError as exc:
+                    raise HTTPException(409, str(exc)) from exc
+    if r.stripMetadata is not None and r.stripMetadata != settings.get("stripMetadata", False):
         overrides["stripMetadata"] = r.stripMetadata
     task_override = json.dumps(overrides) if overrides else None
     with DB.lock, DB.conn() as c:
@@ -3951,8 +4110,8 @@ def compose(r: ComposeReq):
         patch = {x["key"]: json.loads(x["value"]) for x in cur}
         patch = {k: v for k, v in patch.items()
                  if k in ("unet", "clip", "clipType", "vae", "steps", "cfg", "sampler", "scheduler",
-                          "denoise", "up", "upSteps", "upDen", "upCfg", "upSampler", "upScheduler",
-                          "upMax", "pxScale", "loraMode", "loraFixed", "pre", "post", "sharpen")}
+                          "denoise", "up", "upMode", "upPasses", "upSteps", "upDen", "upCfg", "upSampler", "upScheduler",
+                          "upMax", "pxScale", "loraMode", "loraFixed", "pre", "post", "sharpen", *core.SEEDVR_KEYS)}
         for tid in [int(x) for x in r.taskIds]:
             row = DB.q("SELECT overrides FROM tasks WHERE id=?", (tid,), one=True)
             ov = json.loads(row["overrides"]) if (row and row.get("overrides")) else {}
@@ -4138,7 +4297,13 @@ def _gcd(a: int, b: int) -> int:
 
 def _verify_replay_inputs(graph: dict, operation: str, meta: dict):
     """只读核验 ComfyUI 实际加载的副本，不能用同名文件代替原图或遮罩。"""
-    root = os.path.realpath(os.path.join(core.COMFY_ROOT, "input"))
+    if operation == "img2img":
+        from scheduler import check_img2img_input
+        return check_img2img_input(graph, meta)
+    if operation == "hires" and (meta.get("external") or meta.get("scaleMode") == "localpaint"):
+        from scheduler import check_external_input
+        return check_external_input(graph, meta, hires=True)
+    root = os.path.realpath(os.path.join(core.upscale_root() if operation == "hires" else core.COMFY_ROOT, "input"))
     required = {"LoadImage"}
     if operation == "inpaint":
         required.update(("LoadImageMask", "SetLatentNoiseMask", "ImageCompositeMasked"))
@@ -4213,7 +4378,7 @@ def _add_regen_task(img: dict, batch: int, seed: Optional[int], loras: Optional[
     neg = _final_negative(snap, img.get("neg") or core.DEFAULT_NEG)
     prefix = f"studio/{core.safe_name((img.get('name') or 'regen'))}_v"
     source_workflow = snap.get("workflow")
-    operation = next((k for k in ("hires", "inpaint", "refine", "initImage") if snap.get(k)), None)
+    operation = next((k for k in ("hires", "inpaint", "refine", "img2img", "initImage") if snap.get(k)), None)
     same = new_seed == img.get("seed") and loras is None
     if operation or (same and isinstance(source_workflow, dict) and source_workflow):
         try:
@@ -4227,13 +4392,14 @@ def _add_regen_task(img: dict, batch: int, seed: Optional[int], loras: Optional[
             raise HTTPException(409, f"无法复现作品 #{img.get('id')}：{exc}")
     else:
         wf = core.build_workflow(snap, pos, neg, new_seed, bw, bh, sw, sh, use_loras, prefix)
+    _check_upscale_graph(wf)
     snap["workflow"] = wf
     snap["derived_from_image"] = img.get("id")
     snap["frozen_at"] = core.now()
     snap.pop("sharpenVariant", None)
     snap = effective_snapshot(snap)
     # regen 专指收藏里的「同参重绘」，调度器会额外归档一份。普通再生成不能触发归档。
-    origin = operation if operation in ("hires", "inpaint", "refine") else "replay"
+    origin = operation if operation in ("hires", "inpaint", "refine", "img2img") else "replay"
     if origin == "refine" and snap["refine"].get("mode") == "regen":
         origin = "regen"
     source_info = {"origin": origin, "sourceImageId": img.get("id"), "replay": True}
@@ -4350,7 +4516,8 @@ def _refine_params(batch_id: int, steps: int | None, denoise: float | None) -> t
 def _derived_base(snapshot: dict) -> dict:
     """源图可多次派生，新快照不继承上一轮的类型、输入图或锐化文件名。"""
     return {k: v for k, v in snapshot.items()
-            if k not in ("inpaint", "hires", "refine", "initImage", "srcW", "srcH", "sharpenVariant")}
+            if k not in ("inpaint", "hires", "refine", "img2img", "initImage", "srcW", "srcH", "sharpenVariant",
+                         *core.UPSCALE_ENGINES, *core.SEEDVR_KEYS)}
 
 
 def _final_negative(snapshot: dict, fallback=None) -> str:
@@ -4454,6 +4621,120 @@ def _inpaint_alpha(binary: Image.Image, feather: int) -> Image.Image:
         return binary
     blurred = binary.filter(ImageFilter.GaussianBlur(radius=feather / 2.0))
     return ImageChops.multiply(binary, blurred)
+
+
+def _img2img_loras(settings, meta, library, mode, raw, preset_id):
+    """Override only the per-request copy. Never write the batch or saved presets."""
+    if mode != "fixed" and (raw is not None or preset_id is not None):
+        raise ValueError("仅自选 LoRA 支持传入挂载列表或预设")
+    if mode == "inherit":
+        return
+    meta["loraMode"] = mode
+    settings.update(loraMode=mode, loraFixed=[], importLoraPresetId=0, importLoraPresetName="")
+    if mode == "none":
+        return
+    try:
+        data = json.loads(raw or "[]")
+        if not isinstance(data, list) or not 1 <= len(data) <= 32:
+            raise ValueError()
+        items = [LoraPresetMemberEdit.model_validate(item, strict=True).model_dump() for item in data]
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("请选择 1–32 个 LoRA，模型权重范围为 0–3，CLIP 权重范围为 -1–3") from exc
+    names = [item["name"] for item in items]
+    if len(set(names)) != len(items) or any(not name.strip() for name in names):
+        raise ValueError("所选 LoRA 不能为空或重复")
+    global_settings = DB.get_settings()
+    disabled = set(settings.get("loraDisabled") or []) | set(global_settings.get("loraDisabled") or [])
+    blocked = [name for name in names if name not in library or name in disabled]
+    if blocked:
+        raise ValueError("所选 LoRA 缺失或已禁用，请重新选择：" + "、".join(blocked))
+    if preset_id is not None:
+        # A preset may have changed in another tab after the selection dialog opened.
+        presets = global_settings.get("loraPresets") or []
+        group = next((p for p in presets if p.get("id") == preset_id), None)
+        try:
+            matches = group and [LoraPresetMemberEdit.model_validate(x).model_dump()
+                                 for x in group["items"]] == items
+        except (KeyError, ValueError, TypeError):
+            matches = False
+        if not matches:
+            raise HTTPException(409, "LoRA 组已变化或被删除，请重新选择")
+        settings.update(importLoraPresetId=preset_id, importLoraPresetName=group["name"])
+    # Exclusions only belong to the inherited pool, not an explicit manual choice.
+    settings.update(loraFixed=items, loraExclude=[])
+
+
+@app.post("/api/img2img")
+def img2img(batch: int = Form(gt=0), prompt: str = Form(min_length=1, max_length=12000),
+            file: UploadFile | None = File(None), image_id: int | None = Form(None, gt=0),
+            negative: str = Form("", max_length=12000),
+            strength: float = Form(0.4, ge=0.05, le=1, allow_inf_nan=False),
+            seed: int | None = Form(None, ge=0, le=2**53 - 1),
+            count: int = Form(1, ge=1, le=8), edge: int = Form(0),
+            lora_mode: Literal["inherit", "none", "fixed"] = Form("inherit"),
+            lora_items: str | None = Form(None, max_length=65536),
+            lora_preset_id: int | None = Form(None, gt=0)):
+    """全图重绘：只读取参考像素，不导入源图工作流，不修改批次，也不启动整个队列。"""
+    prompt, negative = prompt.strip(), negative.strip()
+    if not prompt or (file is None) == (image_id is None):
+        raise HTTPException(422, "请输入提示词，并且只选一张本地图片或画廊作品")
+    if seed is not None and seed + count - 1 >= 2**53:
+        raise HTTPException(422, "连续种子超出可用范围，请减小起始种子")
+    active = "SELECT 1 FROM batches WHERE id=? AND COALESCE(archived,0)=0"
+    if not DB.q(active, (batch,), one=True):
+        raise HTTPException(404, "目标批次不存在或已归档")
+    try:
+        if file is not None:
+            pixels, meta = image_input.prepare(file.file, edge)
+        else:
+            src = DB.q("SELECT path FROM images WHERE id=?", (image_id,), one=True)
+            if not src:
+                raise HTTPException(404, "参考作品不存在")
+            with open(_safe(src["path"]), "rb") as stream:
+                pixels, meta = image_input.prepare(stream, edge)
+        w, h = meta["w"], meta["h"]
+        meta.update(sourceImageId=image_id, strength=strength)
+        settings = core.effective_settings(batch)
+        settings.update(up=1, upMode="direct", upPasses=1, outW=w, outH=h, denoise=strength,
+                        initImage="", srcW=0, srcH=0, sharpen=0)
+        lib, nt = lora_lib(), notes()
+        _img2img_loras(settings, meta, lib, lora_mode, lora_items, lora_preset_id)
+        # Freeze all variants independently before writing anything to the queue.
+        row = DB.q("SELECT COALESCE(MAX(idx),-1)+1 AS next_idx FROM tasks WHERE batch_id=?", (batch,), one=True)
+        start = row["next_idx"]
+        used, seeds, plans = set(), [], []
+        source = json.dumps(dict(origin="img2img", **meta), ensure_ascii=False)
+        label = f"作品{image_id}" if image_id else "本地图片"
+        for i in range(count):
+            value = seed + i if seed is not None else core.random_seed(used)
+            name = f"图生图 · {label} · {strength:.0%}" + (f" · {i+1}" if count > 1 else "")
+            task = dict(batch_id=batch, seed=value, idx=start+i, name=name, prompt=prompt, neg=negative)
+            snap, key = core.freeze_plan(task, settings, lib, nt, img2img=meta)
+            seeds.append(value)
+            plans.append((name, snap["ratio"], value, json.dumps(snap, ensure_ascii=False), key))
+        image_input.stage(core.upscale_root(), pixels, meta)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(422, "无法读取或保存参考图，请检查本机 ComfyUI 目录及权限") from exc
+    created = []
+    with DB.lock, DB.conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if not c.execute(active, (batch,)).fetchone():
+            raise HTTPException(404, "目标批次不存在或已归档")
+        if image_id and not c.execute("SELECT 1 FROM images WHERE id=?", (image_id,)).fetchone():
+            raise HTTPException(404, "参考作品已删除")
+        idx = c.execute("SELECT COALESCE(MAX(idx),-1)+1 FROM tasks WHERE batch_id=?", (batch,)).fetchone()[0]
+        if idx != start:
+            raise HTTPException(409, "目标批次刚有变动，请重新提交图生图")
+        for name, ratio, value, snapshot, key in plans:
+            created.append(c.execute(
+                "INSERT INTO tasks(batch_id,idx,name,prompt,neg,ratio,seed,w,h,status,snapshot,cfg_hash,creation_source,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,'pending',?,?,?,?)",
+                (batch, idx, name, prompt, negative, ratio, value, w, h, snapshot, key, source, now())).lastrowid)
+            idx += 1
+    SCH.broadcast({"type": "state"})
+    return ok(tasks=created, batch=batch, seeds=seeds, size=[w, h])
 
 
 @app.post("/api/images/{image_id}/inpaint")
@@ -4593,23 +4874,23 @@ def inpaint_image(image_id: int, r: InpaintReq):
               box=meta["box"], sample=meta["sample"])
 
 
-class HiresPlanReq(BaseModel):
-    width: int = Field(ge=64, le=4096)
-    height: int = Field(ge=64, le=4096)
-    scale: float = Field(default=1.35, ge=1.1, le=2.0)
-    rounds: int = Field(default=1, ge=1, le=2)
-    mode: Literal["latent", "pixel"] = "latent"
-    large: Literal["safe", "full"] = "safe"
+class HiresPlanReq(HiresScaleReq):
+    width: int = Field(ge=64, le=HIRES_AI_MAX)
+    height: int = Field(ge=64, le=HIRES_AI_MAX)
     upMax: int = 4096
 
 
-def _plan_hires(width, height, r: HiresPlanReq | HiresReq, cap):
+def _plan_hires(width, height, r: HiresScaleReq, cap):
+    ai = r.mode in core.UPSCALE_ENGINES or r.mode == "localpaint"
     try:
-        plan = hires_plan(width, height, r.scale, r.rounds, r.mode, cap)
+        plan = hires_plan(width, height, r.scale, r.rounds, r.mode,
+                          HIRES_AI_MAX if ai else cap, long_edge=r.longEdge)
     except ValueError as e:
         raise HTTPException(422, str(e))
     w, h = plan["outW"], plan["outH"]
-    safe = hires_safe_size(w, h) if r.large == "safe" and (max(w, h) > 2880 or w * h > 4_200_000) else None
+    safe = None
+    if not ai and r.large == "safe" and (max(w, h) > 2880 or w * h > 4_200_000):
+        safe = hires_safe_size(w, h)
     if safe and plan["rounds"] > 1:
         raise HTTPException(422, "安全分辨率放大只支持 1 轮，请把「轮次」设为 1（先安全尺寸重采样，再放大到目标）")
     return plan, safe
@@ -4621,7 +4902,18 @@ def preview_hires(r: HiresPlanReq):
     plan, safe = _plan_hires(r.width, r.height, r, r.upMax)
     size = [plan["outW"], plan["outH"]]
     return ok(size=size, sample=[safe["w"], safe["h"]] if safe else size,
-              safe=bool(safe), targets=plan["targets"])
+              safe=bool(safe), targets=plan["targets"], scale=plan["scale"],
+              tiles=plan.get("tileLayout", {}).get("count", 1))
+
+
+@app.post("/api/images/hires-upload")
+def hires_upload(file: UploadFile = File(...), params: str = Form(..., max_length=8192)):
+    """直接用外部像素创建放大任务，不导入原图、文件名或图片中的工作流。"""
+    try:
+        r = HiresUploadReq.model_validate_json(params)
+    except ValueError as exc:
+        raise HTTPException(422, "外部图片放大参数无效，请选择目标批次和支持的放大模式") from exc
+    return _queue_hires(r, {}, upload=file)
 
 
 @app.post("/api/images/{image_id}/hires")
@@ -4631,56 +4923,172 @@ def hires_image(image_id: int, r: HiresReq):
               (image_id,), one=True)
     if not im:
         raise HTTPException(404, "作品不存在")
+    return _queue_hires(r, im)
+
+
+def _queue_localpaint(r, im, upload, source, batch, settings):
+    """Keep recognition outside the DB transaction. Never forward an imported workflow."""
+    root = core.upscale_root()
+    status = local_paint.status(root, core.COMFY)
+    if not status["ready"]:
+        raise HTTPException(409, status["message"])
+    opts = (r.paint or local_paint.Options()).model_dump()
+    if opts["protect"] and not any(opts[k] for k in ("hair", "face", "eyes", "fabric")):
+        raise HTTPException(422, "请至少选择一个精绘区域，或关闭背景保护以精绘场景")
+    external = upload is not None
+    if external and opts["loraMode"] == "source":
+        opts["loraMode"] = "none"
+    try:
+        cfg = local_paint.recipe(source, settings, opts, external)
+        checks = [(key, cfg[key]) for key in ("unet", "clip", "vae")]
+        checks.extend(("lora", l["name"]) for l in cfg["loras"])
+        missing = [n for key, n in checks if core.model_status(key, n)["status"] != "ok"]
+        if missing:
+            raise HTTPException(409, "本机模型缺失或暂时无法识别：" + "、".join(missing))
+        if external:
+            pixels, ref = image_input.prepare(upload.file, 0, hires=True)
+            out_dir = settings.get("outDir") or core.DEFAULTS["outDir"]
+        else:
+            path = _safe(im["path"], roots=_allowed_file_roots())
+            if max(int(im.get("w") or 0), int(im.get("h") or 0)) > 8192:
+                raise ValueError("原画级精绘请使用长边不超过 8192 px 的原图")
+            with open(path, "rb") as stream:
+                pixels, ref = image_input.prepare(stream, 0, hires=True)
+            if (im.get("w"), im.get("h")) != (ref["fromW"], ref["fromH"]):
+                raise ValueError("源文件尺寸与作品记录不一致")
+            out_dir = os.path.dirname(path)
+        plan, _ = _plan_hires(ref["fromW"], ref["fromH"], r, HIRES_AI_MAX)
+        original = source.get("seed")
+        if type(original) is not int or not (0 <= original < 2**63):
+            original = int(im.get("seed") or 0)
+        seed = (core.random_seed({original}) if r.seedMode == "new"
+                else r.seed if r.seedMode == "fixed" else original)
+        if type(seed) is not int or not (0 <= seed < 2**63):
+            raise ValueError("固定种子必须为非负 63 位整数")
+        prompt = str(source.get("finalPrompt") or source.get("rawPrompt") or im.get("prompt") or "")
+        image_id = im.get("id")
+        w, h = plan["outW"], plan["outH"]
+        prefix = f"studio/paint_{image_id or 'external'}_{max(w, h)}"
+        graph, mask, extra = local_paint.prepare(cfg, pixels, ref, plan, opts, prompt, seed, root, prefix)
+        _check_upscale_graph(graph)
+        image_input.stage(root, pixels, ref, hires=True)
+        image_input.stage(root, mask, dict(input=extra["maskInput"], sha256=extra["maskSha256"]), hires=True)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(409, f"无法读取或暂存精绘输入：{exc}") from exc
+    meta = dict(sourceImageId=image_id, external=external, sha256=ref["sha256"], input=ref["input"],
+                fromW=ref["fromW"], fromH=ref["fromH"], mode="localpaint", scaleMode="localpaint",
+                w=w, h=h, safe=None, scale=plan["scale"], rounds=1, targets=plan["targets"],
+                sample=[w, h], longEdge=r.longEdge, seed=seed, model=cfg["unet"], vae=cfg["vae"],
+                finalModel=kandinsky.MODEL, **extra)
+    if "tileLayout" in plan:
+        meta["tileLayout"] = plan["tileLayout"]
+    d = math.gcd(w, h)
+    snap = effective_snapshot(dict(**cfg, seed=seed, bw=ref["fromW"], bh=ref["fromH"], fw=w, fh=h,
+                 stage2w=w, stage2h=h, outW=w, outH=h, ratio=source.get("ratio") or f"{w//d}:{h//d}",
+                 workflow=graph, frozen_at=now(), derived_from_image=image_id, rawPrompt=prompt,
+                 finalPrompt=prompt, negative=local_paint.NEGATIVE, finalNegative=local_paint.NEGATIVE,
+                 disableNeg=False, up=1, upMode="direct", upPasses=1, hires=meta, outDir=out_dir,
+                 sharpen=0, snapshot_version=4))
+    identity = [image_id, graph, ref["sha256"], opts]
+    # Finishing runs outside the Comfy graph. Never deduplicate a new request
+    # against a pre-cleanup task, or one with different protected areas.
+    if extra["paint"].get("cleanSchema"):
+        identity.append([extra["paint"]["cleanSchema"],
+                         [r["skinGuide"] for r in extra["paint"]["regions"] if r.get("skinGuide")]])
+    return _insert_hires(r, snap, plan, identity, batch, settings, prompt, local_paint.NEGATIVE)
+
+
+def _queue_hires(r: HiresReq, im: dict, *, upload: UploadFile | None = None):
+    image_id = im.get("id")
     try:
         snapshot = json.loads(im.get("snapshot") or "{}")
     except ValueError:
         snapshot = {}
-    source_wf = snapshot.get("workflow") if isinstance(snapshot, dict) else None
-    if (not isinstance(source_wf, dict) or not source_wf
+    engine = core.UPSCALE_ENGINES.get(r.mode)
+    if not isinstance(snapshot, dict):
+        snapshot = {}
+    source_wf = snapshot.get("workflow")
+    if not engine and r.mode != "localpaint" and (not isinstance(source_wf, dict) or not source_wf
             or any(not snapshot.get(k) for k in ("unet", "clip", "vae"))):
         raise HTTPException(422, "该作品缺少完整的生成快照，无法后置二采")
     target_batch = int(r.batch or im.get("batch_id") or 0)
     if not DB.q("SELECT 1 FROM batches WHERE id=? AND COALESCE(archived,0)=0", (target_batch,), one=True):
         raise HTTPException(404, "目标批次不存在或已归档")
-    path = _safe(im["path"], roots=_allowed_file_roots())
-    with Image.open(path) as original:
-        width, height = original.size
-        extension = {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp"}.get(original.format)
-    if not extension or min(width, height) < 64 or max(width, height) > 4096:
-        raise HTTPException(422, "源图格式或尺寸超出后置二采范围")
-    if (im.get("w"), im.get("h")) != (width, height):
-        raise HTTPException(422, "源文件尺寸与作品记录不一致")
+    target_settings = core.effective_settings(target_batch)
+    if r.mode == "localpaint":
+        return _queue_localpaint(r, im, upload, snapshot, target_batch, target_settings)
+    if upload is not None:
+        try:
+            pixels, external = image_input.prepare(upload.file, 0, hires=True)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        width, height = external["fromW"], external["fromH"]
+        src_stage, digest = external["input"], external["sha256"]
+        out_dir = target_settings.get("outDir") or core.DEFAULTS["outDir"]
+    else:
+        path = _safe(im["path"], roots=_allowed_file_roots())
+        from hires_tiles import open_large
+        try:
+            with open_large(path) as original:
+                width, height = original.size
+                extension = {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp"}.get(original.format)
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            raise HTTPException(422, "放大源图需为有效的 64–16384 像素静态 PNG、JPEG 或 WebP") from exc
+        if not extension or (not engine and max(width, height) > 4096):
+            raise HTTPException(422, "源图格式或尺寸超出后置二采范围")
+        if (im.get("w"), im.get("h")) != (width, height):
+            raise HTTPException(422, "源文件尺寸与作品记录不一致")
+        digest = _review_digest(path)
+        src_stage = f"studio_hires/src_{digest[:16]}{extension}"
+        out_dir = os.path.dirname(path)
     prompt_text = str(snapshot.get("finalPrompt") or snapshot.get("rawPrompt") or im.get("prompt") or "").strip()
-    if not prompt_text:
+    if not prompt_text and not engine:
         raise HTTPException(422, "源作品缺少提示词快照，无法二采")
-    snapshot = effective_snapshot(snapshot)
-    plan, safe = _plan_hires(width, height, r, snapshot.get("upPassMax") or 4096)
-    steps = int(r.steps if r.steps is not None else (snapshot.get("upSteps") or snapshot.get("steps") or 8))
-    steps = max(4, min(40, steps))
-    denoise = round(float(r.denoise), 3)
-    denoise2 = round(float(r.denoise2 if r.denoise2 is not None else max(0.2, denoise * 0.72)), 3)
-    cfg = r.cfg if r.cfg is not None else snapshot.get("upCfg", snapshot.get("cfg"))
-    cfg = float(cfg) if cfg is not None and cfg != "" else None
-    sampler = r.sampler or snapshot.get("upSampler") or snapshot.get("sampler")
-    scheduler = r.scheduler or snapshot.get("upScheduler") or snapshot.get("scheduler")
-    if r.seedMode == "fixed":
+    color, color_args = {}, {}
+    if engine:
+        # 源图像素是唯一输入。即使历史快照已丢失或源模型已卸载也能放大。
+        source_wf = {}
+        plan, safe = _plan_hires(width, height, r, HIRES_AI_MAX)
+        if engine is seedvr2:
+            # 仅显式填写的字段覆盖目标批次；不能用 or 丢掉合法的 0%。
+            overrides = {k: getattr(r, k) for k in core.SEEDVR_KEYS if k in r.model_fields_set}
+            color = _seedvr_values({**target_settings, **overrides})
+            color_args = {"seedvr_color": color["seedvrColor"], "seedvr_strength": color["seedvrStrength"]}
+            steps, cfg, denoise, denoise2 = seedvr2.STEPS, seedvr2.CFG, 1.0, 1.0
+            sampler, scheduler = seedvr2.SAMPLER, seedvr2.SCHEDULER
+        else:
+            steps = cfg = denoise = denoise2 = sampler = scheduler = None
+    else:
+        snapshot = effective_snapshot(snapshot)
+        plan, safe = _plan_hires(width, height, r, snapshot.get("upPassMax") or 4096)
+        steps = int(r.steps if r.steps is not None else (snapshot.get("upSteps") or snapshot.get("steps") or 8))
+        steps = max(4, min(40, steps))
+        denoise = round(float(r.denoise), 3)
+        denoise2 = round(float(r.denoise2 if r.denoise2 is not None else max(0.2, denoise * 0.72)), 3)
+        cfg = r.cfg if r.cfg is not None else snapshot.get("upCfg", snapshot.get("cfg"))
+        cfg = float(cfg) if cfg is not None and cfg != "" else None
+        sampler = r.sampler or snapshot.get("upSampler") or snapshot.get("sampler")
+        scheduler = r.scheduler or snapshot.get("upScheduler") or snapshot.get("scheduler")
+    if engine is kandinsky:
+        seed = None  # ImageSR 不调用采样器或接受随机种子。
+    elif r.seedMode == "fixed":
         if r.seed is None:
             raise HTTPException(422, "固定种子需要提供 seed")
         seed = int(r.seed)
+    elif engine and r.seedMode == "keep":
+        seed = snapshot.get("seed")
+        if type(seed) is not int or not 0 <= seed < 2**63:
+            seed = max(0, int(im.get("seed") or 0))
     elif r.seedMode == "new" or type(snapshot.get("seed")) is not int:
         seed = core.random_seed({snapshot.get("seed")})
     else:
         seed = int(snapshot["seed"])
-    neg_text = _final_negative(snapshot, im.get("neg"))
+    neg_text = "" if engine else _final_negative(snapshot, im.get("neg"))
 
-    digest = _review_digest(path)
-    comfy_input = os.path.realpath(os.path.join(core.COMFY_ROOT, "input"))
     try:
-        folder = _review_dir(comfy_input, "studio_hires")
-        os.makedirs(folder, exist_ok=True)
-        src_stage = f"studio_hires/src_{digest[:16]}{extension}"
-        _review_copy(path, os.path.join(comfy_input, src_stage), digest)
-        prefix = f"studio/hires_{image_id}_{max(plan['outW'], plan['outH'])}"
+        prefix = f"studio/hires_{image_id or 'external'}_{max(plan['outW'], plan['outH'])}"
         sample_plan = dict(plan)
         if safe:
             sample_plan["targets"] = [{"w": int(safe["w"]), "h": int(safe["h"])}]
@@ -4688,7 +5096,15 @@ def hires_image(image_id: int, r: HiresReq):
             source_wf, src_stage, sample_plan, seed, denoise, denoise2, steps, cfg, prefix,
             sampler=sampler, scheduler=scheduler,
             final_w=plan["outW"] if safe else None, final_h=plan["outH"] if safe else None,
-            negative_text=neg_text, disable_negative=bool(snapshot.get("disableNeg")))
+            negative_text=neg_text, disable_negative=bool(snapshot.get("disableNeg")), **color_args)
+        _check_upscale_graph(graph)
+        if upload is not None:
+            image_input.stage(core.upscale_root(), pixels, external, hires=True)
+        else:
+            comfy_input = os.path.realpath(os.path.join(core.upscale_root(), "input"))
+            folder = _review_dir(comfy_input, "studio_hires")
+            os.makedirs(folder, exist_ok=True)
+            _review_copy(path, os.path.join(comfy_input, src_stage), digest)
     except ValueError as e:
         raise HTTPException(422, str(e))
     except OSError as e:
@@ -4697,7 +5113,7 @@ def hires_image(image_id: int, r: HiresReq):
     rational = math.gcd(plan["outW"], plan["outH"]) or 1
     ratio = snapshot.get("ratio") or f"{plan['outW'] // rational}:{plan['outH'] // rational}"
     meta = {
-        "sourceImageId": im["id"], "sha256": digest, "fromW": width, "fromH": height,
+        "sourceImageId": image_id, "sha256": digest, "fromW": width, "fromH": height,
         "scale": plan["scale"], "rounds": plan["rounds"], "scaleMode": plan["mode"],
         "sourceParams": {key: snapshot.get(key) for key in
                          ("steps", "cfg", "sampler", "scheduler", "denoise", "seed")},
@@ -4708,25 +5124,55 @@ def hires_image(image_id: int, r: HiresReq):
         "safe": safe,
         "sample": [int(safe["w"]), int(safe["h"])] if safe else [plan["outW"], plan["outH"]],
     }
-    snap = _derived_base(snapshot)
+    if r.longEdge is not None:
+        meta["longEdge"] = r.longEdge
+    if "tileLayout" in plan:
+        meta["tileLayout"] = plan["tileLayout"]
+    if upload is not None:
+        meta.update(external=True, input=src_stage)
+    if engine:
+        # 不把源图的 LoRA、触发词或模型链记为本次实际挂载，来源由 sourceImageId 关联。
+        snap = dict(unet=engine.MODEL, vae=engine.VAE, clip=None, loras=[], loraMode="none",
+                    rawPrompt=prompt_text, finalPrompt=prompt_text, negative="", finalNegative="",
+                    disableNeg=True, snapshot_version=4)
+        meta.update(model=engine.MODEL, vae=engine.VAE, **color)
+        if engine is kandinsky:
+            meta["nativeScale"] = kandinsky.native_scale(graph)
+    else:
+        snap = _derived_base(snapshot)
     snap.update(seed=seed, bw=width, bh=height, fw=plan["outW"], fh=plan["outH"],
                 stage2w=plan["outW"], stage2h=plan["outH"], outW=plan["outW"], outH=plan["outH"],
-                ratio=ratio, workflow=graph, frozen_at=now(), derived_from_image=im["id"],
+                ratio=ratio, workflow=graph, frozen_at=now(), derived_from_image=image_id,
                 steps=steps, denoise=denoise, up=1, upMode="direct", upPasses=1, hires=meta,
-                outDir=os.path.dirname(path),   # 与源图同目录，方便对照打开
+                outDir=out_dir,  # 画廊作品保存在源图旁；外部图片使用目标批次输出目录。
                 sharpen=0)                      # 二采不再额外做全局锐化变体（噪点会被放大）
     snap = effective_snapshot(snap)
+    identity = [image_id, graph, digest]
+    if color:
+        identity.append(color)
+    return _insert_hires(r, snap, plan, identity, target_batch, target_settings, prompt_text, neg_text)
+
+
+def _insert_hires(r, snap, plan, identity, target_batch, target_settings, prompt_text, neg_text):
     meta = snap["hires"]
-    cfg_hash = core.sha(json.dumps([im["id"], graph, digest], sort_keys=True))
-    cfg_hash = _derived_output(snap, core.effective_settings(target_batch), cfg_hash)
-    name = f"后置二采 · 作品{im['id']} · ×{plan['scale']}"[:100]
+    image_id, safe = meta["sourceImageId"], meta.get("safe")
+    ratio, seed = snap["ratio"], snap.get("seed")
+    cfg_hash = core.sha(json.dumps(identity, sort_keys=True))
+    cfg_hash = _derived_output(snap, target_settings, cfg_hash)
+    label = {"seedvr2": "SeedVR2 放大", "kandinsky": "Kandinsky 放大",
+             "localpaint": "原画级精绘"}.get(r.mode, "后置二采")
+    if r.mode == "localpaint" and meta["paint"].get("microSchema"):
+        label += f" · 虹膜微距 {meta['paint']['micro']}%"
+    source_label = f"作品{image_id}" if image_id is not None else "外部图片"
+    size_label = f"长边 {r.longEdge}px" if r.longEdge else f"×{plan['scale']}"
+    name = f"{label} · {source_label} · {size_label}"[:100]
     source_info = {"origin": "hires", **meta}
     created, existing = [], []
     with DB.lock, DB.conn() as c:
         c.execute("BEGIN IMMEDIATE")
         if not c.execute("SELECT 1 FROM batches WHERE id=? AND COALESCE(archived,0)=0", (target_batch,)).fetchone():
             raise HTTPException(404, "目标批次不存在或已归档")
-        if not c.execute("SELECT 1 FROM images WHERE id=?", (image_id,)).fetchone():
+        if image_id is not None and not c.execute("SELECT 1 FROM images WHERE id=?", (image_id,)).fetchone():
             raise HTTPException(404, "作品已删除")
         found = c.execute("SELECT id FROM tasks WHERE batch_id=? AND cfg_hash=? AND status<>'cancelled' LIMIT 1",
                           (target_batch, cfg_hash)).fetchone()
@@ -4743,9 +5189,13 @@ def hires_image(image_id: int, r: HiresReq):
                  json.dumps(source_info, ensure_ascii=False), now())).lastrowid)
     if created:
         SCH.broadcast({"type": "state"})
-    return ok(tasks=created, existing=existing, batch=target_batch, seed=seed,
-              size=[plan["outW"], plan["outH"]], rounds=plan["rounds"], scale=plan["scale"],
-              safe=bool(safe), sample=meta["sample"])
+    result = ok(tasks=created, existing=existing, batch=target_batch, seed=seed,
+                size=[plan["outW"], plan["outH"]], rounds=plan["rounds"], scale=plan["scale"],
+                safe=bool(safe), sample=meta["sample"])
+    if r.mode == "localpaint":
+        result["paint"] = dict(faces=meta["paint"]["faces"], regions=len(meta["paint"]["regions"]),
+                               loras=len(snap["loras"]))
+    return result
 
 
 @app.get("/api/gallery/regen-policy")
@@ -5014,6 +5464,10 @@ def combo_apply(p: dict):
                  "denoise", "up", "upSteps", "upDen", "upCfg", "upSampler", "upScheduler",
                  "upMax", "pxScale", "ratio", "pre", "post", "injectTrigger"):
             patch[k] = v
+    if params.get("upMode") == "seedvr2":
+        patch.update(upMode="seedvr2", upPasses=2, **_seedvr_values(params, legacy=True))
+        for key in ("upSteps", "upDen", "upCfg", "upSampler", "upScheduler"):
+            patch.pop(key, None)
     scope = p.get("scope") or "global"
     bid = int(p.get("batch") or 0)
     if scope == "batch" and bid:
